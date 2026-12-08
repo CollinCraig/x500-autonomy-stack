@@ -1,0 +1,27 @@
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Flight session output (frames, events, summaries)
+sessions/
+
+# SITL scratch state
+.sitl/
+eeprom.bin
+mav.parm
+mav.tlog*
+logs/
+terrain/
+
+# Editor and OS noise
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

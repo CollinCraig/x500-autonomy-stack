@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "x500-autonomy-stack"
+version = "2.0.0"
+description = "Onboard autonomy stack and iPad field console for a Holybro X500 V2 (Pixhawk 6C, Raspberry Pi 5, Hailo-8, OV9281, MTF-01P)"
+readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "Collin Craig" }]
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+    "opencv-python-headless>=4.8",
+    "pymavlink>=2.4.40",
+    "fastapi>=0.110",
+    "uvicorn>=0.27",
+    "websockets>=12",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "httpx>=0.27"]
+
+[project.scripts]
+x500-console = "x500_companion.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+x500_companion = ["console/static/*", "console/static/icons/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests/unit"]
+pythonpath = ["src", "tests"]
+addopts = "-ra"
+markers = [
+    "sitl: live ArduCopter SITL integration test (needs ARDUPILOT_HOME)",
+    "smoke: launches the real console server process",
+]
