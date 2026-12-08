@@ -1,0 +1,109 @@
+# x500_autonomy_ek3_src2.param
+# Autonomy overlay for the Holybro X500 V2 (Pixhawk 6C, ArduCopter 4.7.x parameter names).
+# Carrier Rev 1.1 routing: Pi 5 on TELEM2 (SERIAL2) through J3, MTF-01P direct to GPS2 (SERIAL4)
+# through J5 shunts 3-5 and 4-6 and the J6 lead.
+#
+# Load this AFTER the bring-up parameter file and only after the flow log check has passed
+# (OF.flowX follows OF.bodyX, OF.flowY follows OF.bodyY, rangefinder tracks the barometer below 10 m).
+# Props OFF. Load, write, reboot, then load a second time so hidden groups are written.
+# No end-of-line comments: Mission Planner drops lines that have text after the value.
+# Copter 4.5 and 4.6 use different names for several of these. See deploy/pi5-field-setup.md.
+#
+# Status: every name below except MAV4_OPTIONS is checked against the ArduCopter SITL build
+# used by tests/sitl (see docs/sitl-verification-summary.json). MAV4_OPTIONS belongs to the
+# fourth MAVLink port, which only exists after SERIAL4_PROTOCOL,1 and a reboot. That is why
+# the file is loaded twice.
+# None of these values has flown on the airframe yet.
+
+# ---- 1. Raspberry Pi 5 companion on TELEM2 (SERIAL2): MAVLink 2, 921600 baud, no flow control ----
+# CTS and RTS do not reach the Pi on the Rev 1.1 carrier.
+SERIAL2_PROTOCOL,2
+SERIAL2_BAUD,921
+SERIAL2_OPTIONS,0
+BRD_SER2_RTSCTS,0
+# Baseline stream rates on the companion link. The companion also requests the exact
+# message intervals it needs with MAV_CMD_SET_MESSAGE_INTERVAL after it connects.
+MAV3_EXT_STAT,2
+MAV3_EXTRA3,2
+
+# ---- 2. MTF-01P (12 m lidar and optical flow) direct on GPS2 (SERIAL4) ----
+# MAVLink 1 at 115200 from the sensor. Do not forward MAVLink to or from this port.
+SERIAL4_PROTOCOL,1
+SERIAL4_BAUD,115
+SERIAL4_OPTIONS,0
+MAV4_OPTIONS,2
+GPS2_TYPE,0
+RNGFND1_TYPE,10
+RNGFND1_ORIENT,25
+RNGFND1_MIN,0.08
+# MTF-01P rated range. Lower to 10.0 if the top of the range is noisy in sunlight.
+RNGFND1_MAX,12.0
+FLOW_TYPE,5
+# Confirm with the rock test before flow is used for navigation.
+FLOW_ORIENT_YAW,0
+
+# ---- 3. EKF3 source sets ----
+# Set 1: M10 GPS for position and velocity, barometer for height, compass for yaw.
+EK3_ENABLE,1
+EK3_SRC1_POSXY,3
+EK3_SRC1_VELXY,3
+EK3_SRC1_POSZ,1
+EK3_SRC1_VELZ,3
+EK3_SRC1_YAW,1
+# Set 2: optical flow for horizontal velocity, barometer for height, compass for yaw.
+# No absolute position source: the EKF dead-reckons and the companion removes the drift
+# with a visual lock on the home pad.
+EK3_SRC2_POSXY,0
+EK3_SRC2_VELXY,5
+EK3_SRC2_POSZ,1
+EK3_SRC2_VELZ,0
+EK3_SRC2_YAW,1
+# 0: never fuse all velocity sources at once. The active set alone decides.
+EK3_SRC_OPTIONS,0
+EK3_FLOW_USE,1
+EK3_FLOW_DELAY,10
+# Barometer holds height. The rangefinder is not the primary height source.
+EK3_RNG_USE_HGT,-1
+
+# ---- 4. Pilot switches ----
+# Channel 9, 3-position: EKF source set 1 / 2 / 3. The companion uses
+# MAV_CMD_SET_EKF_SOURCE_SET for the same job, so leave this switch in the low position
+# during a companion GPS-denied test or the two will fight.
+RC9_OPTION,90
+# Channel 10, 2-position: GUIDED. High hands authority to the companion. Low returns to the
+# mode on the channel 6 flight mode switch. Any pilot mode change makes the companion yield.
+RC10_OPTION,55
+
+# ---- 5. GUIDED behaviour the companion relies on ----
+# Velocity targets stop being honoured 3 s after the last one. If the companion dies in
+# transit the vehicle stops by itself.
+GUID_TIMEOUT,3
+GUID_OPTIONS,0
+
+# ---- 6. Autopilot limits that back up the companion safety envelope ----
+# The companion clamps to a 50 m radius and a 30 m ceiling. The autopilot fence sits on the
+# same numbers and acts independently of the companion.
+FENCE_ENABLE,1
+FENCE_TYPE,7
+FENCE_ACTION,1
+FENCE_ALT_MAX,30
+FENCE_RADIUS,50
+FENCE_MARGIN,2
+# 4S LiPo thresholds. Low: RTL. Critical: land. Same voltages as the companion defaults.
+# For the 4S Li-ion pack use 13.2 and 12.4 here and start the companion with --battery liion.
+BATT_LOW_VOLT,14.4
+BATT_CRT_VOLT,14.0
+BATT_FS_LOW_ACT,2
+BATT_FS_CRT_ACT,1
+# EKF failsafe: land. This is what catches a lost position estimate on source set 2.
+FS_EKF_ACTION,1
+FS_EKF_THRESH,0.8
+
+# ==== NOT LOADED: measure on the airframe first, then add ====
+# RNGFND1_GNDCLR
+# RNGFND1_POS_X
+# RNGFND1_POS_Y
+# RNGFND1_POS_Z
+# FLOW_POS_X
+# FLOW_POS_Y
+# FLOW_POS_Z

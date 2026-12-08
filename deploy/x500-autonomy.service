@@ -1,0 +1,47 @@
+# /etc/systemd/system/x500-autonomy.service
+#
+# Onboard autonomy stack and iPad field console for the X500 V2.
+#
+#   sudo cp deploy/x500-autonomy.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now x500-autonomy
+#
+# The stack starts IDLE and sends no setpoints until an operator command arrives,
+# so a restart in flight never commands the vehicle. If the process dies while a
+# manoeuvre is running the autopilot stays in GUIDED: position targets hold, velocity
+# targets time out after GUID_TIMEOUT, and the pilot takes over with the mode switch.
+
+[Unit]
+Description=X500 onboard autonomy stack and field console
+Documentation=file:///opt/x500-autonomy-stack/README.md
+After=network.target mavlink-router.service
+Wants=mavlink-router.service
+
+[Service]
+Type=simple
+User=x500
+Group=x500
+# video: CSI camera. dialout: serial devices, for bench use without the router.
+SupplementaryGroups=video dialout
+# Session logs, summaries and orbit frames land in /var/lib/x500/sessions/<utc time>.
+StateDirectory=x500
+WorkingDirectory=/var/lib/x500
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/x500-autonomy-stack/.venv/bin/x500-console \
+    --connect udpin:127.0.0.1:14551 \
+    --host 0.0.0.0 --port 8080 \
+    --camera auto --detector auto \
+    --battery lipo
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=10
+Nice=-5
+
+# Hardening. The service needs the camera, the Hailo device and the network, nothing else.
+NoNewPrivileges=true
+ProtectSystem=full
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

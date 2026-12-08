@@ -1,0 +1,78 @@
+# sitl_x500_autonomy.parm
+# ArduCopter SITL defaults for tests/sitl. Loaded on top of the stock copter.parm:
+#
+#   arducopter --model x --defaults <copter.parm>,params/sitl_x500_autonomy.parm
+#
+# The airframe is the generic SITL quad-X, not a tuned X500 model. What this file
+# reproduces from the real vehicle is the interface: sensor types, EKF source sets,
+# fence, battery thresholds and the flight mode switch layout.
+
+# Quad X.
+FRAME_CLASS 1
+FRAME_TYPE 1
+
+# MTF-01P stand-ins: simulated downward rangefinder and optical flow.
+# Hardware uses RNGFND1_TYPE 10 and FLOW_TYPE 5 (MAVLink sensor on SERIAL4).
+RNGFND1_TYPE 100
+RNGFND1_ORIENT 25
+RNGFND1_MIN 0.08
+RNGFND1_MAX 12.0
+FLOW_TYPE 10
+SIM_FLOW_ENABLE 1
+
+# EKF3 source sets, identical to params/x500_autonomy_ek3_src2.param.
+EK3_ENABLE 1
+EK3_SRC1_POSXY 3
+EK3_SRC1_VELXY 3
+EK3_SRC1_POSZ 1
+EK3_SRC1_VELZ 3
+EK3_SRC1_YAW 1
+EK3_SRC2_POSXY 0
+EK3_SRC2_VELXY 5
+EK3_SRC2_POSZ 1
+EK3_SRC2_VELZ 0
+EK3_SRC2_YAW 1
+EK3_SRC_OPTIONS 0
+EK3_FLOW_USE 1
+EK3_RNG_USE_HGT -1
+
+# 4S pack. The SITL frame model owns the simulated battery.
+SIM_FRM_BAT_VOLT 16.8
+SIM_FRM_BAT_CAP 5.2
+SIM_FRM_BAT_RES 0.015
+BATT_CAPACITY 5200
+BATT_LOW_VOLT 14.4
+BATT_CRT_VOLT 14.0
+BATT_FS_LOW_ACT 2
+BATT_FS_CRT_ACT 1
+MOT_BAT_VOLT_MAX 16.8
+MOT_BAT_VOLT_MIN 13.2
+
+# Fence on the companion envelope numbers (altitude and circle).
+FENCE_ENABLE 1
+FENCE_TYPE 3
+FENCE_ACTION 1
+FENCE_ALT_MAX 30
+FENCE_RADIUS 50
+FENCE_MARGIN 2
+
+# Flight mode switch on channel 6: Stabilize, AltHold, Loiter.
+FLTMODE_CH 6
+FLTMODE1 0
+FLTMODE2 0
+FLTMODE3 2
+FLTMODE4 2
+FLTMODE5 5
+FLTMODE6 5
+# Channel 9: EKF source set. Channel 10: GUIDED.
+RC9_OPTION 90
+RC10_OPTION 55
+
+# Conservative speeds, as on the vehicle.
+WP_SPD 3
+WP_SPD_UP 1.5
+WP_SPD_DN 1.0
+LAND_SPD_MS 0.4
+GUID_TIMEOUT 3
+FS_EKF_ACTION 1
+FS_EKF_THRESH 0.8
