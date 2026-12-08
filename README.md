@@ -2,13 +2,9 @@
 
 [![CI](https://github.com/CollinCraig/x500-autonomy-stack/actions/workflows/ci.yml/badge.svg)](https://github.com/CollinCraig/x500-autonomy-stack/actions/workflows/ci.yml)
 
-Companion-computer autonomy for a Holybro X500 V2 quadcopter: a Pixhawk 6C
-running ArduCopter, with a Raspberry Pi 5 on TELEM2 that plans, watches the
-ground through a downward global shutter camera and flies the vehicle in
-GUIDED mode. An offline web console on an iPad is the ground control station:
-live video and flight display, a map with tap-to-fly, a mission planner, a
-parameter inspector and a flight log viewer, all served by the Pi with no
-internet connection.
+> **Status (unflown):** The X500 V2 airframe has not flown yet (custom carrier PCBs are in transit and physical bench bring-up is pending). Companion autonomy is verified in ArduCopter SITL only, the vision pipeline currently runs on synthetic camera frames rendered from simulator truth, and the iPad field console UI is simulator-verified in headless Chromium (not yet run on an iPad or flight-tested on real hardware).
+
+Planned companion-computer autonomy for a Holybro X500 V2 quadcopter: a Pixhawk 6C running ArduCopter, with a Raspberry Pi 5 on TELEM2 that plans, watches the ground through a downward global shutter camera, and flies the vehicle in GUIDED mode. An offline web console targeting an iPad serves as the ground control station: live video and flight display, a map with tap-to-fly, a mission planner, a parameter inspector, and a flight log viewer, served by the Pi with no internet connection.
 
 The autonomy stack does three things:
 
