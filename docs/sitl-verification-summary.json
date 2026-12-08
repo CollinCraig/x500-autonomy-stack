@@ -1,0 +1,264 @@
+{
+  "generated_utc": "2026-12-08T06:27:57Z",
+  "simulator": {
+    "firmware": "ArduCopter V4.8.0-dev (44d4d68b)",
+    "vehicle_model": "stock ArduCopter SITL quad-X (--model x), not a tuned X500 model",
+    "parameters": "Tools/autotest/default_params/copter.parm + params/sitl_x500_autonomy.parm",
+    "speedup": 1,
+    "camera": "synthetic OV9281 rendered from SIM_STATE ground truth",
+    "range_profile": "simulated rangefinder plus companion-side overlay for injected obstacles"
+  },
+  "tests": {
+    "test_1_slz_hazard_abort_offset_touchdown": {
+      "outcome": "passed",
+      "metrics": {
+        "state_sequence": [
+          "APPROACH",
+          "EVAL_SLZ",
+          "DESCEND",
+          "ABORT_CLIMB",
+          "REPLAN_OFFSET",
+          "EVAL_SLZ",
+          "DESCEND",
+          "TOUCHDOWN",
+          "IDLE"
+        ],
+        "abort_trigger": "flatness",
+        "hazard_offset_from_pad_centre_m": 0.29,
+        "hazard_size_m": 0.9,
+        "abort_latency_s": 0.18,
+        "hazard_injected_at_agl_m": 3.56,
+        "abort_agl_m": 3.49,
+        "descent_overshoot_after_abort_m": 0.22,
+        "abort_climb_delta_m": 3.12,
+        "abort_climb_delta_truth_m": 4.09,
+        "replan_offset_m": 3.96,
+        "replan_offset_world_m": 3.95,
+        "touchdown_to_new_pad_m": 0.02,
+        "touchdown_to_hazard_m": 3.93,
+        "touchdown_nearest_obstacle_m": 3.1,
+        "touchdown_dist_home_m": 12.54,
+        "hazard_aborts": 1,
+        "replans": 1,
+        "flight_modes_seen": [
+          "GUIDED",
+          "LAND"
+        ],
+        "setpoints_on_wire": 851,
+        "companion_mode_requests": 1,
+        "disarmed": true
+      }
+    },
+    "test_1b_slz_off_beam_hazard_vision_abort": {
+      "outcome": "passed",
+      "metrics": {
+        "state_sequence": [
+          "APPROACH",
+          "EVAL_SLZ",
+          "DESCEND",
+          "ABORT_CLIMB",
+          "REPLAN_OFFSET",
+          "EVAL_SLZ",
+          "DESCEND",
+          "TOUCHDOWN",
+          "IDLE"
+        ],
+        "abort_trigger": "vision",
+        "hazard_offset_from_pad_centre_m": 1.17,
+        "hazard_size_m": 0.6,
+        "abort_latency_s": 0.275,
+        "hazard_injected_at_agl_m": 3.57,
+        "abort_agl_m": 3.46,
+        "descent_overshoot_after_abort_m": 0.24,
+        "abort_climb_delta_m": 3.15,
+        "abort_climb_delta_truth_m": 3.62,
+        "replan_offset_m": 2.54,
+        "replan_offset_world_m": 2.54,
+        "touchdown_to_new_pad_m": 0.03,
+        "touchdown_to_hazard_m": 3.5,
+        "touchdown_nearest_obstacle_m": 3.08,
+        "touchdown_dist_home_m": 13.53,
+        "hazard_aborts": 1,
+        "replans": 1,
+        "flight_modes_seen": [
+          "GUIDED",
+          "LAND"
+        ],
+        "setpoints_on_wire": 822,
+        "companion_mode_requests": 1,
+        "disarmed": true
+      }
+    },
+    "test_2_gps_kill_flow_return_visual_home_landing": {
+      "outcome": "passed",
+      "metrics": {
+        "state_sequence": [
+          "SWITCH_SRC2",
+          "VERIFY_FLOW",
+          "RETURN",
+          "ACQUIRE_PAD",
+          "CENTER",
+          "DESCEND",
+          "TOUCHDOWN",
+          "IDLE",
+          "RESTORE_GPS",
+          "IDLE"
+        ],
+        "start_dist_home_truth_m": 20.76,
+        "src2_ack_latency_s": 0.05,
+        "command_order": [
+          "EKF_SOURCE_REQUEST",
+          "SRC2_ACTIVE",
+          "SIM_GPS"
+        ],
+        "flow_nav_verified": {
+          "settle_s": 11.9,
+          "ekf_flags": 367,
+          "pos_rel": true,
+          "pos_abs": false,
+          "gps_fix_type": 1,
+          "flow_quality": 51,
+          "range_m": 4.0,
+          "max_variance": 0.031
+        },
+        "gps_fix_types_during_return": [
+          1
+        ],
+        "gps_ok_samples_during_return": 0,
+        "ekf_flags_during_return": [
+          "0x16f"
+        ],
+        "peak_ekf_variance_during_return": 0.033,
+        "min_flow_quality_during_return": 51,
+        "return_alt_min_m": 4.0,
+        "return_alt_max_m": 4.02,
+        "visual_home_lock": true,
+        "dead_reckoning_drift_at_lock_m": 0.49,
+        "return_error_truth_m": 0.06,
+        "return_error_ekf_m": 0.22,
+        "degraded_flow_events": 0,
+        "kill_to_touchdown_s": 39.6,
+        "nav_sources_seen": [
+          "GPS M10 [EK3_SRC1]",
+          "OPTFLOW + LIDAR [EK3_SRC2]"
+        ],
+        "flight_modes_seen": [
+          "GUIDED",
+          "LAND"
+        ],
+        "gps_restored_to_src1": true,
+        "ekf_source_set_after_restore": 1,
+        "disarmed": true
+      }
+    },
+    "test_3_tap_to_inspect_orbit": {
+      "outcome": "passed",
+      "metrics": {
+        "state_sequence": [
+          "TRANSIT",
+          "ORBIT",
+          "EXIT_HOVER",
+          "IDLE"
+        ],
+        "tap_uv": [
+          0.579,
+          0.139
+        ],
+        "tap_target_error_m": 0.01,
+        "radius_cmd_m": 4.0,
+        "radius_mean_truth_m": 4.21,
+        "radius_min_truth_m": 4.02,
+        "radius_max_truth_m": 4.27,
+        "radius_max_error_truth_m": 0.27,
+        "radius_mean_ekf_m": 4.2,
+        "alt_cmd_m": 7.8,
+        "alt_mean_truth_m": 7.81,
+        "orbit_speed_mean_ms": 1.34,
+        "orbit_duration_s": 21.7,
+        "progress_deg": 360.3,
+        "frames_captured": 8,
+        "frame_files_on_disk": 8,
+        "frame_azimuths_deg": [
+          225.9,
+          271.8,
+          316.1,
+          1.8,
+          46.1,
+          91.1,
+          136.2,
+          181.7
+        ],
+        "frame_progress_deg": [
+          0.0,
+          45.9,
+          90.2,
+          135.9,
+          180.2,
+          225.2,
+          270.3,
+          315.8
+        ],
+        "frames_with_target_in_view": 8,
+        "metadata_json": true,
+        "exit_hover_speed_ms": 0.05,
+        "setpoints_after_exit_hover": 0,
+        "flight_modes_seen": [
+          "GUIDED"
+        ],
+        "armed_in_guided_after_exit": true
+      }
+    },
+    "test_4_rc_mode_switch_override_yield": {
+      "outcome": "passed",
+      "metrics": {
+        "pilot_mode": "LOITER",
+        "flip_to_autopilot_mode_change_s": 0.262,
+        "flip_to_companion_yield_s": 0.283,
+        "mode_change_seen_to_yield_s": 0.02,
+        "last_setpoint_after_flip_s": 0.2,
+        "last_setpoint_age_at_yield_s": 0.049,
+        "setpoints_before_override": 263,
+        "setpoints_in_10s_after_yield": 0,
+        "mode_requests_after_yield": 0,
+        "command_refused_while_yielded": {
+          "ok": false,
+          "message": "YIELDED_TO_PILOT: re-engage required"
+        },
+        "state_after_pilot_returned_to_guided": "YIELDED_TO_PILOT",
+        "setpoints_while_latched_in_guided": 0,
+        "command_refused_while_latched": {
+          "ok": false,
+          "message": "YIELDED_TO_PILOT: re-engage required"
+        },
+        "engage_result": {
+          "ok": true,
+          "message": "autonomy re-engaged"
+        },
+        "setpoints_after_engage_and_hold": 31,
+        "manual_override_count": 1,
+        "state_sequence": [
+          "TRANSIT",
+          "ORBIT",
+          "YIELDED_TO_PILOT",
+          "IDLE",
+          "HOLD"
+        ]
+      }
+    },
+    "test_5_autonomy_parameter_names_exist_in_arducopter": {
+      "outcome": "passed",
+      "metrics": {
+        "names_in_file": 48,
+        "names_found_in_sitl": 47,
+        "names_missing_in_sitl": [
+          "MAV4_OPTIONS"
+        ],
+        "mirrored_values_checked": 18,
+        "mirrored_values_mismatched": {}
+      }
+    }
+  },
+  "passed": 6,
+  "failed": 0,
+  "skipped": 0
+}
