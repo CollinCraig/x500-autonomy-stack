@@ -1,0 +1,17 @@
+# battery_zeee_lipo.param
+# Battery overlay for the Holybro X500 V2: Zeee 4S LiPo 5200 mAh.
+# Generated from src/x500_companion/battery_profiles.py by scripts/make_battery_params.py.
+# Load after params/x500_autonomy_ek3_src2.param. It replaces the battery lines of that file.
+# Start the companion with the matching --battery option so both layers use the same voltages.
+# BATT_CAPACITY is the nominal pack capacity. Set it to the label of the pack that is flown.
+# No end-of-line comments: Mission Planner drops lines that have text after the value.
+# None of these values has flown on the airframe yet.
+
+BATT_CAPACITY,5200
+BATT_LOW_VOLT,14.4
+BATT_CRT_VOLT,14
+BATT_ARM_VOLT,14.8
+BATT_FS_LOW_ACT,2
+BATT_FS_CRT_ACT,1
+MOT_BAT_VOLT_MAX,16.8
+MOT_BAT_VOLT_MIN,13.2

@@ -25,6 +25,7 @@ from dataclasses import dataclass, replace
 from enum import Enum
 
 from .config import SafetyConfig
+from .geometry import latlon_from_ne, ne_from_latlon
 from .telemetry import VehicleState
 
 GUIDED_ONLY = frozenset({"GUIDED"})
@@ -55,6 +56,10 @@ class Setpoint:
     ve: float = 0.0
     vd: float = 0.0
     yaw: float | None = None
+    # Only for kind "global": latitude, longitude and height above home.
+    lat: float = 0.0
+    lon: float = 0.0
+    alt_m: float = 0.0
 
     @classmethod
     def position(cls, north: float, east: float, down: float, yaw: float | None = None) -> "Setpoint":
@@ -76,6 +81,31 @@ class Setpoint:
         yaw: float | None = None,
     ) -> "Setpoint":
         return cls("posvel", north, east, down, vn, ve, vd, yaw)
+
+    @classmethod
+    def global_position(cls, lat: float, lon: float, alt_m: float, yaw: float | None = None) -> "Setpoint":
+        """A GUIDED fly-to in latitude, longitude and height above home."""
+        return cls("global", yaw=yaw, lat=lat, lon=lon, alt_m=alt_m)
+
+
+@dataclass(frozen=True)
+class TargetCheck:
+    """Result of checking a fly-to coordinate against the envelope."""
+
+    ok: bool
+    code: str = "OK"
+    message: str = ""
+    distance_home_m: float = 0.0
+    limit_m: float = 0.0
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "ok": self.ok,
+            "code": self.code,
+            "message": self.message,
+            "distance_home_m": round(self.distance_home_m, 2),
+            "limit_m": round(self.limit_m, 2),
+        }
 
 
 @dataclass(frozen=True)
@@ -249,6 +279,47 @@ class SafetyEnvelope:
             return False, "outside the geofence"
         return True, "ok"
 
+    # Fly-to target check ------------------------------------------------
+
+    def fence_limit_m(self) -> float:
+        return max(0.0, self.config.geofence_radius_m - self.config.geofence_margin_m)
+
+    def check_target(self, lat: float, lon: float, alt_m: float, state: VehicleState) -> TargetCheck:
+        """Accept or reject a latitude, longitude and height above home.
+
+        Unlike filter_setpoint this never clamps. An operator who taps a point
+        outside the envelope gets a refusal, not a different destination.
+        """
+        cfg = self.config
+        limit = self.fence_limit_m()
+        values = (lat, lon, alt_m)
+        if not all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) for v in values):
+            return TargetCheck(False, "INVALID_COORDINATE", "latitude, longitude and altitude must be finite numbers", limit_m=limit)
+        if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0) or (lat == 0.0 and lon == 0.0):
+            return TargetCheck(False, "INVALID_COORDINATE", "latitude and longitude are not a valid position", limit_m=limit)
+        if not state.home_known:
+            return TargetCheck(False, "HOME_UNKNOWN", "home position is not known, the geofence cannot be checked", limit_m=limit)
+        north, east = ne_from_latlon(lat, lon, state.home_lat, state.home_lon)
+        dist = math.hypot(north, east)
+        if dist > limit:
+            return TargetCheck(
+                False,
+                "GEOFENCE",
+                "target is %.1f m from home, outside the %.0f m geofence (%.0f m usable inside the margin)"
+                % (dist, cfg.geofence_radius_m, limit),
+                dist,
+                limit,
+            )
+        if alt_m > cfg.alt_ceiling_m:
+            return TargetCheck(
+                False, "ALTITUDE_CEILING", "%.1f m is above the %.1f m ceiling" % (alt_m, cfg.alt_ceiling_m), dist, limit
+            )
+        if alt_m < cfg.alt_floor_m:
+            return TargetCheck(
+                False, "ALTITUDE_FLOOR", "%.1f m is below the %.1f m floor" % (alt_m, cfg.alt_floor_m), dist, limit
+            )
+        return TargetCheck(True, distance_home_m=dist, limit_m=limit)
+
     # Setpoint filter ----------------------------------------------------
 
     def filter_setpoint(self, sp: Setpoint, state: VehicleState) -> tuple[Setpoint, tuple[str, ...]]:
@@ -257,6 +328,25 @@ class SafetyEnvelope:
         notes: list[str] = []
         out = sp
         fence = max(0.0, cfg.geofence_radius_m - cfg.geofence_margin_m)
+
+        if sp.kind == "global":
+            # The command layer has already refused targets outside the envelope.
+            # This is the second, independent layer: clamp anything that slips through.
+            lat, lon, alt = sp.lat, sp.lon, sp.alt_m
+            if state.home_known:
+                dn, de = ne_from_latlon(lat, lon, state.home_lat, state.home_lon)
+                dist = math.hypot(dn, de)
+                if dist > fence:
+                    scale = fence / dist
+                    lat, lon = latlon_from_ne(dn * scale, de * scale, state.home_lat, state.home_lon)
+                    notes.append("GEOFENCE_CLAMP")
+            if alt > cfg.alt_ceiling_m:
+                alt = cfg.alt_ceiling_m
+                notes.append("CEILING_CLAMP")
+            elif alt < cfg.alt_floor_m:
+                alt = cfg.alt_floor_m
+                notes.append("FLOOR_CLAMP")
+            out = replace(out, lat=lat, lon=lon, alt_m=alt)
 
         if sp.kind in ("position", "posvel"):
             dn = sp.north - state.home_north

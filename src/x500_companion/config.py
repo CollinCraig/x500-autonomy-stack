@@ -135,13 +135,31 @@ class OrbitConfig:
 
 
 @dataclass(frozen=True)
+class GotoConfig:
+    """Tap-to-GoTo: a GUIDED fly-to at a latitude, longitude and height above home."""
+
+    default_alt_m: float = 10.0
+    arrive_horizontal_m: float = 1.0
+    arrive_vertical_m: float = 0.6
+    arrive_speed_ms: float = 0.5
+    # The global target is repeated at this interval while the vehicle is in transit.
+    resend_s: float = 1.0
+    timeout_margin_s: float = 30.0
+    timeout_factor: float = 3.0
+
+
+@dataclass(frozen=True)
 class StackConfig:
     camera: CameraConfig = field(default_factory=CameraConfig)
     safety: SafetyConfig = field(default_factory=SafetyConfig)
     slz: SLZConfig = field(default_factory=SLZConfig)
     gps_denied: GpsDeniedConfig = field(default_factory=GpsDeniedConfig)
     orbit: OrbitConfig = field(default_factory=OrbitConfig)
+    goto: GotoConfig = field(default_factory=GotoConfig)
     loop_rate_hz: float = 20.0
+    # Loop rate while a mission or parameter transfer is running, so request and
+    # response pairs are not paced by the control period.
+    transfer_rate_hz: float = 100.0
     # In SITL the companion-side world adds injected obstacles to the range
     # profile, because the autopilot's simulated rangefinder cannot see them.
     range_profile_overlay: bool = False

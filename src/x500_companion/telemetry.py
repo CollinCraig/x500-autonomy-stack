@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from typing import Any, Deque
 
 from .config import MTF01P_MAX_RANGE_M, MTF01P_MIN_RANGE_M
-from .geometry import ne_from_latlon
+from .geometry import latlon_from_ne, ne_from_latlon
 
 COPTER_MODES: dict[int, str] = {
     0: "STABILIZE",
@@ -62,6 +62,22 @@ MAV_AUTOPILOT_INVALID = 8
 MAV_SENSOR_ROTATION_PITCH_270 = 25
 MAV_CMD_SET_EKF_SOURCE_SET = 42007
 MAV_RESULT_ACCEPTED = 0
+
+# MISSION_CURRENT.mission_state values (MISSION_STATE enum).
+MISSION_STATES: dict[int, str] = {
+    0: "UNKNOWN",
+    1: "NO_MISSION",
+    2: "NOT_STARTED",
+    3: "ACTIVE",
+    4: "PAUSED",
+    5: "COMPLETE",
+}
+
+RC_CHANNEL_COUNT = 8
+TRAIL_MAX_POINTS = 600
+TRAIL_MIN_STEP_M = 0.5
+TRAIL_MAX_INTERVAL_S = 2.0
+STATUSTEXT_MAX = 200
 
 # Resting-voltage estimate decay used for sag tracking, in volts per second.
 REST_VOLTAGE_DECAY_V_S = 0.005
@@ -153,7 +169,50 @@ class VehicleState:
     world_origin_lat: float = 0.0
     world_origin_lon: float = 0.0
     world_origin_alt_m: float = 0.0
-    statustext: Deque[tuple[float, int, str]] = field(default_factory=lambda: deque(maxlen=60))
+    statustext: Deque[tuple[float, int, str]] = field(default_factory=lambda: deque(maxlen=STATUSTEXT_MAX))
+    # Global position (GLOBAL_POSITION_INT)
+    global_lat: float = 0.0
+    global_lon: float = 0.0
+    global_alt_msl_m: float = 0.0
+    global_alt_rel_m: float = 0.0
+    global_hdg_deg: float | None = None
+    global_t: float = -1.0
+    # Raw GPS position (GPS_RAW_INT), used when no fused position is reported
+    gps_lat: float = 0.0
+    gps_lon: float = 0.0
+    gps_alt_msl_m: float = 0.0
+    # VFR_HUD
+    hud_airspeed_ms: float = 0.0
+    hud_groundspeed_ms: float = 0.0
+    hud_heading_deg: float = 0.0
+    hud_climb_ms: float = 0.0
+    hud_throttle_pct: int = 0
+    hud_t: float = -1.0
+    # RC input (RC_CHANNELS), PWM in microseconds
+    rc_channels: list[int] = field(default_factory=lambda: [0] * RC_CHANNEL_COUNT)
+    rc_chancount: int = 0
+    rc_rssi: int = 255
+    rc_t: float = -1.0
+    # Mission progress (MISSION_CURRENT, MISSION_ITEM_REACHED)
+    mission_seq: int = -1
+    mission_total: int = -1
+    mission_state_id: int = 0
+    mission_reached_seq: int = -1
+    # Every MISSION_ITEM_REACHED in order, so two reports between two control
+    # ticks, or the same item reached again after a restart, are both seen.
+    # ArduCopter reports DO items too: a navigation item that is followed by a
+    # DO item is reported with the sequence number of that DO item.
+    mission_reached_count: int = 0
+    mission_reached_log: Deque[int] = field(default_factory=lambda: deque(maxlen=64))
+    mission_t: float = -1.0
+    # Vibration (VIBRATION), m/s/s
+    vib_x: float = 0.0
+    vib_y: float = 0.0
+    vib_z: float = 0.0
+    vib_clipping: int = 0
+    vib_t: float = -1.0
+    # Breadcrumb trail: [lat, lon, alt_rel_m, t]
+    trail: Deque[tuple[float, float, float, float]] = field(default_factory=lambda: deque(maxlen=TRAIL_MAX_POINTS))
 
     # Derived quantities -------------------------------------------------
 
@@ -218,6 +277,63 @@ class VehicleState:
         if self.ekf_source_set == 2:
             return "OPTFLOW + LIDAR [EK3_SRC2]"
         return "GPS M10 [EK3_SRC1]"
+
+    # Global position and flight instruments -----------------------------
+
+    @property
+    def position_known(self) -> bool:
+        """True when a latitude and longitude for the vehicle is available."""
+        if self.global_t >= 0.0 and (self.global_lat != 0.0 or self.global_lon != 0.0):
+            return True
+        if self.origin_known and self.local_t >= 0.0:
+            return True
+        return self.gps_t >= 0.0 and self.gps_ok
+
+    @property
+    def latlon(self) -> tuple[float, float]:
+        """Best latitude and longitude: fused global, else local NED on the EKF origin, else raw GPS."""
+        if self.global_t >= 0.0 and (self.global_lat != 0.0 or self.global_lon != 0.0):
+            return self.global_lat, self.global_lon
+        if self.origin_known and self.local_t >= 0.0:
+            return latlon_from_ne(self.north, self.east, self.origin_lat, self.origin_lon)
+        return self.gps_lat, self.gps_lon
+
+    @property
+    def alt_msl_m(self) -> float:
+        if self.global_t >= 0.0:
+            return self.global_alt_msl_m
+        if self.home_known:
+            return self.home_alt_m + self.alt_rel_home_m
+        return self.gps_alt_msl_m
+
+    @property
+    def heading_deg(self) -> float:
+        """Compass heading in degrees, 0 to 360."""
+        if self.hud_t >= 0.0 and self.attitude_t < 0.0:
+            return self.hud_heading_deg % 360.0
+        return math.degrees(self.yaw) % 360.0
+
+    @property
+    def groundspeed_ms(self) -> float:
+        if self.local_t >= 0.0:
+            return self.ground_speed_ms
+        return self.hud_groundspeed_ms
+
+    @property
+    def climb_rate_ms(self) -> float:
+        """Vertical speed, positive up."""
+        if self.local_t >= 0.0:
+            return -self.vd
+        return self.hud_climb_ms
+
+    @property
+    def vib_rms(self) -> float:
+        """Root mean square of the three VIBRATION axes, m/s/s."""
+        return math.sqrt((self.vib_x * self.vib_x + self.vib_y * self.vib_y + self.vib_z * self.vib_z) / 3.0)
+
+    @property
+    def mission_state(self) -> str:
+        return MISSION_STATES.get(self.mission_state_id, "UNKNOWN")
 
     def to_dict(self, now: float) -> dict[str, Any]:
         age = self.heartbeat_age(now)
@@ -285,9 +401,45 @@ class VehicleState:
                 "north": round(self.home_north, 3),
                 "east": round(self.home_east, 3),
                 "dist_m": round(self.dist_home_m, 2),
+                "lat": round(self.home_lat, 7),
+                "lon": round(self.home_lon, 7),
+                "alt_m": round(self.home_alt_m, 2),
             },
             "agl_m": round(self.agl_m, 3),
             "alt_rel_home_m": round(self.alt_rel_home_m, 3),
+            # Flat v2 fields for the primary flight display and the map.
+            "roll_deg": round(math.degrees(self.roll), 2),
+            "pitch_deg": round(math.degrees(self.pitch), 2),
+            "yaw_deg": round(math.degrees(self.yaw), 2),
+            "heading_deg": round(self.heading_deg, 1),
+            "groundspeed_ms": round(self.groundspeed_ms, 2),
+            "airspeed_ms": round(self.hud_airspeed_ms, 2),
+            "climb_rate_ms": round(self.climb_rate_ms, 2),
+            "throttle_pct": self.hud_throttle_pct,
+            "alt_rel_m": round(self.alt_rel_home_m, 2),
+            "alt_msl_m": round(self.alt_msl_m, 2),
+            "position_known": self.position_known,
+            "lat": round(self.latlon[0], 7),
+            "lon": round(self.latlon[1], 7),
+            "gps_sats": self.gps_sats,
+            "gps_hdop": round(self.gps_hdop, 2),
+            "gps_fix_type": self.gps_fix_type,
+            "home_lat": round(self.home_lat, 7),
+            "home_lon": round(self.home_lon, 7),
+            "home_alt_m": round(self.home_alt_m, 2),
+            "rc_channels": list(self.rc_channels[:RC_CHANNEL_COUNT]),
+            "rc_rssi": self.rc_rssi,
+            "rc_valid": self.rc_t >= 0.0 and self.rc_chancount > 0,
+            "vibration": {
+                "x": round(self.vib_x, 3),
+                "y": round(self.vib_y, 3),
+                "z": round(self.vib_z, 3),
+                "rms": round(self.vib_rms, 3),
+                "clipping": self.vib_clipping,
+            },
+            "mission_current_seq": self.mission_seq,
+            "mission_count": self.mission_total,
+            "mission_state": self.mission_state,
             "truth": (
                 {
                     "north": round(self.truth_north, 3),
@@ -352,6 +504,9 @@ class TelemetryStore:
         sats = int(msg.satellites_visible)
         s.gps_sats = 0 if sats == 255 else sats
         s.gps_hdop = 99.99 if msg.eph == 65535 else msg.eph / 100.0
+        s.gps_lat = msg.lat * 1e-7
+        s.gps_lon = msg.lon * 1e-7
+        s.gps_alt_msl_m = msg.alt / 1000.0
         s.gps_t = now
 
     def _on_distance_sensor(self, msg: Any, now: float) -> None:
@@ -388,11 +543,83 @@ class TelemetryStore:
         s.north, s.east, s.down = float(msg.x), float(msg.y), float(msg.z)
         s.vn, s.ve, s.vd = float(msg.vx), float(msg.vy), float(msg.vz)
         s.local_t = now
+        if s.global_t < 0.0:
+            # No fused global position on this link: build the trail from local NED.
+            self._update_trail(now)
 
     def _on_attitude(self, msg: Any, now: float) -> None:
         s = self.state
         s.roll, s.pitch, s.yaw = float(msg.roll), float(msg.pitch), float(msg.yaw)
         s.attitude_t = now
+
+    def _on_global_position_int(self, msg: Any, now: float) -> None:
+        s = self.state
+        s.global_lat = msg.lat * 1e-7
+        s.global_lon = msg.lon * 1e-7
+        s.global_alt_msl_m = msg.alt / 1000.0
+        s.global_alt_rel_m = msg.relative_alt / 1000.0
+        s.global_hdg_deg = None if int(msg.hdg) == 65535 else msg.hdg / 100.0
+        s.global_t = now
+        self._update_trail(now)
+
+    def _on_vfr_hud(self, msg: Any, now: float) -> None:
+        s = self.state
+        s.hud_airspeed_ms = float(msg.airspeed)
+        s.hud_groundspeed_ms = float(msg.groundspeed)
+        s.hud_heading_deg = float(msg.heading)
+        s.hud_climb_ms = float(msg.climb)
+        s.hud_throttle_pct = int(msg.throttle)
+        s.hud_t = now
+
+    def _on_rc_channels(self, msg: Any, now: float) -> None:
+        s = self.state
+        s.rc_channels = [int(getattr(msg, "chan%d_raw" % i)) for i in range(1, RC_CHANNEL_COUNT + 1)]
+        s.rc_chancount = int(msg.chancount)
+        s.rc_rssi = int(msg.rssi)
+        s.rc_t = now
+
+    def _on_mission_current(self, msg: Any, now: float) -> None:
+        s = self.state
+        s.mission_seq = int(msg.seq)
+        total = int(getattr(msg, "total", 0) or 0)
+        # 65535 means "not supported by this autopilot" in the extension field.
+        s.mission_total = -1 if total == 65535 else total
+        s.mission_state_id = int(getattr(msg, "mission_state", 0) or 0)
+        s.mission_t = now
+
+    def _on_mission_item_reached(self, msg: Any, now: float) -> None:
+        s = self.state
+        s.mission_reached_seq = int(msg.seq)
+        s.mission_reached_count += 1
+        s.mission_reached_log.append(int(msg.seq))
+
+    def _on_vibration(self, msg: Any, now: float) -> None:
+        s = self.state
+        s.vib_x = float(msg.vibration_x)
+        s.vib_y = float(msg.vibration_y)
+        s.vib_z = float(msg.vibration_z)
+        s.vib_clipping = int(msg.clipping_0) + int(msg.clipping_1) + int(msg.clipping_2)
+        s.vib_t = now
+
+    def _update_trail(self, now: float) -> None:
+        """Append to the breadcrumb trail when the vehicle has moved or time has passed."""
+        s = self.state
+        if not s.armed or not s.position_known:
+            return
+        lat, lon = s.latlon
+        # A link that only carries GLOBAL_POSITION_INT has no local height.
+        alt = s.global_alt_rel_m if s.local_t < 0.0 and s.global_t >= 0.0 else s.alt_rel_home_m
+        if s.trail:
+            last = s.trail[-1]
+            north, east = ne_from_latlon(lat, lon, last[0], last[1])
+            moved = math.hypot(north, east) >= TRAIL_MIN_STEP_M or abs(alt - last[2]) >= TRAIL_MIN_STEP_M
+            if not moved and now - last[3] < TRAIL_MAX_INTERVAL_S:
+                return
+            if not moved:
+                # Hovering: refresh the timestamp of the last point instead of stacking points.
+                s.trail[-1] = (last[0], last[1], last[2], now)
+                return
+        s.trail.append((round(lat, 7), round(lon, 7), round(alt, 2), round(now, 2)))
 
     def _on_sys_status(self, msg: Any, now: float) -> None:
         voltage = msg.voltage_battery / 1000.0
