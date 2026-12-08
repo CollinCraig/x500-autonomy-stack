@@ -1,7 +1,7 @@
 {
   "name": "X500 Field Console",
   "short_name": "X500 Console",
-  "description": "Field console for the X500 V2 onboard autonomy stack.",
+  "description": "Ground control station for the X500 V2 onboard autonomy stack: fly, plan, system and logs.",
   "id": "/",
   "start_url": "/",
   "scope": "/",

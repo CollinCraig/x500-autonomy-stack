@@ -32,20 +32,37 @@
       </svg>
       <div class="brand-text">
         <span class="brand-title">X500 FIELD CONSOLE</span>
-        <span class="brand-sub" id="sessionTag">ONBOARD AUTONOMY</span>
+        <span class="brand-sub" id="sessionTag">GROUND CONTROL</span>
       </div>
     </div>
+    <nav class="tabs" id="tabs" role="tablist" aria-label="Console tabs">
+      <button class="tab" id="tabFly" data-tab="fly" role="tab" aria-selected="true" aria-controls="panelFly" type="button">FLY</button>
+      <button class="tab" id="tabPlan" data-tab="plan" role="tab" aria-selected="false" aria-controls="panelPlan" type="button">PLAN</button>
+      <button class="tab" id="tabSystem" data-tab="system" role="tab" aria-selected="false" aria-controls="panelSystem" type="button">SYSTEM</button>
+      <button class="tab" id="tabLogs" data-tab="logs" role="tab" aria-selected="false" aria-controls="panelLogs" type="button">LOGS</button>
+    </nav>
     <div class="badges">
       <span class="badge" id="linkBadge" data-level="bad">NO LINK</span>
       <span class="badge badge-mode" id="modeBadge">MODE</span>
       <span class="badge" id="armedBadge" data-level="idle">DISARMED</span>
       <span class="pill" id="autonomyPill" data-level="idle">IDLE</span>
     </div>
-    <div class="nav-source" id="navSource" data-src="1">
-      <span class="nav-label">NAV</span>
-      <span class="nav-value" id="navValue">GPS M10 [EK3_SRC1]</span>
-    </div>
+    <button class="btn btn-hold" id="btnHold" data-cmd="hold" type="button" aria-label="Hold position, abort the manoeuvre">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14M16 5v14" stroke="currentColor" stroke-width="3.4" stroke-linecap="round"/></svg>
+      <span>HOLD</span><i>ABORT</i>
+    </button>
   </header>
+
+  <div class="strip" id="telemetryStrip" aria-label="Telemetry">
+    <span class="cell" id="cellBatt" data-level="idle"><i>BATT</i><b id="tmBattV">--.-- V</b><b id="tmBattPct">-- %</b><em id="tmBattProfile">4S</em></span>
+    <span class="cell" id="cellGps" data-level="idle"><i>GPS</i><b id="tmGps">0 SATS</b><em id="tmFix">NO FIX</em></span>
+    <span class="cell nav-source" id="navSource" data-src="1"><i>NAV</i><b class="nav-value" id="navValue">GPS M10 [EK3_SRC1]</b></span>
+    <span class="cell"><i>AGL</i><b id="tmAgl">0.0 m</b></span>
+    <span class="cell"><i>GS</i><b id="tmGs">0.0 m/s</b></span>
+    <span class="cell"><i>ALT</i><b id="tmAlt">0.0 m</b></span>
+    <span class="cell"><i>HDG</i><b id="tmHdg">000</b></span>
+    <span class="cell"><i>HOME</i><b id="tmHome">0.0 m</b></span>
+  </div>
 
   <div class="banner hidden" id="banner" role="alert">
     <div class="banner-text">
@@ -55,146 +72,441 @@
     <button class="btn btn-engage" id="btnEngage" data-cmd="engage" type="button">RE-ENGAGE</button>
   </div>
 
-  <main class="layout">
+  <main class="panels">
 
-    <section class="col-main">
-      <div class="video-wrap" id="videoWrap">
-        <img id="video" class="video" alt="OV9281 downward camera" draggable="false">
-        <canvas id="overlay" class="overlay"></canvas>
-        <div class="video-tag tag-left" id="camTag">OV9281 MONO 110 DEG</div>
-        <div class="video-tag tag-right" id="detTag">DETECTOR</div>
-        <div class="video-tag tag-bottom hidden" id="tapHint">TAP A GROUND TARGET TO ORBIT</div>
-        <div class="no-video" id="noVideo">WAITING FOR CAMERA</div>
-      </div>
-
-      <div class="actions actions-primary">
-        <button class="btn btn-go" id="btnSafeLand" data-cmd="safe_land" type="button">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v11M7 10l5 5 5-5M4 20h16" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
-          <span>SAFE LAND</span>
-        </button>
-        <button class="btn btn-warn sim-only" id="btnInject" data-cmd="inject_hazard" type="button">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 2 21h20L12 3zM12 10v5M12 18v.5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
-          <span>INJECT HAZARD ABORT</span>
-        </button>
-        <button class="btn btn-warn" id="btnGpsKill" data-cmd="gps_kill" type="button">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8" fill="none" stroke="currentColor" stroke-width="2.2"/><path d="M5 5l14 14" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg>
-          <span>GPS-KILL TEST</span>
-        </button>
-        <button class="btn btn-info" id="btnOrbit" type="button" aria-pressed="false">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8" fill="none" stroke="currentColor" stroke-width="2.2" stroke-dasharray="4 3"/><circle cx="12" cy="12" r="2.2" fill="currentColor"/></svg>
-          <span>TAP-TO-ORBIT</span>
-        </button>
-        <button class="btn btn-hold" id="btnHold" data-cmd="hold" type="button">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14M16 5v14" stroke="currentColor" stroke-width="3.4" stroke-linecap="round"/></svg>
-          <span>HOLD</span>
-        </button>
-        <button class="btn btn-rtl" id="btnRtl" data-cmd="rtl" type="button">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 11.5 12 4l9 7.5M6 10v10h12V10" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
-          <span>RTL</span>
-        </button>
-      </div>
-
-      <div class="actions actions-secondary">
-        <button class="btn btn-ghost" id="btnSummary" type="button">FLIGHT SUMMARY</button>
-        <button class="btn btn-ghost" id="btnGpsRestore" data-cmd="gps_restore" type="button">GPS RESTORE</button>
-        <button class="btn btn-ghost sim-only" id="btnTakeoff" data-cmd="takeoff" type="button">SIM TAKEOFF</button>
-        <button class="btn btn-ghost sim-only" id="btnClear" data-cmd="clear_hazards" type="button">CLEAR HAZARDS</button>
-        <button class="btn btn-ghost sim-only" id="btnLandNow" data-cmd="land_now" type="button">SIM LAND</button>
-      </div>
-
-      <div class="card timeline-card">
-        <div class="card-head">
-          <span class="card-title">EVENT TIMELINE</span>
-          <span class="card-note" id="timelineNote">0 events</span>
+    <!-- FLY ============================================================ -->
+    <section class="panel panel-fly" id="panelFly" data-panel="fly" role="tabpanel" aria-labelledby="tabFly">
+      <div class="stage" id="flyStage">
+        <div class="pane pane-map" id="mapPane">
+          <canvas id="flyMap" class="map-canvas" aria-label="Map"></canvas>
         </div>
-        <ol class="timeline" id="timeline"></ol>
+        <div class="pane pane-cam" id="camPane">
+          <div class="video-wrap" id="videoWrap">
+            <img id="video" class="video" alt="OV9281 downward camera" draggable="false">
+            <canvas id="overlay" class="overlay"></canvas>
+            <div class="video-tag tag-left" id="camTag">OV9281 MONO 110 DEG</div>
+            <div class="video-tag tag-right" id="detTag">DETECTOR</div>
+            <div class="video-tag tag-bottom hidden" id="tapHint">TAP A GROUND TARGET TO ORBIT</div>
+            <div class="no-video" id="noVideo">WAITING FOR CAMERA</div>
+          </div>
+        </div>
+        <div class="pfd-wrap hidden" id="pfdWrap">
+          <canvas id="pfd" class="pfd" width="260" height="190" aria-label="Primary flight display"></canvas>
+        </div>
+        <div class="stage-note" id="stageNote">TAP THE MAP TO FLY THERE</div>
+        <div class="map-tools" id="flyTools">
+          <button class="btn btn-tool btn-zoom" id="btnZoomIn" type="button" aria-label="Zoom in">+</button>
+          <button class="btn btn-tool btn-zoom" id="btnZoomOut" type="button" aria-label="Zoom out">-</button>
+          <button class="btn btn-tool" id="btnFollow" type="button" aria-pressed="true">FOLLOW</button>
+          <button class="btn btn-tool" id="btnPfd" type="button" aria-pressed="false">PFD</button>
+          <button class="btn btn-tool" id="btnSwap" type="button" aria-pressed="false">SWAP</button>
+          <button class="btn btn-tool" id="btnCacheArea" type="button">CACHE</button>
+        </div>
+        <div class="popover hidden" id="flyPop" role="dialog" aria-label="Fly here">
+          <div class="pop-head"><span class="pop-title">FLY HERE</span><span class="pop-coord" id="flyPopCoord"></span></div>
+          <div class="pop-row"><span>FROM HOME</span><b id="flyPopDist">0.0 m</b></div>
+          <div class="pop-warn hidden" id="flyPopWarn"></div>
+          <div class="pop-alt">
+            <button class="btn btn-step" id="flyAltDown" type="button" aria-label="Lower altitude">-</button>
+            <label class="field"><span>ALT m</span><input id="flyAlt" type="number" inputmode="decimal" step="1" min="1" max="120" value="10"></label>
+            <button class="btn btn-step" id="flyAltUp" type="button" aria-label="Raise altitude">+</button>
+          </div>
+          <div class="pop-msg hidden" id="flyPopMsg" role="alert"></div>
+          <div class="pop-actions">
+            <button class="btn btn-ghost" id="btnFlyCancel" type="button">CANCEL</button>
+            <button class="btn btn-go" id="btnFlyGo" type="button">FLY HERE</button>
+          </div>
+        </div>
+      </div>
+
+      <aside class="side">
+        <div class="card actions-card">
+          <div class="card-head">
+            <span class="card-title">SLIDE TO CONFIRM</span>
+            <span class="card-note" id="slideNote">drag the handle right</span>
+          </div>
+          <div class="slides">
+            <div class="slide" data-slide="arm" data-cmd="arm" data-level="warn" role="button" tabindex="0" aria-label="Slide to confirm ARM">
+              <div class="slide-fill"></div><span class="slide-label">ARM</span>
+              <span class="slide-thumb" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M6 6l6 6-6 6M13 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+            </div>
+            <div class="slide" data-slide="takeoff" data-cmd="guided_takeoff" data-level="go" role="button" tabindex="0" aria-label="Slide to confirm TAKEOFF">
+              <div class="slide-fill"></div><span class="slide-label">TAKEOFF</span>
+              <span class="slide-thumb" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M6 6l6 6-6 6M13 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+            </div>
+            <div class="slide" data-slide="mission" data-cmd="mission_start" data-level="info" role="button" tabindex="0" aria-label="Slide to confirm START MISSION">
+              <div class="slide-fill"></div><span class="slide-label">START MISSION</span>
+              <span class="slide-thumb" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M6 6l6 6-6 6M13 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+            </div>
+            <div class="slide" data-slide="safe_land" data-cmd="safe_land" data-level="go" role="button" tabindex="0" aria-label="Slide to confirm SAFE LAND">
+              <div class="slide-fill"></div><span class="slide-label">SAFE LAND</span>
+              <span class="slide-thumb" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M6 6l6 6-6 6M13 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+            </div>
+            <div class="slide" data-slide="gps_kill" data-cmd="gps_kill" data-level="warn" role="button" tabindex="0" aria-label="Slide to confirm GPS-KILL TEST">
+              <div class="slide-fill"></div><span class="slide-label">GPS-KILL TEST</span>
+              <span class="slide-thumb" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M6 6l6 6-6 6M13 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+            </div>
+            <div class="slide" data-slide="rtl" data-cmd="rtl" data-level="bad" role="button" tabindex="0" aria-label="Slide to confirm RTL">
+              <div class="slide-fill"></div><span class="slide-label">RTL</span>
+              <span class="slide-thumb" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M6 6l6 6-6 6M13 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+            </div>
+          </div>
+          <div class="quick">
+            <button class="btn btn-info" id="btnOrbit" type="button" aria-pressed="false"><span>TAP-TO-ORBIT</span></button>
+            <button class="btn btn-warn sim-only" id="btnInject" data-cmd="inject_hazard" type="button"><span>INJECT HAZARD ABORT</span></button>
+            <button class="btn btn-ghost" id="btnGpsRestore" data-cmd="gps_restore" type="button">GPS RESTORE</button>
+            <button class="btn btn-ghost" id="btnDisarm" data-cmd="disarm" type="button">DISARM</button>
+            <button class="btn btn-ghost sim-only" id="btnTakeoff" data-cmd="takeoff" type="button">SIM TAKEOFF</button>
+            <button class="btn btn-ghost sim-only" id="btnLandNow" data-cmd="land_now" type="button">SIM LAND</button>
+            <button class="btn btn-ghost sim-only" id="btnClear" data-cmd="clear_hazards" type="button">CLEAR HAZARDS</button>
+            <button class="btn btn-ghost" id="btnSummary" type="button">FLIGHT SUMMARY</button>
+            <label class="field field-mode"><span>MODE</span>
+              <select id="modeSelect" aria-label="Flight mode">
+                <option value="GUIDED">GUIDED</option>
+                <option value="LOITER">LOITER</option>
+                <option value="LAND">LAND</option>
+              </select>
+            </label>
+            <button class="btn btn-ghost" id="btnSetMode" type="button">SET MODE</button>
+          </div>
+        </div>
+
+        <div class="card timeline-card">
+          <div class="card-head">
+            <span class="card-title">EVENT TIMELINE</span>
+            <span class="card-note" id="timelineNote">0 events</span>
+          </div>
+          <ol class="timeline" id="timeline"></ol>
+        </div>
+      </aside>
+    </section>
+
+    <!-- PLAN =========================================================== -->
+    <section class="panel panel-plan hidden" id="panelPlan" data-panel="plan" role="tabpanel" aria-labelledby="tabPlan">
+      <div class="plan-left">
+      <div class="stage" id="planStage">
+        <canvas id="planMap" class="map-canvas" aria-label="Mission planning map"></canvas>
+        <div class="stage-note" id="planHint">TAP THE MAP TO ADD A WAYPOINT</div>
+        <div class="map-tools">
+          <button class="btn btn-tool btn-zoom" id="planZoomIn" type="button" aria-label="Zoom in">+</button>
+          <button class="btn btn-tool btn-zoom" id="planZoomOut" type="button" aria-label="Zoom out">-</button>
+          <button class="btn btn-tool" id="planCenter" type="button">HOME</button>
+          <button class="btn btn-tool" id="planFit" type="button">FIT</button>
+        </div>
+        <div class="map-modes">
+          <button class="btn btn-seg" id="btnPlanAdd" type="button" aria-pressed="true">ADD WAYPOINTS</button>
+          <button class="btn btn-seg" id="btnPlanCorners" type="button" aria-pressed="false">SURVEY CORNERS</button>
+        </div>
+      </div>
+        <div class="survey-bar" id="surveyBar">
+          <label class="field"><span>SPACING m</span><input id="surveySpacing" type="number" inputmode="decimal" min="1" max="100" step="1" value="8"></label>
+          <label class="field"><span>ANGLE deg</span><input id="surveyAngle" type="number" inputmode="decimal" min="0" max="359" step="5" value="0"></label>
+          <label class="field"><span>ALT m</span><input id="surveyAlt" type="number" inputmode="decimal" min="1" max="120" step="1" value="10"></label>
+          <button class="btn btn-info" id="btnSurveyBox" type="button">USE DEFAULT TEST BOX</button>
+          <button class="btn btn-ghost" id="btnSurveyGen" type="button">GRID FROM CORNERS</button>
+          <span class="survey-note" id="surveyNote">SURVEY GRID: TAP 4 CORNERS IN SURVEY CORNERS MODE, OR USE THE DEFAULT TEST BOX</span>
+        </div>
+      </div>
+
+      <aside class="side side-plan">
+        <div class="card plan-tools">
+          <div class="toolbar">
+            <button class="btn btn-go" id="btnPlanUpload" type="button">UPLOAD</button>
+            <button class="btn btn-info" id="btnPlanDownload" type="button">DOWNLOAD</button>
+            <button class="btn btn-ghost" id="btnPlanImport" type="button">IMPORT</button>
+            <button class="btn btn-ghost" id="btnPlanExport" type="button">EXPORT</button>
+            <button class="btn btn-ghost" id="btnPlanClear" type="button">CLEAR</button>
+          </div>
+          <input class="hidden" id="planFile" type="file" accept=".waypoints,.txt,text/plain">
+          <div class="plan-status" id="planVehicle">VEHICLE MISSION: UNKNOWN</div>
+        </div>
+
+        <div class="card list-card">
+          <div class="card-head">
+            <span class="card-title">MISSION ITEMS</span>
+            <span class="card-note" id="planCount">0 items</span>
+          </div>
+          <div class="toolbar toolbar-4">
+            <button class="btn btn-ghost" id="btnAddTakeoff" type="button">+ TAKEOFF</button>
+            <button class="btn btn-ghost" id="btnAddSpeed" type="button">+ SPEED</button>
+            <button class="btn btn-ghost" id="btnAddRtl" type="button">+ RTL</button>
+            <button class="btn btn-ghost" id="btnAddLand" type="button">+ LAND</button>
+          </div>
+          <ol class="plan-list" id="planList"></ol>
+          <div class="editor hidden" id="planEditor">
+            <div class="fields fields-3">
+              <label class="field field-wide"><span>COMMAND</span>
+                <select id="edCommand" aria-label="Mission command">
+                  <option value="TAKEOFF">TAKEOFF</option>
+                  <option value="WAYPOINT">WAYPOINT</option>
+                  <option value="LOITER_TURNS">LOITER_TURNS</option>
+                  <option value="LOITER_TIME">LOITER_TIME</option>
+                  <option value="ROI">ROI</option>
+                  <option value="DO_CHANGE_SPEED">DO_CHANGE_SPEED</option>
+                  <option value="RTL">RTL</option>
+                  <option value="LAND">LAND</option>
+                </select>
+              </label>
+              <label class="field" data-for="TAKEOFF WAYPOINT LOITER_TURNS LOITER_TIME ROI"><span>ALT m</span><input id="edAlt" type="number" inputmode="decimal" step="1"></label>
+              <label class="field" data-for="WAYPOINT"><span>HOLD s</span><input id="edHold" type="number" inputmode="decimal" min="0" step="1"></label>
+              <label class="field" data-for="LOITER_TURNS"><span>TURNS</span><input id="edTurns" type="number" inputmode="decimal" min="0" step="1"></label>
+              <label class="field" data-for="LOITER_TURNS"><span>RADIUS m</span><input id="edRadius" type="number" inputmode="decimal" min="0" step="1"></label>
+              <label class="field" data-for="LOITER_TIME"><span>TIME s</span><input id="edTime" type="number" inputmode="decimal" min="0" step="1"></label>
+              <label class="field" data-for="DO_CHANGE_SPEED"><span>SPEED m/s</span><input id="edSpeed" type="number" inputmode="decimal" min="0" step="0.5"></label>
+              <label class="field" data-for="WAYPOINT LOITER_TURNS LOITER_TIME ROI LAND"><span>LAT</span><input id="edLat" type="number" inputmode="decimal" step="0.00001"></label>
+              <label class="field" data-for="WAYPOINT LOITER_TURNS LOITER_TIME ROI LAND"><span>LON</span><input id="edLon" type="number" inputmode="decimal" step="0.00001"></label>
+            </div>
+          </div>
+        </div>
+      </aside>
+
+      <div class="summary-bar" id="planSummary">
+        <span class="sum-cell"><i>ITEMS</i><b id="sumItems">0</b></span>
+        <span class="sum-cell"><i>DISTANCE</i><b id="sumDist">0 m</b></span>
+        <span class="sum-cell"><i>LIPO TIME</i><b id="sumLipo">--</b></span>
+        <span class="sum-cell"><i>LI-ION TIME</i><b id="sumLiion">--</b></span>
+        <span class="chip sum-fence" id="sumFence" data-level="idle">GEOFENCE --</span>
+        <span class="sum-msg" id="sumMsg">Tap the map to add waypoints, or generate a survey grid.</span>
+        <div class="slide slide-plan" data-slide="plan_mission" data-cmd="mission_start" data-level="info" role="button" tabindex="0" aria-label="Slide to confirm START MISSION">
+          <div class="slide-fill"></div><span class="slide-label">START MISSION</span>
+          <span class="slide-thumb" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M6 6l6 6-6 6M13 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+        </div>
       </div>
     </section>
 
-    <section class="col-hud">
+    <!-- SYSTEM ========================================================= -->
+    <section class="panel panel-system hidden" id="panelSystem" data-panel="system" role="tabpanel" aria-labelledby="tabSystem">
+      <div class="sys-col">
+        <div class="card" id="preflightCard">
+          <div class="card-head">
+            <span class="card-title">PREFLIGHT CHECKLIST</span>
+            <span class="chip" id="preflightSummary" data-level="idle">WAITING</span>
+          </div>
+          <ul class="lights" id="preflightList"></ul>
+        </div>
 
-      <div class="card" id="ekfCard">
-        <div class="card-head">
-          <span class="card-title">EKF3 HEALTH</span>
-          <span class="chip" id="ekfChip" data-level="idle">NO DATA</span>
+        <div class="card" id="rcCard">
+          <div class="card-head">
+            <span class="card-title">RC INPUT - RADIOMASTER POCKET</span>
+            <span class="chip" id="rcKill" data-level="idle">NO SIGNAL</span>
+          </div>
+          <div class="rc-bars" id="rcBars">
+            <div class="rc-row" data-ch="1"><span class="rc-name">Roll</span><div class="rc-track"><div class="rc-fill"></div><i class="rc-mid"></i></div><span class="rc-pwm">----</span></div>
+            <div class="rc-row" data-ch="2"><span class="rc-name">Pitch</span><div class="rc-track"><div class="rc-fill"></div><i class="rc-mid"></i></div><span class="rc-pwm">----</span></div>
+            <div class="rc-row" data-ch="3"><span class="rc-name">Throttle</span><div class="rc-track"><div class="rc-fill"></div><i class="rc-mid"></i></div><span class="rc-pwm">----</span></div>
+            <div class="rc-row" data-ch="4"><span class="rc-name">Yaw</span><div class="rc-track"><div class="rc-fill"></div><i class="rc-mid"></i></div><span class="rc-pwm">----</span></div>
+            <div class="rc-row" data-ch="5"><span class="rc-name">Flight Mode</span><div class="rc-track"><div class="rc-fill"></div><i class="rc-mid"></i></div><span class="rc-pwm">----</span></div>
+            <div class="rc-row" data-ch="6"><span class="rc-name">Kill Switch / E-Stop</span><div class="rc-track"><div class="rc-fill"></div><i class="rc-mid"></i></div><span class="rc-pwm">----</span></div>
+            <div class="rc-row" data-ch="7"><span class="rc-name">Aux1</span><div class="rc-track"><div class="rc-fill"></div><i class="rc-mid"></i></div><span class="rc-pwm">----</span></div>
+            <div class="rc-row" data-ch="8"><span class="rc-name">Aux2</span><div class="rc-track"><div class="rc-fill"></div><i class="rc-mid"></i></div><span class="rc-pwm">----</span></div>
+          </div>
+          <div class="kv-row kv-row-2">
+            <span class="kv"><b id="rcMode">POS -</b><i>MODE SWITCH</i></span>
+            <span class="kv"><b id="rcKillText">NO SIGNAL</b><i>E-STOP: SAFE / KILL ACTIVE</i></span>
+          </div>
         </div>
-        <div class="meters" id="ekfMeters">
-          <div class="meter" data-key="vel_var"><span class="meter-name">VEL</span><div class="meter-track"><div class="meter-fill"></div><i class="meter-mark mark-warn"></i><i class="meter-mark mark-bad"></i></div><span class="meter-val">0.00</span></div>
-          <div class="meter" data-key="pos_horiz_var"><span class="meter-name">POS H</span><div class="meter-track"><div class="meter-fill"></div><i class="meter-mark mark-warn"></i><i class="meter-mark mark-bad"></i></div><span class="meter-val">0.00</span></div>
-          <div class="meter" data-key="pos_vert_var"><span class="meter-name">POS V</span><div class="meter-track"><div class="meter-fill"></div><i class="meter-mark mark-warn"></i><i class="meter-mark mark-bad"></i></div><span class="meter-val">0.00</span></div>
-          <div class="meter" data-key="compass_var"><span class="meter-name">MAG</span><div class="meter-track"><div class="meter-fill"></div><i class="meter-mark mark-warn"></i><i class="meter-mark mark-bad"></i></div><span class="meter-val">0.00</span></div>
-          <div class="meter" data-key="terrain_var"><span class="meter-name">TERR</span><div class="meter-track"><div class="meter-fill"></div><i class="meter-mark mark-warn"></i><i class="meter-mark mark-bad"></i></div><span class="meter-val">0.00</span></div>
-        </div>
-        <div class="kv-row">
-          <span class="kv"><b id="gpsFix">NO FIX</b><i>GPS</i></span>
-          <span class="kv"><b id="gpsSats">0</b><i>SATS</i></span>
-          <span class="kv"><b id="flowQual">0</b><i>FLOW Q</i></span>
-          <span class="kv"><b id="ekfFlags">0x000</b><i>FLAGS</i></span>
+
+        <div class="card" id="tileCard">
+          <div class="card-head">
+            <span class="card-title">OFFLINE MAP CACHE</span>
+            <button class="chip chip-btn" id="btnTileStatus" type="button">REFRESH</button>
+          </div>
+          <div class="card-note" id="tileStatus">not checked yet</div>
         </div>
       </div>
 
-      <div class="card-pair">
-      <div class="card" id="rangeCard">
-        <div class="card-head">
-          <span class="card-title">MTF-01P ALTITUDE</span>
-          <span class="chip" id="flatChip" data-level="idle">FLATNESS</span>
+      <div class="sys-col sys-params">
+        <div class="card param-card">
+          <div class="card-head">
+            <span class="card-title">PARAMETER INSPECTOR</span>
+            <span class="card-note" id="paramNote">not loaded</span>
+          </div>
+          <div class="param-bar">
+            <label class="field field-search"><span>SEARCH</span><input id="paramSearch" type="search" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="NAME"></label>
+            <button class="btn btn-seg" id="btnParamAll" type="button" aria-pressed="false">ALL</button>
+            <button class="btn btn-seg" id="btnParamDiff" type="button" aria-pressed="true">PROFILE DIFF ONLY</button>
+          </div>
+          <div class="param-bar">
+            <label class="field field-search"><span>PROFILE</span>
+              <select id="paramProfile" aria-label="Battery profile">
+                <option value="battery_zeee_lipo">battery_zeee_lipo</option>
+                <option value="battery_auline_liion">battery_auline_liion</option>
+              </select>
+            </label>
+            <button class="btn btn-ghost" id="btnProfileUse" type="button">USE PROFILE</button>
+            <button class="btn btn-info" id="btnParamRefresh" type="button">REFRESH</button>
+          </div>
+          <div class="lock-banner hidden" id="paramLock" role="alert">ARMED: PARAMETER WRITES ARE LOCKED</div>
+          <div class="param-msg hidden" id="paramMsg" role="status"></div>
+          <div class="param-head"><span>NAME</span><span>VEHICLE</span><span>PROFILE</span><span></span></div>
+          <div class="param-table" id="paramTable"></div>
         </div>
-        <div class="big-row">
-          <span class="big" id="rangeAlt">0.00</span><span class="unit">m AGL</span>
-          <span class="side" id="altHome">HOME +0.0 m</span>
-        </div>
-        <div class="bar"><div class="bar-fill" id="rangeBar"></div><i class="bar-mark" style="left:100%"></i></div>
-        <div class="bar-scale"><span>0</span><span>6</span><span>12 m</span></div>
-        <div class="kv-row">
-          <span class="kv"><b id="flatVar">0.0000</b><i>RANGE VAR m2</i></span>
-          <span class="kv"><b id="flatLimit">0.0100</b><i>LIMIT</i></span>
-          <span class="kv"><b id="hazCount">0</b><i>HAZARDS</i></span>
-          <span class="kv"><b id="slzCount">0</b><i>SLZ</i></span>
+
+        <div class="card status-card">
+          <div class="card-head">
+            <span class="card-title">STATUSTEXT CONSOLE</span>
+            <span class="card-note" id="stNote">0 lines</span>
+          </div>
+          <div class="param-bar">
+            <label class="field field-search"><span>FILTER</span>
+              <select id="stFilter" aria-label="Severity filter">
+                <option value="7">ALL</option>
+                <option value="5">NOTICE AND ABOVE</option>
+                <option value="4">WARNING AND ABOVE</option>
+                <option value="3">ERROR AND ABOVE</option>
+              </select>
+            </label>
+            <button class="btn btn-ghost" id="btnStClear" type="button">CLEAR</button>
+          </div>
+          <ol class="status-list" id="stList"></ol>
         </div>
       </div>
 
-      <div class="card" id="battCard">
-        <div class="card-head">
-          <span class="card-title">BATTERY 4S</span>
-          <span class="chip" id="battChip" data-level="idle">NO DATA</span>
+      <div class="sys-col">
+        <div class="card" id="ekfCard">
+          <div class="card-head">
+            <span class="card-title">EKF3 HEALTH</span>
+            <span class="chip" id="ekfChip" data-level="idle">NO DATA</span>
+          </div>
+          <div class="meters" id="ekfMeters">
+            <div class="meter" data-key="vel_var"><span class="meter-name">VEL</span><div class="meter-track"><div class="meter-fill"></div><i class="meter-mark mark-warn"></i><i class="meter-mark mark-bad"></i></div><span class="meter-val">0.00</span></div>
+            <div class="meter" data-key="pos_horiz_var"><span class="meter-name">POS H</span><div class="meter-track"><div class="meter-fill"></div><i class="meter-mark mark-warn"></i><i class="meter-mark mark-bad"></i></div><span class="meter-val">0.00</span></div>
+            <div class="meter" data-key="pos_vert_var"><span class="meter-name">POS V</span><div class="meter-track"><div class="meter-fill"></div><i class="meter-mark mark-warn"></i><i class="meter-mark mark-bad"></i></div><span class="meter-val">0.00</span></div>
+            <div class="meter" data-key="compass_var"><span class="meter-name">MAG</span><div class="meter-track"><div class="meter-fill"></div><i class="meter-mark mark-warn"></i><i class="meter-mark mark-bad"></i></div><span class="meter-val">0.00</span></div>
+            <div class="meter" data-key="terrain_var"><span class="meter-name">TERR</span><div class="meter-track"><div class="meter-fill"></div><i class="meter-mark mark-warn"></i><i class="meter-mark mark-bad"></i></div><span class="meter-val">0.00</span></div>
+          </div>
+          <div class="kv-row">
+            <span class="kv"><b id="gpsFix">NO FIX</b><i>GPS</i></span>
+            <span class="kv"><b id="gpsSats">0</b><i>SATS</i></span>
+            <span class="kv"><b id="flowQual">0</b><i>FLOW Q</i></span>
+            <span class="kv"><b id="ekfFlags">0x000</b><i>FLAGS</i></span>
+          </div>
         </div>
-        <div class="big-row">
-          <span class="big" id="battV">0.00</span><span class="unit">V</span>
-          <span class="side" id="battCell">0.00 V/cell</span>
+
+        <div class="card" id="rangeCard">
+          <div class="card-head">
+            <span class="card-title">MTF-01P ALTITUDE</span>
+            <span class="chip" id="flatChip" data-level="idle">FLATNESS</span>
+          </div>
+          <div class="big-row">
+            <span class="big" id="rangeAlt">0.00</span><span class="unit">m AGL</span>
+            <span class="side-val" id="altHome">HOME +0.0 m</span>
+          </div>
+          <div class="bar"><div class="bar-fill" id="rangeBar"></div></div>
+          <div class="kv-row">
+            <span class="kv"><b id="flatVar">0.0000</b><i>RANGE VAR m2</i></span>
+            <span class="kv"><b id="flatLimit">0.0100</b><i>LIMIT</i></span>
+            <span class="kv"><b id="hazCount">0</b><i>HAZARDS</i></span>
+            <span class="kv"><b id="slzCount">0</b><i>SLZ</i></span>
+          </div>
         </div>
-        <div class="bar"><div class="bar-fill" id="battBar"></div><i class="bar-mark" id="battLowMark"></i><i class="bar-mark mark-crit" id="battCritMark"></i></div>
-        <div class="sag">
-          <span class="sag-name">SAG</span>
-          <div class="bar bar-thin"><div class="bar-fill fill-sag" id="sagBar"></div></div>
-          <span class="sag-val" id="sagVal">0.00 V</span>
+
+        <div class="card" id="battCard">
+          <div class="card-head">
+            <span class="card-title">BATTERY 4S</span>
+            <span class="chip" id="battChip" data-level="idle">NO DATA</span>
+          </div>
+          <div class="big-row">
+            <span class="big" id="battV">0.00</span><span class="unit">V</span>
+            <span class="side-val" id="battCell">0.00 V/cell</span>
+          </div>
+          <div class="bar"><div class="bar-fill" id="battBar"></div><i class="bar-mark" id="battLowMark"></i><i class="bar-mark mark-crit" id="battCritMark"></i></div>
+          <div class="sag">
+            <span class="sag-name">SAG</span>
+            <div class="bar bar-thin"><div class="bar-fill fill-sag" id="sagBar"></div></div>
+            <span class="sag-val" id="sagVal">0.00 V</span>
+          </div>
+          <div class="kv-row">
+            <span class="kv"><b id="battA">0.0</b><i>AMPS</i></span>
+            <span class="kv"><b id="battMah">0</b><i>mAh USED</i></span>
+            <span class="kv"><b id="battPct">0</b><i>PCT</i></span>
+            <span class="kv"><b id="battMin">0.00</b><i>MIN V</i></span>
+          </div>
         </div>
-        <div class="kv-row">
-          <span class="kv"><b id="battA">0.0</b><i>AMPS</i></span>
-          <span class="kv"><b id="battMah">0</b><i>mAh USED</i></span>
-          <span class="kv"><b id="battPct">0</b><i>PCT</i></span>
-          <span class="kv"><b id="battMin">0.00</b><i>MIN V</i></span>
+
+        <div class="card radar-card">
+          <div class="card-head">
+            <span class="card-title">GEOFENCE RADAR</span>
+            <button class="chip chip-btn" id="radarZoom" type="button">60 m</button>
+          </div>
+          <div class="radar-wrap">
+            <svg id="radar" class="radar" viewBox="-60 -60 120 120" role="img" aria-label="Geofence radar"></svg>
+          </div>
+          <div class="kv-row">
+            <span class="kv"><b id="distHome">0.0</b><i>HOME m</i></span>
+            <span class="kv"><b id="heading">000</b><i>HDG</i></span>
+            <span class="kv"><b id="speed">0.0</b><i>m/s</i></span>
+            <span class="kv"><b id="clamps">0</b><i>CLAMPS</i></span>
+          </div>
         </div>
       </div>
-
-      </div>
-
-      <div class="card radar-card">
-        <div class="card-head">
-          <span class="card-title">GEOFENCE RADAR</span>
-          <button class="chip chip-btn" id="radarZoom" type="button">60 m</button>
-        </div>
-        <div class="radar-wrap">
-          <svg id="radar" class="radar" viewBox="-60 -60 120 120" role="img" aria-label="Geofence radar"></svg>
-        </div>
-        <div class="kv-row">
-          <span class="kv"><b id="distHome">0.0</b><i>HOME m</i></span>
-          <span class="kv"><b id="heading">000</b><i>HDG</i></span>
-          <span class="kv"><b id="speed">0.0</b><i>m/s</i></span>
-          <span class="kv"><b id="clamps">0</b><i>CLAMPS</i></span>
-        </div>
-      </div>
-
     </section>
+
+    <!-- LOGS =========================================================== -->
+    <section class="panel panel-logs hidden" id="panelLogs" data-panel="logs" role="tabpanel" aria-labelledby="tabLogs">
+      <aside class="side side-logs">
+        <div class="card log-list-card">
+          <div class="card-head">
+            <span class="card-title">FLIGHT LOGS</span>
+            <span class="card-note" id="logsNote">not loaded</span>
+          </div>
+          <div class="toolbar toolbar-2">
+            <button class="btn btn-info" id="btnLogsRefresh" type="button">REFRESH</button>
+            <button class="btn btn-ghost" id="btnLogDemo" type="button">GENERATE DEMO LOG</button>
+          </div>
+          <ul class="log-list" id="logList"></ul>
+        </div>
+      </aside>
+
+      <div class="log-main">
+        <div class="log-head">
+          <span class="log-title" id="logTitle">SELECT A LOG</span>
+          <span class="card-note" id="logSource"></span>
+          <span class="chip" id="logOverall" data-level="idle">NO LOG</span>
+        </div>
+
+        <div class="health" id="logCards">
+          <div class="health-card" data-check="duration" data-level="idle"><span class="hc-title">Duration</span><b class="hc-value">--</b><span class="hc-status">--</span></div>
+          <div class="health-card" data-check="max_alt" data-level="idle"><span class="hc-title">Max AGL</span><b class="hc-value">--</b><span class="hc-status">--</span></div>
+          <div class="health-card" data-check="distance" data-level="idle"><span class="hc-title">Distance</span><b class="hc-value">--</b><span class="hc-status">--</span></div>
+          <div class="health-card" data-check="vibration" data-level="idle"><span class="hc-title">Vib RMS</span><b class="hc-value">--</b><span class="hc-status">--</span></div>
+          <div class="health-card" data-check="battery" data-level="idle"><span class="hc-title">Battery Min V / Sag</span><b class="hc-value">--</b><span class="hc-status">--</span></div>
+          <div class="health-card" data-check="ekf" data-level="idle"><span class="hc-title">EKF Peak</span><b class="hc-value">--</b><span class="hc-status">--</span></div>
+          <div class="health-card" data-check="landing" data-level="idle"><span class="hc-title">Landing Error</span><b class="hc-value">--</b><span class="hc-status">--</span></div>
+        </div>
+
+        <div class="log-body">
+          <div class="card spark-card">
+            <div class="card-head">
+              <span class="card-title">TIME SERIES</span>
+              <span class="card-note" id="logCursor">drag across a chart to scrub</span>
+            </div>
+            <div class="sparks" id="logSparks">
+              <div class="spark" data-series="alt_m"><span class="spark-name">ALT m</span><svg class="spark-svg" id="sparkAlt" viewBox="0 0 600 64" preserveAspectRatio="none"></svg><span class="spark-val" id="sparkAltVal">--</span></div>
+              <div class="spark" data-series="batt_v"><span class="spark-name">BATT V</span><svg class="spark-svg" id="sparkBatt" viewBox="0 0 600 64" preserveAspectRatio="none"></svg><span class="spark-val" id="sparkBattVal">--</span></div>
+              <div class="spark" data-series="ekf_var"><span class="spark-name">EKF VAR</span><svg class="spark-svg" id="sparkEkf" viewBox="0 0 600 64" preserveAspectRatio="none"></svg><span class="spark-val" id="sparkEkfVal">--</span></div>
+              <div class="spark" data-series="vib_rms"><span class="spark-name">VIB RMS</span><svg class="spark-svg" id="sparkVib" viewBox="0 0 600 64" preserveAspectRatio="none"></svg><span class="spark-val" id="sparkVibVal">--</span></div>
+            </div>
+          </div>
+
+          <div class="card replay-card">
+            <div class="card-head">
+              <span class="card-title">REPLAY</span>
+              <span class="card-note" id="logTime">T+0.0 s</span>
+            </div>
+            <div class="replay-map"><canvas id="logMap" class="map-canvas" aria-label="Flight track"></canvas></div>
+            <div class="replay-bar">
+              <button class="btn btn-go" id="btnLogPlay" type="button" aria-pressed="false">PLAY</button>
+              <button class="btn btn-seg btn-speed" id="btnSpeed1" data-speed="1" type="button" aria-pressed="true">1x</button>
+              <button class="btn btn-seg btn-speed" id="btnSpeed2" data-speed="2" type="button" aria-pressed="false">2x</button>
+              <button class="btn btn-seg btn-speed" id="btnSpeed5" data-speed="5" type="button" aria-pressed="false">5x</button>
+            </div>
+            <input class="scrub" id="logScrub" type="range" min="0" max="0" step="1" value="0" aria-label="Replay position">
+          </div>
+        </div>
+      </div>
+    </section>
+
   </main>
 
   <div class="toast hidden" id="toast" role="status"></div>
@@ -211,6 +523,10 @@
 
 </div>
 <noscript><p class="noscript">The field console needs JavaScript.</p></noscript>
+<script src="/static/map.js"></script>
 <script src="/static/app.js"></script>
+<script src="/static/plan.js"></script>
+<script src="/static/system.js"></script>
+<script src="/static/logs.js"></script>
 </body>
 </html>

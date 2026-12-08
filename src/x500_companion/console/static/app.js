@@ -1,12 +1,21 @@
-/* X500 field console client.
+/* X500 field console client: shell, telemetry bar and the FLY tab.
    Plain JavaScript, no framework and no external requests. Telemetry arrives
    over a WebSocket (with a REST polling fallback), video over MJPEG, and the
-   overlay canvas is redrawn from the same perception tick as the frame. */
+   overlay canvas is redrawn from the same perception tick as the frame.
+
+   The other tabs live in plan.js, system.js and logs.js. They use the small
+   API this file publishes as window.x500.
+
+   Test hooks (also used by scripts/capture_screenshots.cjs):
+     window.x500.setTab('plan')           switch tab: fly, plan, system, logs
+     window.x500.confirmSlide('arm')      complete a slide-to-confirm control
+     window.x500.getState()               latest telemetry snapshot */
 
 (function () {
   'use strict';
 
   var $ = function (id) { return document.getElementById(id); };
+  var M = window.X500Map;
 
   var state = null;          // latest snapshot
   var socket = null;
@@ -21,16 +30,31 @@
   var prevArmed = null;
   var toastTimer = null;
   var videoRetry = null;
+  var listeners = [];        // snapshot subscribers of the other tabs
+  var tabs = {};             // tab name -> { show: function }
+  var currentTab = 'fly';
+  var slides = {};           // slide name -> controller
+  var slideGuards = {};      // slide name -> function returning true or a refusal text
+  var follow = true;
+  var flyTap = null;         // pending Fly Here target { lat, lon }
+  var swapped = false;
+  var pfdOn = false;
+  var modesKey = '';
 
   var ui = {
     link: $('linkBadge'), mode: $('modeBadge'), armed: $('armedBadge'), pill: $('autonomyPill'),
     nav: $('navSource'), navValue: $('navValue'), sessionTag: $('sessionTag'),
     banner: $('banner'), bannerTitle: $('bannerTitle'), bannerDetail: $('bannerDetail'),
+    stage: $('flyStage'), camPane: $('camPane'), mapPane: $('mapPane'),
     wrap: $('videoWrap'), video: $('video'), overlay: $('overlay'), noVideo: $('noVideo'),
-    camTag: $('camTag'), detTag: $('detTag'), tapHint: $('tapHint'),
+    camTag: $('camTag'), detTag: $('detTag'), tapHint: $('tapHint'), stageNote: $('stageNote'),
+    pfdWrap: $('pfdWrap'), pfd: $('pfd'),
+    pop: $('flyPop'), popCoord: $('flyPopCoord'), popDist: $('flyPopDist'), popWarn: $('flyPopWarn'),
+    popMsg: $('flyPopMsg'), popAlt: $('flyAlt'),
     timeline: $('timeline'), timelineNote: $('timelineNote'),
     radar: $('radar'), radarZoom: $('radarZoom'),
-    toast: $('toast'), modal: $('summaryModal'), summaryBody: $('summaryBody')
+    toast: $('toast'), modal: $('summaryModal'), summaryBody: $('summaryBody'),
+    modeSelect: $('modeSelect')
   };
 
   // Helpers ---------------------------------------------------------------
@@ -46,10 +70,11 @@
     return Number(value).toFixed(digits);
   }
 
-  function clamp01(x) { return Math.max(0, Math.min(1, x)); }
+  function clamp(x, low, high) { return Math.max(low, Math.min(high, x)); }
+  function clamp01(x) { return clamp(x, 0, 1); }
 
   function setText(id, text) {
-    var el = $(id);
+    var el = typeof id === 'string' ? document.getElementById(id) : id;
     if (el && el.textContent !== text) { el.textContent = text; }
   }
 
@@ -57,12 +82,27 @@
     if (el && el.getAttribute('data-level') !== level) { el.setAttribute('data-level', level); }
   }
 
+  function setPressed(el, on) { el.setAttribute('aria-pressed', on ? 'true' : 'false'); }
+
   function toast(message, ok) {
     ui.toast.textContent = message;
     setLevel(ui.toast, ok ? 'ok' : 'bad');
     ui.toast.classList.remove('hidden');
     if (toastTimer) { clearTimeout(toastTimer); }
-    toastTimer = setTimeout(function () { ui.toast.classList.add('hidden'); }, 3200);
+    toastTimer = setTimeout(function () { ui.toast.classList.add('hidden'); }, 3600);
+  }
+
+  function fmtTime(seconds) {
+    if (seconds === null || seconds === undefined || isNaN(seconds)) { return '--'; }
+    var total = Math.max(0, Math.round(seconds));
+    var m = Math.floor(total / 60);
+    var s = total % 60;
+    return m + ':' + (s < 10 ? '0' : '') + s;
+  }
+
+  function home() {
+    if (!state || !state.vehicle.home || !state.vehicle.home.known) { return null; }
+    return { lat: state.vehicle.home_lat, lon: state.vehicle.home_lon };
   }
 
   // Transport -------------------------------------------------------------
@@ -111,6 +151,31 @@
       .catch(function () { /* console server unreachable */ });
   }
 
+  // REST helper. Always resolves: { status, ok, body }. Status 0 means the
+  // console server could not be reached.
+  function api(method, path, body) {
+    var options = { method: method, cache: 'no-store', headers: {} };
+    if (body !== undefined) {
+      options.headers['Content-Type'] = 'application/json';
+      options.body = JSON.stringify(body);
+    }
+    return fetch(path, options).then(function (response) {
+      return response.json().catch(function () { return {}; }).then(function (data) {
+        return { status: response.status, ok: response.ok, body: data || {} };
+      });
+    }).catch(function () {
+      return { status: 0, ok: false, body: { ok: false, code: 'UNREACHABLE', message: 'console server unreachable' } };
+    });
+  }
+
+  // Text of a failed REST answer: "CODE: message".
+  function errorText(result) {
+    var body = result.body || {};
+    var message = body.message || body.detail || ('request failed with status ' + result.status);
+    if (typeof message !== 'string') { message = JSON.stringify(message); }
+    return (body.code ? body.code + ': ' : '') + message;
+  }
+
   function send(cmd, params) {
     return new Promise(function (resolve) {
       if (socketOpen && socket) {
@@ -122,19 +187,9 @@
         }, 4000);
         return;
       }
-      fetch('/api/command/' + cmd, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(params || {})
-      })
-        .then(function (response) {
-          return response.json().then(function (body) {
-            if (response.ok) { return body; }
-            return { ok: false, message: body.detail || 'request failed' };
-          });
-        })
-        .then(resolve)
-        .catch(function () { resolve({ ok: false, message: 'console server unreachable' }); });
+      api('POST', '/api/command/' + cmd, params || {}).then(function (result) {
+        if (result.ok) { resolve(result.body); } else { resolve({ ok: false, message: errorText(result) }); }
+      });
     });
   }
 
@@ -147,33 +202,176 @@
     });
   }
 
+  // Tabs ------------------------------------------------------------------
+
+  function setTab(name) {
+    if (['fly', 'plan', 'system', 'logs'].indexOf(name) < 0) { return; }
+    currentTab = name;
+    var buttons = document.querySelectorAll('.tab');
+    for (var i = 0; i < buttons.length; i++) {
+      buttons[i].setAttribute('aria-selected', buttons[i].getAttribute('data-tab') === name ? 'true' : 'false');
+    }
+    var panels = document.querySelectorAll('.panel');
+    for (var j = 0; j < panels.length; j++) {
+      panels[j].classList.toggle('hidden', panels[j].getAttribute('data-panel') !== name);
+    }
+    // Portrait pages scroll: every tab opens at its top.
+    window.scrollTo(0, 0);
+    if (tabs[name] && tabs[name].show) { tabs[name].show(); }
+  }
+
+  // Slide to confirm -----------------------------------------------------
+  // Touch: drag the handle to the right end. Mouse click or keyboard (Enter
+  // or Space on the focused control): press once to prime, press again within
+  // three seconds to confirm. Tests call window.x500.confirmSlide(name).
+
+  var SLIDE_PARAMS = {
+    guided_takeoff: function () { return { alt_m: state ? state.limits.takeoff_alt_m : 6 }; }
+  };
+
+  function initSlide(el) {
+    var name = el.getAttribute('data-slide');
+    var label = el.querySelector('.slide-label').textContent;
+    var thumb = el.querySelector('.slide-thumb');
+    var fill = el.querySelector('.slide-fill');
+    var drag = null;
+    var primeTimer = null;
+
+    function travel() { return Math.max(10, el.clientWidth - thumb.offsetWidth - 4); }
+    function disabled() { return el.getAttribute('aria-disabled') === 'true'; }
+
+    function setPos(px) {
+      thumb.style.transform = 'translateX(' + px + 'px)';
+      fill.style.width = (px > 0 ? px + 24 : 0) + 'px';
+    }
+
+    function reset() {
+      el.classList.add('settle');
+      el.classList.remove('dragging');
+      setPos(0);
+      setTimeout(function () { el.classList.remove('settle'); }, 220);
+    }
+
+    function confirm() {
+      if (disabled()) { return Promise.resolve({ ok: false, message: label + ' is not available now' }); }
+      var guard = slideGuards[name];
+      var verdict = guard ? guard() : true;
+      if (verdict !== true) {
+        toast('REFUSED  ' + verdict, false);
+        reset();
+        return Promise.resolve({ ok: false, message: verdict });
+      }
+      el.classList.remove('primed');
+      el.classList.add('done');
+      setPos(travel());
+      var cmd = el.getAttribute('data-cmd');
+      var params = SLIDE_PARAMS[cmd] ? SLIDE_PARAMS[cmd]() : {};
+      return runCommand(cmd, params, null).then(function (result) {
+        setTimeout(function () { el.classList.remove('done'); reset(); }, 450);
+        return result;
+      });
+    }
+
+    function prime() {
+      if (disabled()) { return; }
+      if (el.classList.contains('primed')) {
+        clearTimeout(primeTimer);
+        confirm();
+        return;
+      }
+      el.classList.add('primed');
+      toast('PRESS AGAIN TO CONFIRM ' + label, true);
+      primeTimer = setTimeout(function () { el.classList.remove('primed'); }, 3000);
+    }
+
+    el.addEventListener('pointerdown', function (event) {
+      if (disabled() || (event.button && event.button !== 0)) { return; }
+      drag = { id: event.pointerId, x0: event.clientX, dx: 0, moved: false, type: event.pointerType };
+      try { el.setPointerCapture(event.pointerId); } catch (err) { /* not capturable */ }
+      el.classList.remove('settle');
+      el.classList.add('dragging');
+      event.preventDefault();
+    });
+    el.addEventListener('pointermove', function (event) {
+      if (!drag || event.pointerId !== drag.id) { return; }
+      drag.dx = clamp(event.clientX - drag.x0, 0, travel());
+      if (drag.dx > 5) { drag.moved = true; }
+      setPos(drag.dx);
+    });
+    el.addEventListener('pointerup', function (event) {
+      if (!drag || event.pointerId !== drag.id) { return; }
+      var done = drag;
+      drag = null;
+      el.classList.remove('dragging');
+      if (done.moved) {
+        if (done.dx >= 0.9 * travel()) { confirm(); } else { reset(); }
+      } else {
+        reset();
+        if (done.type === 'mouse') { prime(); } else { toast('SLIDE THE HANDLE RIGHT TO CONFIRM ' + label, false); }
+      }
+    });
+    el.addEventListener('pointercancel', function () { drag = null; reset(); });
+    el.addEventListener('keydown', function (event) {
+      if (event.key === 'Enter' || event.key === ' ' || event.key === 'Spacebar') {
+        event.preventDefault();
+        prime();
+      }
+    });
+
+    slides[name] = {
+      el: el,
+      confirm: confirm,
+      setDisabled: function (off) {
+        var value = off ? 'true' : 'false';
+        if (el.getAttribute('aria-disabled') !== value) { el.setAttribute('aria-disabled', value); }
+      }
+    };
+  }
+
+  function confirmSlide(name) {
+    if (!slides[name]) { return Promise.resolve({ ok: false, message: 'unknown slide: ' + name }); }
+    return slides[name].confirm();
+  }
+
   // Rendering -------------------------------------------------------------
 
   var STATE_LEVELS = {
     IDLE: 'idle', HOLD: 'warn', RTL: 'warn', YIELDED_TO_PILOT: 'warn', FAULT: 'bad',
     ABORT_CLIMB: 'bad', REPLAN_OFFSET: 'warn', DEGRADED_HOLD: 'bad'
   };
+  var FIX_NAMES = ['NO GPS', 'NO FIX', '2D', '3D', 'DGPS', 'RTK FLT', 'RTK FIX'];
 
   function onState(snap) {
     if (!snap || snap.starting) { return; }
     state = snap;
     lastStateAt = Date.now();
     renderTop(snap);
+    renderStrip(snap);
+    renderSlides(snap);
     renderHud(snap);
     renderRadar(snap);
     renderTimeline(snap);
-    drawOverlay(snap);
+    if (currentTab === 'fly') {
+      drawOverlay(snap);
+      updateFlyMap(snap);
+      if (pfdOn) { drawPfd(snap.vehicle); }
+    }
+    for (var i = 0; i < listeners.length; i++) {
+      try { listeners[i](snap); } catch (err) { /* one tab must not stop the others */ }
+    }
     var armed = !!snap.vehicle.armed;
     if (prevArmed === true && !armed) { openSummary(); }
     prevArmed = armed;
   }
 
+  function linkOk(v) { return v.connected && v.heartbeat_age_s !== null && v.heartbeat_age_s < 2.0; }
+
   function renderTop(snap) {
     var v = snap.vehicle;
     var a = snap.autonomy;
-    var linkOk = v.connected && v.heartbeat_age_s !== null && v.heartbeat_age_s < 2.0;
-    ui.link.textContent = linkOk ? 'LINK ' + num(v.heartbeat_age_s, 1) + 's' : 'NO LINK';
-    setLevel(ui.link, linkOk ? 'ok' : 'bad');
+    var ok = linkOk(v);
+    ui.link.textContent = ok ? 'LINK ' + num(v.heartbeat_age_s, 1) + 's' : 'NO LINK';
+    setLevel(ui.link, ok ? 'ok' : 'bad');
     ui.mode.textContent = v.mode || 'UNKNOWN';
     ui.armed.textContent = v.armed ? 'ARMED' : 'DISARMED';
     setLevel(ui.armed, v.armed ? 'warn' : 'idle');
@@ -194,13 +392,16 @@
       setLevel(ui.banner, 'bad');
       ui.bannerTitle.textContent = 'FAULT';
       ui.bannerDetail.textContent = a.fault_reason || 'autonomy disengaged';
-    } else if (!linkOk) {
+    } else if (!ok) {
       showBanner = true;
       setLevel(ui.banner, 'bad');
       ui.bannerTitle.textContent = 'NO AUTOPILOT LINK';
       ui.bannerDetail.textContent = 'Waiting for a MAVLink heartbeat.';
     }
-    ui.banner.classList.toggle('hidden', !showBanner);
+    if (ui.banner.classList.contains('hidden') === showBanner) {
+      ui.banner.classList.toggle('hidden', !showBanner);
+      relayout();
+    }
 
     var simOnly = document.querySelectorAll('.sim-only');
     for (var i = 0; i < simOnly.length; i++) { simOnly[i].disabled = !snap.sim.commands; }
@@ -208,6 +409,54 @@
       (snap.perception.latency_ms === null ? '' : '  ' + num(snap.perception.latency_ms, 0) + ' ms') +
       '  #' + snap.frame_seq;
     ui.noVideo.classList.toggle('hidden', snap.frame_seq > 0);
+
+    var modes = (snap.limits && snap.limits.operator_modes) || [];
+    var key = modes.join(',');
+    if (key && key !== modesKey) {
+      modesKey = key;
+      var keep = ui.modeSelect.value;
+      ui.modeSelect.innerHTML = modes.map(function (name) {
+        return '<option value="' + esc(name) + '">' + esc(name) + '</option>';
+      }).join('');
+      ui.modeSelect.value = modes.indexOf(keep) >= 0 ? keep : (modes.indexOf('GUIDED') >= 0 ? 'GUIDED' : modes[0]);
+    }
+  }
+
+  function battLevel(snap) {
+    var b = snap.vehicle.battery;
+    var s = snap.safety;
+    if (!(b.voltage > 1)) { return 'idle'; }
+    if (s.battery_critical || b.voltage < s.batt_critical_v) { return 'bad'; }
+    if (s.battery_low || b.voltage < s.batt_low_v) { return 'warn'; }
+    return 'ok';
+  }
+
+  function renderStrip(snap) {
+    var v = snap.vehicle;
+    var b = v.battery;
+    var profile = snap.battery_profile || {};
+    setText('tmBattV', num(b.voltage, 2) + ' V');
+    setText('tmBattPct', b.remaining_pct === null || b.remaining_pct < 0 ? '-- %' : b.remaining_pct + ' %');
+    setText('tmBattProfile', (profile.cells || 4) + 'S ' + (profile.chemistry === 'liion' ? 'LI-ION' : 'LIPO'));
+    setLevel($('cellBatt'), battLevel(snap));
+    setText('tmGps', v.gps_sats + ' SATS');
+    setText('tmFix', FIX_NAMES[v.gps_fix_type] || String(v.gps_fix_type));
+    setLevel($('cellGps'), v.gps_fix_type >= 3 ? 'ok' : (v.ekf.source_set === 2 ? 'warn' : 'bad'));
+    setText('tmAgl', num(v.agl_m, 1) + ' m');
+    setText('tmGs', num(v.groundspeed_ms, 1) + ' m/s');
+    setText('tmAlt', num(v.alt_rel_m, 1) + ' m');
+    setText('tmHdg', ('00' + (Math.round(v.heading_deg) % 360)).slice(-3));
+    setText('tmHome', num(v.home.dist_m, 1) + ' m');
+  }
+
+  function renderSlides(snap) {
+    var v = snap.vehicle;
+    var mission = snap.mission || {};
+    var noMission = !(mission.mission_count > 0) || !!mission.active;
+    if (slides.arm) { slides.arm.setDisabled(!!v.armed); }
+    if (slides.takeoff) { slides.takeoff.setDisabled(v.alt_rel_m > 1.0); }
+    if (slides.mission) { slides.mission.setDisabled(noMission); }
+    if (slides.plan_mission) { slides.plan_mission.setDisabled(noMission); }
   }
 
   function ekfLevel(value) { return value >= 0.8 ? 'bad' : (value >= 0.5 ? 'warn' : 'ok'); }
@@ -228,8 +477,7 @@
     var chip = $('ekfChip');
     chip.textContent = v.ekf.healthy ? (v.ekf.pos_abs ? 'HEALTHY ABS' : 'HEALTHY REL') : 'DEGRADED';
     setLevel(chip, v.ekf.healthy ? 'ok' : 'bad');
-    var fixNames = ['NO GPS', 'NO FIX', '2D', '3D', 'DGPS', 'RTK FLT', 'RTK FIX'];
-    setText('gpsFix', fixNames[v.gps.fix_type] || String(v.gps.fix_type));
+    setText('gpsFix', FIX_NAMES[v.gps.fix_type] || String(v.gps.fix_type));
     setText('gpsSats', String(v.gps.sats));
     setText('flowQual', String(v.flow.quality));
     setText('ekfFlags', '0x' + Number(v.ekf.flags).toString(16).toUpperCase());
@@ -261,13 +509,13 @@
     setText('battCell', num(b.voltage / 4.0, 2) + ' V/cell');
     var battBar = $('battBar');
     battBar.style.width = (clamp01((b.voltage - floor) / (full - floor)) * 100).toFixed(1) + '%';
-    var battLevel = s.battery_critical || b.voltage < crit ? 'bad' : (s.battery_low || b.voltage < low ? 'warn' : 'ok');
-    setLevel(battBar, battLevel);
+    var level = battLevel(snap);
+    setLevel(battBar, level === 'idle' ? 'ok' : level);
     $('battLowMark').style.left = (clamp01((low - floor) / (full - floor)) * 100).toFixed(1) + '%';
     $('battCritMark').style.left = (clamp01((crit - floor) / (full - floor)) * 100).toFixed(1) + '%';
     var battChip = $('battChip');
-    battChip.textContent = battLevel === 'bad' ? 'CRITICAL' : (battLevel === 'warn' ? 'LOW' : 'OK');
-    setLevel(battChip, b.voltage > 1 ? battLevel : 'idle');
+    battChip.textContent = level === 'bad' ? 'CRITICAL' : (level === 'warn' ? 'LOW' : (level === 'idle' ? 'NO DATA' : 'OK'));
+    setLevel(battChip, level);
     $('sagBar').style.width = (clamp01(b.sag / 2.0) * 100).toFixed(1) + '%';
     setText('sagVal', num(b.sag, 2) + ' V');
     setText('battA', num(b.current, 1));
@@ -285,6 +533,7 @@
 
   // Radar. X is east, Y is north up. Units are metres from home.
   function renderRadar(snap) {
+    if (currentTab !== 'system') { return; }
     var r = snap.radar;
     var span = radarRanges[radarIndex];
     ui.radar.setAttribute('viewBox', (-span) + ' ' + (-span) + ' ' + (2 * span) + ' ' + (2 * span));
@@ -338,7 +587,9 @@
     SRC2_FAILED: 'bad', GPS_KILL: 'warn', NO_VISUAL_LOCK: 'warn', HAZARD_INJECTED: 'warn', PAD_REJECTED: 'warn',
     LOOP_ERROR: 'bad', TOUCHDOWN: 'ok', GPS_DENIED_TOUCHDOWN: 'ok', ORBIT_COMPLETE: 'ok', HOME_PAD_LOCK: 'ok',
     SLZ_VERIFIED: 'ok', SLZ_SELECTED: 'ok', REPLAN_OFFSET: 'ok', SRC2_ACTIVE: 'ok', SRC1_ACTIVE: 'ok',
-    FLOW_NAV_VERIFIED: 'ok', FLOW_RECOVERED: 'ok', STATE: 'state'
+    FLOW_NAV_VERIFIED: 'ok', FLOW_RECOVERED: 'ok', STATE: 'state',
+    GOTO_ARRIVED: 'ok', GOTO_TIMEOUT: 'warn', GOTO_REJECTED: 'warn', MISSION_UPLOAD: 'ok', MISSION_ACTIVE: 'ok',
+    MISSION_COMPLETE: 'ok', MISSION_REJECTED: 'bad', MISSION_ABORT: 'warn', PARAM_SET: 'ok', PARAM_REJECTED: 'warn'
   };
 
   function eventDetail(event) {
@@ -370,6 +621,15 @@
 
   // Overlay canvas --------------------------------------------------------
 
+  // The camera frame is 16:10. Fit it into its pane (inset or full stage).
+  function layoutCamera() {
+    var rect = ui.camPane.getBoundingClientRect();
+    if (rect.width < 2 || rect.height < 2) { return; }
+    var w = Math.min(rect.width, rect.height * 1.6);
+    ui.wrap.style.width = Math.round(w) + 'px';
+    ui.wrap.style.height = Math.round(w / 1.6) + 'px';
+  }
+
   function resizeOverlay() {
     var rect = ui.wrap.getBoundingClientRect();
     var ratio = window.devicePixelRatio || 1;
@@ -385,7 +645,8 @@
     resizeOverlay();
     var ctx = ui.overlay.getContext('2d');
     var W = ui.overlay.width, H = ui.overlay.height;
-    var px = (window.devicePixelRatio || 1);
+    // Line widths follow the size of the camera view, so the inset stays readable.
+    var px = (window.devicePixelRatio || 1) * clamp(W / ((window.devicePixelRatio || 1) * 640), 0.5, 1);
     var o = snap.overlay;
     ctx.clearRect(0, 0, W, H);
     ctx.lineJoin = 'round';
@@ -471,6 +732,326 @@
     }
   }
 
+  // FLY map ---------------------------------------------------------------
+
+  var flyMap = new M.SlippyMap($('flyMap'), { zoom: 19.3 });
+
+  // Route of a mission as [lat, lon] points. TAKEOFF and RTL sit at home.
+  function routePoints(items, homePoint) {
+    var points = [];
+    for (var i = 0; i < items.length; i++) {
+      var item = items[i];
+      var located = (item.lat !== 0 || item.lon !== 0) &&
+        ['WAYPOINT', 'LOITER_TURNS', 'LOITER_TIME', 'LAND'].indexOf(item.command) >= 0;
+      if (located) {
+        points.push([item.lat, item.lon, i]);
+      } else if (homePoint && (item.command === 'TAKEOFF' || item.command === 'RTL')) {
+        points.push([homePoint.lat, homePoint.lon, -1]);
+      }
+    }
+    return points;
+  }
+
+  function drawFlyLayer(ctx, map) {
+    if (!state) { return; }
+    var v = state.vehicle;
+    var limits = state.limits;
+    var h = home();
+    M.drawFence(ctx, map, h, limits.geofence_radius_m, limits.geofence_limit_m);
+
+    // Mission on the vehicle.
+    var mission = state.mission || {};
+    var items = (mission.mission_items || []).map(function (row) {
+      return { seq: row[0], command: row[1], lat: row[2], lon: row[3], alt_m: row[4] };
+    });
+    var route = routePoints(items, h);
+    M.drawPath(ctx, map, route, '#35d6ff', 2.5, [9, 6]);
+    for (var i = 0; i < route.length; i++) {
+      if (route[i][2] < 0) { continue; }
+      var item = items[route[i][2]];
+      var p = map.project(item.lat, item.lon);
+      var current = mission.active && item.seq === mission.mission_current_seq;
+      M.drawMarker(ctx, p.x, p.y, item.seq, current ? '#35d6ff' : '#04161d', current ? '#03161d' : '#35d6ff', 12);
+    }
+
+    M.drawPath(ctx, map, state.trail, '#3dff8f', 2.5);
+    M.drawHome(ctx, map, h);
+
+    var vp = v.position_known ? map.project(v.lat, v.lon) : null;
+    if (state.goto) {
+      var g = map.project(state.goto.lat, state.goto.lon);
+      if (vp) {
+        ctx.strokeStyle = '#ff5cf0'; ctx.lineWidth = 2; ctx.setLineDash([5, 5]);
+        ctx.beginPath(); ctx.moveTo(vp.x, vp.y); ctx.lineTo(g.x, g.y); ctx.stroke(); ctx.setLineDash([]);
+      }
+      M.drawMarker(ctx, g.x, g.y, '', 'rgba(255,92,240,0.25)', '#ff5cf0', 11);
+      ctx.font = 'bold 11px ui-monospace, Menlo, Consolas, monospace';
+      ctx.fillStyle = '#ff5cf0'; ctx.textAlign = 'left';
+      ctx.fillText('GOTO ' + num(state.goto.alt_m, 0) + ' m', g.x + 15, g.y + 4);
+    }
+    if (flyTap) {
+      var t = map.project(flyTap.lat, flyTap.lon);
+      ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 2.5;
+      ctx.beginPath(); ctx.arc(t.x, t.y, 13, 0, Math.PI * 2);
+      ctx.moveTo(t.x - 20, t.y); ctx.lineTo(t.x - 6, t.y); ctx.moveTo(t.x + 6, t.y); ctx.lineTo(t.x + 20, t.y);
+      ctx.moveTo(t.x, t.y - 20); ctx.lineTo(t.x, t.y - 6); ctx.moveTo(t.x, t.y + 6); ctx.lineTo(t.x, t.y + 20);
+      ctx.stroke();
+    }
+    if (vp) { M.drawVehicle(ctx, vp.x, vp.y, v.heading_deg, '#eef5fa'); }
+  }
+
+  function setFollow(on) {
+    follow = on;
+    setPressed($('btnFollow'), on);
+    if (on && state) { updateFlyMap(state); }
+  }
+
+  function updateFlyMap(snap) {
+    var v = snap.vehicle;
+    var centre = v.position_known ? { lat: v.lat, lon: v.lon } : home();
+    if (centre && (follow || !flyMap.hasView)) {
+      flyMap.setView(centre.lat, centre.lon);
+    }
+    flyMap.invalidate();
+    updateStageNote();
+  }
+
+  function updateStageNote() {
+    var note = ui.stageNote;
+    if (tapArmed) {
+      note.textContent = 'TAP A GROUND TARGET TO ORBIT';
+      setLevel(note, 'orbit');
+    } else if (state && state.goto) {
+      note.textContent = 'GOTO ACTIVE - TAP FOR A NEW TARGET';
+      setLevel(note, 'orbit');
+    } else if (swapped) {
+      note.textContent = 'CAMERA VIEW - TAP THE INSET MAP TO SWAP BACK';
+      setLevel(note, 'info');
+    } else {
+      note.textContent = 'TAP THE MAP TO FLY THERE';
+      setLevel(note, 'info');
+    }
+  }
+
+  function closeFlyPop() {
+    flyTap = null;
+    ui.pop.classList.add('hidden');
+    flyMap.invalidate();
+  }
+
+  function openFlyPop(where, x, y) {
+    if (!state) { return; }
+    flyTap = { lat: where.lat, lon: where.lon };
+    var h = home();
+    var limits = state.limits;
+    var dist = h ? M.distanceM(h.lat, h.lon, where.lat, where.lon) : null;
+    ui.popCoord.textContent = where.lat.toFixed(6) + ', ' + where.lon.toFixed(6);
+    ui.popDist.textContent = dist === null ? 'HOME UNKNOWN' : num(dist, 1) + ' m';
+    var warn = '';
+    if (dist === null) {
+      warn = 'Home is not set yet. The target cannot be checked against the geofence.';
+    } else if (dist > limits.geofence_limit_m) {
+      warn = 'OUTSIDE THE USABLE GEOFENCE (' + num(limits.geofence_limit_m, 0) + ' m). The companion will refuse this target.';
+    }
+    ui.popWarn.textContent = warn;
+    ui.popWarn.classList.toggle('hidden', !warn);
+    ui.popMsg.classList.add('hidden');
+    if (!ui.popAlt.value || ui.pop.classList.contains('hidden')) {
+      var current = state.vehicle.alt_rel_m;
+      ui.popAlt.value = String(Math.round(current > limits.alt_floor_m + 1 ? current : limits.goto_default_alt_m));
+    }
+    ui.pop.classList.remove('hidden');
+    var stage = ui.stage.getBoundingClientRect();
+    var w = ui.pop.offsetWidth, hgt = ui.pop.offsetHeight;
+    var left = x + 22 + w > stage.width - 80 ? x - w - 22 : x + 22;
+    ui.pop.style.left = clamp(left, 8, Math.max(8, stage.width - w - 8)) + 'px';
+    ui.pop.style.top = clamp(y - hgt / 2, 8, Math.max(8, stage.height - hgt - 8)) + 'px';
+    flyMap.invalidate();
+  }
+
+  function sendGoto() {
+    if (!flyTap) { return; }
+    var alt = Number(ui.popAlt.value);
+    var button = $('btnFlyGo');
+    if (!isFinite(alt)) {
+      ui.popMsg.textContent = 'INVALID_REQUEST: altitude must be a number';
+      ui.popMsg.classList.remove('hidden');
+      return;
+    }
+    button.classList.add('busy');
+    api('POST', '/api/command/goto', { lat: flyTap.lat, lon: flyTap.lon, alt_m: alt }).then(function (result) {
+      button.classList.remove('busy');
+      if (result.status === 200 && result.body.ok) {
+        toast('OK  ' + result.body.message, true);
+        closeFlyPop();
+        return;
+      }
+      // HTTP 400: the envelope refused the target. HTTP 200 with ok false:
+      // an operational refusal (pilot has control, not GUIDED, disarmed).
+      ui.popMsg.textContent = errorText(result);
+      ui.popMsg.classList.remove('hidden');
+      toast('REFUSED  ' + errorText(result), false);
+    });
+  }
+
+  function onMapTap(where, x, y) {
+    if (swapped) { setSwapped(false); return; }
+    if (tapArmed) {
+      var h = home();
+      if (!h || !state) { toast('REFUSED  home is not known', false); return; }
+      var offset = M.offsetNE(h.lat, h.lon, where.lat, where.lon);
+      setTapArmed(false);
+      runCommand('orbit', {
+        north: Number((offset.north + state.vehicle.home.north).toFixed(2)),
+        east: Number((offset.east + state.vehicle.home.east).toFixed(2))
+      }, $('btnOrbit'));
+      return;
+    }
+    openFlyPop(where, x, y);
+  }
+
+  function setSwapped(on) {
+    swapped = on;
+    ui.stage.classList.toggle('swapped', on);
+    setPressed($('btnSwap'), on);
+    closeFlyPop();
+    relayout();
+    updateStageNote();
+  }
+
+  function cacheArea() {
+    var b = flyMap.bounds();
+    var z = Math.round(flyMap.zoom);
+    var button = $('btnCacheArea');
+    button.classList.add('busy');
+    api('POST', '/api/tiles/prefetch', {
+      south: b.south, west: b.west, north: b.north, east: b.east,
+      z_min: Math.max(0, z - 2), z_max: Math.min(22, z + 1), max_tiles: 4000
+    }).then(function (result) {
+      button.classList.remove('busy');
+      if (result.ok && result.body.ok !== false) {
+        var body = result.body;
+        toast('MAP CACHED  ' + (body.tiles || 0) + ' tiles, ' + num((body.bytes || 0) / 1024, 0) + ' kB', true);
+      } else {
+        toast('MAP CACHE FAILED  ' + errorText(result), false);
+      }
+    });
+  }
+
+  // Primary flight display ---------------------------------------------------
+
+  function drawPfd(v) {
+    var canvas = ui.pfd;
+    var ratio = window.devicePixelRatio || 1;
+    var W = 260, H = 190;
+    if (canvas.width !== W * ratio) { canvas.width = W * ratio; canvas.height = H * ratio; }
+    var ctx = canvas.getContext('2d');
+    var mono = 'ui-monospace, Menlo, Consolas, monospace';
+    var cx = W / 2, cy = H / 2 + 10;
+    var ppd = 3.0;                               // pixels per degree of pitch
+    var roll = (v.roll_deg || 0) * Math.PI / 180;
+    var pitch = clamp(v.pitch_deg || 0, -45, 45);
+    ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+    ctx.clearRect(0, 0, W, H);
+
+    // Horizon.
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.rotate(-roll);
+    ctx.translate(0, pitch * ppd);
+    ctx.fillStyle = '#12507a';
+    ctx.fillRect(-400, -400, 800, 400);
+    ctx.fillStyle = '#5a3a16';
+    ctx.fillRect(-400, 0, 800, 400);
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.moveTo(-400, 0); ctx.lineTo(400, 0); ctx.stroke();
+    ctx.font = 'bold 10px ' + mono;
+    ctx.fillStyle = '#ffffff';
+    ctx.textBaseline = 'middle';
+    ctx.lineWidth = 1.5;
+    for (var p = -30; p <= 30; p += 5) {
+      if (p === 0) { continue; }
+      var half = p % 10 === 0 ? 26 : 12;
+      ctx.beginPath(); ctx.moveTo(-half, -p * ppd); ctx.lineTo(half, -p * ppd); ctx.stroke();
+      if (p % 10 === 0) {
+        ctx.textAlign = 'right'; ctx.fillText(String(Math.abs(p)), -half - 4, -p * ppd);
+        ctx.textAlign = 'left'; ctx.fillText(String(Math.abs(p)), half + 4, -p * ppd);
+      }
+    }
+    ctx.restore();
+
+    // Roll scale and pointer.
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 1.5;
+    [-60, -45, -30, -20, -10, 0, 10, 20, 30, 45, 60].forEach(function (mark) {
+      var a = (mark - 90) * Math.PI / 180;
+      var r0 = 66, r1 = mark % 30 === 0 ? 76 : 72;
+      ctx.beginPath(); ctx.moveTo(r0 * Math.cos(a), r0 * Math.sin(a)); ctx.lineTo(r1 * Math.cos(a), r1 * Math.sin(a)); ctx.stroke();
+    });
+    ctx.rotate(-roll);
+    ctx.fillStyle = '#ffb020';
+    ctx.beginPath(); ctx.moveTo(0, -65); ctx.lineTo(-6, -54); ctx.lineTo(6, -54); ctx.closePath(); ctx.fill();
+    ctx.restore();
+
+    // Aircraft symbol.
+    ctx.strokeStyle = '#ffb020';
+    ctx.lineWidth = 3.5;
+    ctx.beginPath();
+    ctx.moveTo(cx - 46, cy); ctx.lineTo(cx - 16, cy); ctx.lineTo(cx - 16, cy + 8);
+    ctx.moveTo(cx + 46, cy); ctx.lineTo(cx + 16, cy); ctx.lineTo(cx + 16, cy + 8);
+    ctx.stroke();
+    ctx.fillStyle = '#ffb020';
+    ctx.fillRect(cx - 2.5, cy - 2.5, 5, 5);
+
+    // Heading tape.
+    var hdg = ((v.heading_deg || 0) % 360 + 360) % 360;
+    ctx.fillStyle = 'rgba(5,8,11,0.82)';
+    ctx.fillRect(0, 0, W, 24);
+    ctx.save();
+    ctx.beginPath(); ctx.rect(0, 0, W, 24); ctx.clip();
+    ctx.strokeStyle = '#eef5fa';
+    ctx.fillStyle = '#eef5fa';
+    ctx.lineWidth = 1.5;
+    ctx.font = 'bold 10px ' + mono;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'alphabetic';
+    var names = { 0: 'N', 90: 'E', 180: 'S', 270: 'W' };
+    for (var d = Math.floor(hdg / 10) * 10 - 50; d <= hdg + 50; d += 10) {
+      var x = cx + (d - hdg) * 2.4;
+      var mod = ((d % 360) + 360) % 360;
+      ctx.beginPath(); ctx.moveTo(x, 24); ctx.lineTo(x, mod % 30 === 0 ? 15 : 19); ctx.stroke();
+      if (mod % 30 === 0) { ctx.fillText(names[mod] || ('00' + mod).slice(-3), x, 11); }
+    }
+    ctx.restore();
+    ctx.fillStyle = '#ffb020';
+    ctx.beginPath(); ctx.moveTo(cx, 30); ctx.lineTo(cx - 6, 24); ctx.lineTo(cx + 6, 24); ctx.closePath(); ctx.fill();
+
+    // Speed, altitude and climb boxes.
+    function box(x, y, w, title, value, align) {
+      ctx.fillStyle = 'rgba(5,8,11,0.82)';
+      ctx.fillRect(x, y, w, 36);
+      ctx.strokeStyle = '#33465a';
+      ctx.lineWidth = 1;
+      ctx.strokeRect(x + 0.5, y + 0.5, w - 1, 35);
+      ctx.textAlign = align;
+      var tx = align === 'left' ? x + 5 : x + w - 5;
+      ctx.font = 'bold 9px ' + mono;
+      ctx.fillStyle = '#8ea3b5';
+      ctx.fillText(title, tx, y + 11);
+      ctx.font = 'bold 16px ' + mono;
+      ctx.fillStyle = '#eef5fa';
+      ctx.fillText(value, tx, y + 29);
+    }
+    ctx.textBaseline = 'alphabetic';
+    box(4, cy - 18, 62, 'GS m/s', num(v.groundspeed_ms, 1), 'left');
+    box(W - 66, cy - 18, 62, 'ALT m', num(v.alt_rel_m, 1), 'right');
+    box(W - 66, H - 40, 62, 'VS m/s', (v.climb_rate_ms >= 0 ? '+' : '') + num(v.climb_rate_ms, 1), 'right');
+    box(4, H - 40, 62, 'HDG', ('00' + (Math.round(hdg) % 360)).slice(-3), 'left');
+  }
+
   // Tap-to-orbit ----------------------------------------------------------
 
   function setTapArmed(armed) {
@@ -478,10 +1059,16 @@
     $('btnOrbit').setAttribute('aria-pressed', armed ? 'true' : 'false');
     ui.wrap.classList.toggle('tap-armed', armed);
     ui.tapHint.classList.toggle('hidden', !armed);
+    if (armed) { closeFlyPop(); }
+    updateStageNote();
   }
 
   function onVideoTap(event) {
-    if (!tapArmed) { return; }
+    if (!tapArmed) {
+      // The camera inset swaps with the map on a tap.
+      if (!swapped) { setSwapped(true); }
+      return;
+    }
     event.preventDefault();
     var rect = ui.wrap.getBoundingClientRect();
     var u = clamp01((event.clientX - rect.left) / rect.width);
@@ -499,9 +1086,9 @@
     var size = Math.min(rect.width, rect.height);
     var east = (event.clientX - (rect.left + rect.width / 2)) / size * 2 * span;
     var north = -(event.clientY - (rect.top + rect.height / 2)) / size * 2 * span;
-    var home = state.vehicle.home;
+    var origin = state.vehicle.home;
     setTapArmed(false);
-    runCommand('orbit', { north: Number((north + home.north).toFixed(2)), east: Number((east + home.east).toFixed(2)) }, $('btnOrbit'));
+    runCommand('orbit', { north: Number((north + origin.north).toFixed(2)), east: Number((east + origin.east).toFixed(2)) }, $('btnOrbit'));
   }
 
   // Summary ---------------------------------------------------------------
@@ -587,6 +1174,23 @@
     videoRetry = setTimeout(startVideo, 2000);
   });
 
+  // Layout ----------------------------------------------------------------
+
+  function relayout() {
+    // Wait a frame so the browser has applied the class changes.
+    window.requestAnimationFrame(function () {
+      if (currentTab === 'fly') {
+        layoutCamera();
+        flyMap.resize();
+        if (state) { drawOverlay(state); }
+      } else if (tabs[currentTab] && tabs[currentTab].show) {
+        tabs[currentTab].show();
+      }
+    });
+  }
+
+  tabs.fly = { show: function () { relayout(); updateStageNote(); } };
+
   // Wiring ----------------------------------------------------------------
 
   var buttons = document.querySelectorAll('button[data-cmd]');
@@ -597,6 +1201,39 @@
       });
     })(buttons[i]);
   }
+
+  var slideEls = document.querySelectorAll('.slide');
+  for (var s = 0; s < slideEls.length; s++) { initSlide(slideEls[s]); }
+
+  var tabButtons = document.querySelectorAll('.tab');
+  for (var t = 0; t < tabButtons.length; t++) {
+    (function (button) {
+      button.addEventListener('click', function () { setTab(button.getAttribute('data-tab')); });
+    })(tabButtons[t]);
+  }
+
+  flyMap.layers.push(drawFlyLayer);
+  flyMap.onTap = onMapTap;
+  flyMap.onUserMove = function () { if (follow) { setFollow(false); } };
+
+  $('btnZoomIn').addEventListener('click', function () { flyMap.zoomTo(flyMap.zoom + 0.5); });
+  $('btnZoomOut').addEventListener('click', function () { flyMap.zoomTo(flyMap.zoom - 0.5); });
+  $('btnFollow').addEventListener('click', function () { setFollow(!follow); });
+  $('btnPfd').addEventListener('click', function () {
+    pfdOn = !pfdOn;
+    setPressed($('btnPfd'), pfdOn);
+    ui.pfdWrap.classList.toggle('hidden', !pfdOn);
+    if (pfdOn && state) { drawPfd(state.vehicle); }
+  });
+  $('btnSwap').addEventListener('click', function () { setSwapped(!swapped); });
+  $('btnCacheArea').addEventListener('click', cacheArea);
+  $('btnFlyGo').addEventListener('click', sendGoto);
+  $('btnFlyCancel').addEventListener('click', closeFlyPop);
+  $('flyAltDown').addEventListener('click', function () { ui.popAlt.value = String(Math.max(1, (Number(ui.popAlt.value) || 0) - 1)); });
+  $('flyAltUp').addEventListener('click', function () { ui.popAlt.value = String((Number(ui.popAlt.value) || 0) + 1); });
+  $('btnSetMode').addEventListener('click', function () {
+    runCommand('set_mode', { mode: ui.modeSelect.value }, $('btnSetMode'));
+  });
 
   $('btnOrbit').addEventListener('click', function () { setTapArmed(!tapArmed); });
   ui.overlay.addEventListener('pointerdown', onVideoTap);
@@ -611,8 +1248,8 @@
   ui.modal.addEventListener('click', function (event) {
     if (event.target === ui.modal) { ui.modal.classList.add('hidden'); }
   });
-  window.addEventListener('resize', function () { if (state) { drawOverlay(state); } });
-  window.addEventListener('orientationchange', function () { if (state) { drawOverlay(state); } });
+  window.addEventListener('resize', relayout);
+  window.addEventListener('orientationchange', relayout);
   document.addEventListener('gesturestart', function (event) { event.preventDefault(); });
 
   // Stale-data watchdog: grey the link badge when snapshots stop arriving.
@@ -630,7 +1267,42 @@
     navigator.serviceWorker.register('/sw.js', { scope: '/' }).catch(function () { /* optional */ });
   }
 
+  // Shared API for the other tabs and for tests ---------------------------
+
+  window.x500 = {
+    $: $,
+    esc: esc,
+    num: num,
+    clamp: clamp,
+    setText: setText,
+    setLevel: setLevel,
+    setPressed: setPressed,
+    toast: toast,
+    fmtTime: fmtTime,
+    api: api,
+    errorText: errorText,
+    send: send,
+    runCommand: runCommand,
+    home: home,
+    routePoints: routePoints,
+    getState: function () { return state; },
+    onState: function (fn) { listeners.push(fn); },
+    registerTab: function (name, hooks) { tabs[name] = hooks; },
+    currentTab: function () { return currentTab; },
+    setTab: setTab,
+    slideGuards: slideGuards,
+    confirmSlide: confirmSlide,
+    flyMap: flyMap
+  };
+
   connect();
   startVideo();
-  if (location.hash === '#summary') { openSummary(); }
+  layoutCamera();
+  updateStageNote();
+  // Not the window load event: the MJPEG stream never finishes loading.
+  document.addEventListener('DOMContentLoaded', function () {
+    var hash = location.hash.replace('#', '');
+    if (hash === 'summary') { openSummary(); } else if (hash) { setTab(hash); }
+    relayout();
+  });
 })();

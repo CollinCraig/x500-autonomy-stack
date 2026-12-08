@@ -1,12 +1,17 @@
 /* Service worker for the X500 field console.
    Caches the console shell so the page opens instantly and survives a
-   companion restart. Live data (REST, WebSocket, MJPEG) is never cached. */
+   companion restart. Live data (REST, map tiles, WebSocket, MJPEG) is never cached here:
+   map tiles are cached on the companion, which serves them without internet. */
 
-var CACHE = 'x500-console-v2';
+var CACHE = 'x500-console-v3';
 var SHELL = [
   '/',
   '/static/app.css',
+  '/static/map.js',
   '/static/app.js',
+  '/static/plan.js',
+  '/static/system.js',
+  '/static/logs.js',
   '/manifest.webmanifest',
   '/static/icons/icon-180.png',
   '/static/icons/icon-192.png',
