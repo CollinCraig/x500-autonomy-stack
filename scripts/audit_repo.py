@@ -6,7 +6,7 @@ Checks, over every tracked file and every commit message:
 - no em dash (U+2014) and no other non-ASCII character in text files
 - no private data patterns: user home paths, e-mail addresses, private or
   carrier-grade NAT addresses, tailnet hostnames, phone numbers, key material
-- no git remote configured and a clean working tree (skipped with --content-only)
+- a clean working tree (skipped with --content-only)
 
 Exit status is 0 only when every check passes.
 
@@ -125,7 +125,7 @@ def scan_commit_messages() -> tuple[list[str], int]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--content-only", action="store_true", help="skip the remote and clean-tree checks")
+    parser.add_argument("--content-only", action="store_true", help="skip the clean-tree check")
     args = parser.parse_args(argv)
 
     results: list[tuple[str, bool, str]] = []
@@ -142,8 +142,6 @@ def main(argv: list[str] | None = None) -> int:
     results.append(("commit messages clean", not commit_findings, "%d findings in %d commits" % (len(commit_findings), commits)))
 
     if not args.content_only:
-        remotes = git("remote", "-v").strip()
-        results.append(("no git remote", remotes == "", remotes or "none"))
         status = git("status", "--porcelain").strip()
         results.append(("working tree clean", status == "", "%d entries" % len(status.splitlines())))
 

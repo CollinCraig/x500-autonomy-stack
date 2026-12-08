@@ -1,5 +1,7 @@
 # X500 V2 Onboard Autonomy Stack and iPad Field Console
 
+[![CI](https://github.com/CollinCraig/x500-autonomy-stack/actions/workflows/ci.yml/badge.svg)](https://github.com/CollinCraig/x500-autonomy-stack/actions/workflows/ci.yml)
+
 Companion-computer autonomy for a Holybro X500 V2 quadcopter: a Pixhawk 6C
 running ArduCopter, with a Raspberry Pi 5 on TELEM2 that plans, watches the
 ground through a downward global shutter camera and flies the vehicle in
@@ -759,6 +761,7 @@ tests/unit/                            unit and API suite
 tests/smoke/                           real server process on the bench vehicle
 tests/sitl/                            live ArduCopter SITL end-to-end suite
 docs/                                  SITL verification summary, API schema, console screenshots
+llms.txt                               project summary, quickstart, API and verification links
 scripts/                               publication audit, API schema export, battery overlays,
                                        screenshot capture, icon generator
 ```

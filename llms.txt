@@ -1,0 +1,51 @@
+# X500 V2 Onboard Autonomy Stack and iPad Field Console
+
+> Companion-computer autonomy and an offline iPad ground station for the
+> Holybro X500 V2, with a Pixhawk 6C running ArduCopter and a Raspberry Pi 5
+> companion computer.
+
+Repository: https://github.com/CollinCraig/x500-autonomy-stack
+License: [MIT](LICENSE)
+
+## Quickstart
+
+- Install: `python -m pip install -e ".[dev]"`
+- Bench vehicle with a demo flight log: `x500-console --demo-sim --demo-log`
+- ArduCopter simulator: `x500-console --sitl` (see [README](README.md) for setup).
+- Vehicle connection: `x500-console --connect udpin:127.0.0.1:14551 --camera auto --detector auto`
+- Unit and API: `pytest`
+- Bench server smoke tests: `pytest tests/smoke -m smoke`
+
+## Console contract
+
+- [OpenAPI 3.1 and WebSocket contract](docs/ipad-api-schema.json)
+- Live schema: `/api/openapi.json`. Live state and commands: `/ws`.
+
+## Source layout
+
+Under [`src/x500_companion/`](src/x500_companion/):
+
+- `mavlink_client.py`, `telemetry.py`: vehicle link, commands and state.
+- `safety.py`, `controllers/`: safety envelope and flight controllers.
+- `perception/`: camera and detector adapters, landing zone and home pad tracking.
+- `mission.py`, `linkops.py`: mission planning and shared link transfers.
+- `param_inspector.py`, `battery_profiles.py`: guarded parameters and battery overlays.
+- `preflight.py`, `rc.py`: preflight checklist and RC decoding.
+- `orchestrator.py`, `recorder.py`: control loop and session recording.
+- `tiles.py`, `flightlog.py`: offline tiles and flight log reports.
+- `console/`, `sim/`, `cli.py`: web server and offline UI, bench simulation and CLI.
+
+- [params/](params/): airframe, SITL and battery parameter overlays.
+- [deploy/](deploy/): companion setup and service configuration.
+- [tests/](tests/): unit, API, bench smoke and live SITL suites.
+- [docs/](docs/): verification summary, API schema and console screenshots.
+- [scripts/](scripts/): publication audit, exports and screenshot capture.
+
+## Verification
+
+- 10/10 live ArduCopter V4.8.0-dev SITL tests passed in the recorded run.
+  See [SITL verification summary](docs/sitl-verification-summary.json).
+- 1,253 unit and smoke tests passed, with one skip for the optional binlog-rs tool.
+- Physical verification is pending for flight on the X500 V2, the Raspberry
+  Pi 5 with OV9281 and Hailo-8, and a field run on a physical iPad. The four
+  console screenshots were rendered at iPad landscape size in Chromium.
