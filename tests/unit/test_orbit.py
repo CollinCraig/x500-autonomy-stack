@@ -227,6 +227,29 @@ def test_summary_card_reports_the_orbit(orbit_run):
 # Commands ---------------------------------------------------------------
 
 
+def test_orbit_starts_only_after_dwelling_on_station(stack):
+    stack.airborne(5.0, 2.0, 6.0)
+    orch, sim = stack.orch, stack.sim
+    assert orch.command("orbit", north=12.0, east=8.0)["ok"]
+    seen = {}
+
+    def tick():
+        plan_ = orch.orbit.plan
+        north, east = orch.orbit._circle_point(orch.orbit._entry_az)
+        near = (
+            math.hypot(sim.est_north - north, sim.est_east - east) < CFG.arrive_tolerance_m
+            and abs(sim.altitude_m - plan_.alt_agl_m) < 0.3
+        )
+        if near and "arrived" not in seen:
+            seen["arrived"] = stack.t
+        return orch.autonomy_state == "ORBIT"
+
+    assert stack.run(60.0, dt=0.05, until=tick)
+    assert stack.t - seen["arrived"] >= CFG.settle_s - 0.1
+    start = events_of(stack, "ORBIT_START")
+    assert len(start) == 1
+
+
 def test_tap_to_orbit_targets_the_tapped_ground_point(stack):
     stack.airborne(8.0, 4.0, 8.0)
     result = stack.orch.command("orbit", u=0.5, v=0.3)

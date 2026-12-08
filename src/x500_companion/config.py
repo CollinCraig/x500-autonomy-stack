@@ -93,6 +93,10 @@ class GpsDeniedConfig:
     return_speed_ms: float = 2.0
     src2_ack_timeout_s: float = 3.0
     flow_settle_s: float = 2.0
+    # ArduCopter keeps reporting an absolute position for several seconds after
+    # the source set changes. The return only starts once the EKF reports
+    # relative (flow) aiding, or the supervisor gives up and holds.
+    flow_verify_timeout_s: float = 20.0
     min_flow_quality: int = 20
     max_range_m: float = MTF01P_MAX_RANGE_M
     max_ekf_variance: float = 0.8
@@ -112,15 +116,19 @@ class GpsDeniedConfig:
 
 @dataclass(frozen=True)
 class OrbitConfig:
-    radius_m: float = 5.0
+    radius_m: float = 4.0
     min_radius_m: float = 2.0
-    speed_ms: float = 1.5
+    speed_ms: float = 1.2
     min_clearance_m: float = 4.0
     max_alt_agl_m: float = 11.0
-    view_fraction: float = 0.75
+    # Fraction of the vertical half field of view used to place the target.
+    # The rest is margin for attitude changes and radius error.
+    view_fraction: float = 0.65
     capture_interval_deg: float = 45.0
     lead_time_s: float = 0.2
-    arrive_tolerance_m: float = 0.5
+    arrive_tolerance_m: float = 0.3
+    # Time the vehicle must sit on station before the orbit starts.
+    settle_s: float = 1.0
     exit_speed_ms: float = 0.3
     transit_speed_ms: float = 2.0
     clockwise: bool = True

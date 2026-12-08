@@ -267,6 +267,41 @@ def test_no_visual_lock_lands_on_the_flow_estimate(tmp_path):
     assert result["return_error_truth_m"] < 4.0
 
 
+def test_return_waits_until_the_ekf_reports_flow_aiding(stack):
+    """ArduCopter keeps the absolute position flag for seconds after the switch."""
+    sim, orch = stack.sim, stack.orch
+    stack.airborne(START[0], START[1], 4.0)
+    real_flags = sim._ekf_flags
+    sim._ekf_flags = lambda: 0x37F  # still reporting GPS aiding
+    assert orch.command("gps_kill")["ok"]
+    stack.run(9.0, dt=0.1)
+    assert orch.autonomy_state == "VERIFY_FLOW" and events_of(stack, "FLOW_NAV_VERIFIED") == []
+    assert math.hypot(sim.north - START[0], sim.east - START[1]) < 0.5
+    sim._ekf_flags = real_flags
+    assert stack.run(10.0, dt=0.1, until=lambda: orch.autonomy_state == "RETURN")
+    verified = events_of(stack, "FLOW_NAV_VERIFIED")[0]["data"]
+    assert verified["pos_abs"] is False and verified["pos_rel"] is True
+    assert verified["settle_s"] >= 9.0 + orch.config.gps_denied.flow_settle_s - 0.3
+
+
+def test_unconfirmed_flow_navigation_holds_instead_of_returning(stack):
+    sim, orch = stack.sim, stack.orch
+    stack.airborne(START[0], START[1], 4.0)
+    sim._ekf_flags = lambda: 0x37F
+    assert orch.command("gps_kill")["ok"]
+    timeout = orch.config.gps_denied.flow_verify_timeout_s
+    assert stack.run(timeout + 10.0, dt=0.1, until=lambda: orch.supervisor == "HOLD")
+    assert orch.autonomy_state == "HOLD"
+    event = events_of(stack, "FLOW_NAV_UNCONFIRMED")
+    assert len(event) == 1 and event[0]["data"]["pos_abs"] is True
+    assert events_of(stack, "FLOW_NAV_VERIFIED") == []
+    assert "RETURN" not in state_sequence(stack)
+    assert sim.armed and sim.mode_name == "GUIDED"
+    # The bench flow estimate drifts while the GPS is off, so allow for it.
+    assert math.hypot(sim.north - START[0], sim.east - START[1]) < 1.5
+    assert math.hypot(sim.est_north - START[0], sim.est_east - START[1]) < 0.5
+
+
 def test_simulated_gps_control_is_ignored_outside_simulation(stack):
     stack.airborne(START[0], START[1], 4.0)
     orch = stack.orch

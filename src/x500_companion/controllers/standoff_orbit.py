@@ -117,6 +117,7 @@ class StandoffOrbitController(Controller):
         self._orbit_start_t = 0.0
         self._exit_ne = (0.0, 0.0)
         self._exit_yaw = 0.0
+        self._on_station_since: float | None = None
 
     # Lifecycle ----------------------------------------------------------
 
@@ -195,11 +196,16 @@ class StandoffOrbitController(Controller):
         out.setpoint = fly_to(ctx, north, east, ctx.down_for_agl(plan.alt_agl_m), self.cfg.transit_speed_ms, yaw)
         on_station = (
             math.hypot(north - s.north, east - s.east) < self.cfg.arrive_tolerance_m
-            and abs(ctx.height_m - plan.alt_agl_m) < 0.6
+            and abs(ctx.height_m - plan.alt_agl_m) < 0.3
             and s.ground_speed_ms < 0.5
-            and abs(wrap_pi(s.yaw - yaw)) < 0.35
+            and abs(wrap_pi(s.yaw - yaw)) < 0.2
         )
-        if on_station:
+        if not on_station:
+            self._on_station_since = None
+            return
+        if self._on_station_since is None:
+            self._on_station_since = ctx.now
+        if ctx.now - self._on_station_since >= self.cfg.settle_s:
             self._prev_az = self._azimuth(s)
             self._cumulative = 0.0
             self._orbit_start_t = ctx.now

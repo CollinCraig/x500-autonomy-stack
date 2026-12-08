@@ -38,7 +38,7 @@ class GpsDeniedReturnController(Controller):
     TRANSITIONS = {
         "IDLE": frozenset({"SWITCH_SRC2", "RESTORE_GPS"}),
         "SWITCH_SRC2": frozenset({"VERIFY_FLOW", "HOLD"}),
-        "VERIFY_FLOW": frozenset({"RETURN", "DEGRADED_HOLD"}),
+        "VERIFY_FLOW": frozenset({"RETURN", "DEGRADED_HOLD", "HOLD"}),
         "RETURN": frozenset({"ACQUIRE_PAD", "DEGRADED_HOLD"}),
         "ACQUIRE_PAD": frozenset({"CENTER", "DESCEND", "DEGRADED_HOLD"}),
         "CENTER": frozenset({"DESCEND", "DEGRADED_HOLD"}),
@@ -171,17 +171,32 @@ class GpsDeniedReturnController(Controller):
 
     def _step_verify_flow(self, ctx: ControlContext, out: ControlOutput) -> None:
         out.setpoint = Setpoint.position(self._hold_ne[0], self._hold_ne[1], self._cruise_down(ctx), self.yaw_hold)
-        if self.degraded_reasons(ctx):
+        s = ctx.state
+        # The EKF is on flow once it reports a relative position and no longer
+        # an absolute one. With the GPS still attached this takes ArduCopter
+        # several seconds after the source set switch.
+        on_flow = s.ekf_pos_rel and not s.ekf_pos_abs
+        gps_gone = (not self.simulate_gps_kill) or not s.gps_ok
+        if self.degraded_reasons(ctx) or not on_flow or not gps_gone:
             self._healthy_since = None
+            if self.time_in_state(ctx.now) > self.cfg.flow_verify_timeout_s:
+                out.emit(
+                    "FLOW_NAV_UNCONFIRMED",
+                    "EKF did not settle on optical flow, holding",
+                    ekf_flags=s.ekf_flags,
+                    pos_rel=s.ekf_pos_rel,
+                    pos_abs=s.ekf_pos_abs,
+                    gps_fix_type=s.gps_fix_type,
+                )
+                self._go("HOLD", ctx.now, "flow navigation not confirmed")
             return
         if self._healthy_since is None:
             self._healthy_since = ctx.now
-        gps_gone = (not self.simulate_gps_kill) or not ctx.state.gps_ok or self.time_in_state(ctx.now) > 6.0
-        if ctx.now - self._healthy_since >= self.cfg.flow_settle_s and gps_gone:
-            s = ctx.state
+        if ctx.now - self._healthy_since >= self.cfg.flow_settle_s:
             out.emit(
                 "FLOW_NAV_VERIFIED",
                 "EKF healthy on optical flow and rangefinder",
+                settle_s=round(self.time_in_state(ctx.now), 2),
                 ekf_flags=s.ekf_flags,
                 pos_rel=s.ekf_pos_rel,
                 pos_abs=s.ekf_pos_abs,
