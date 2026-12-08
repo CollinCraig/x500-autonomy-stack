@@ -3,10 +3,12 @@
 Companion-computer autonomy for a Holybro X500 V2 quadcopter: a Pixhawk 6C
 running ArduCopter, with a Raspberry Pi 5 on TELEM2 that plans, watches the
 ground through a downward global shutter camera and flies the vehicle in
-GUIDED mode. An offline web console on an iPad gives the operator one-tap
-control and a live view of what the vehicle sees and decides.
+GUIDED mode. An offline web console on an iPad is the ground control station:
+live video and flight display, a map with tap-to-fly, a mission planner, a
+parameter inspector and a flight log viewer, all served by the Pi with no
+internet connection.
 
-The stack does three things:
+The autonomy stack does three things:
 
 1. **Safe landing zone (SLZ) landing.** Picks a clear, flat pad from the
    camera and the rangefinder, descends, and if a hazard appears on the pad it
@@ -22,17 +24,40 @@ A hard safety envelope sits between every controller and the autopilot, and
 the pilot's transmitter always wins: any flight mode change the companion did
 not ask for stops the setpoint stream until the operator re-engages.
 
-![Field console during a hazard abort](docs/console-hazard-abort.png)
+The ground control station adds the everyday work around those flights:
 
-*Field console during a hazard abort. Captured from the built-in bench vehicle
-(`--demo-sim`), not from a flight.*
+- **FLY.** Video with overlays, a flight display, a map with the vehicle, its
+  breadcrumb trail, the geofence and the mission route, and a "Fly Here" tap
+  that sends the vehicle to a point after the geofence and altitude limits
+  have been checked.
+- **PLAN.** A mission editor on the map: waypoints, takeoff, loiter, region of
+  interest, speed changes, RTL and land, a survey grid generator, validation
+  against the geofence and the altitude limits, time and battery estimates,
+  upload with readback, download, and QGC WPL import and export.
+- **SYSTEM.** A preflight checklist, the full autopilot parameter table with a
+  diff against the airframe overlay and the selected battery profile, guarded
+  parameter writes, the autopilot status text console, RC channels and the
+  offline map tile cache.
+- **LOGS.** Recorded sessions and DataFlash logs with a health report, time
+  series and a replay of the track on the map.
+
+![FLY tab of the field console](docs/v2-tab-fly.png)
+
+*FLY tab at 1180 x 820, the landscape size of an iPad. This screenshot and the
+other three in [Field console](#field-console) were captured from the built-in
+bench vehicle (`--demo-sim`) in headless Chromium, not from a flight and not
+on an iPad.*
 
 ## Status
 
 | Layer | State |
 | --- | --- |
 | Controllers, safety envelope, MAVLink link, EKF source switching | Verified in live ArduCopter SITL (numbers below) |
-| Field console server and PWA | Verified by API tests and by a real server process on the bench vehicle |
+| Mission upload, readback and AUTO supervision, GoTo, parameter read and guarded write | Verified in live ArduCopter SITL (numbers below) |
+| Field console server and HTTP and WebSocket API | Verified by API tests and by a real server process on the bench vehicle |
+| Console pages (FLY, PLAN, SYSTEM, LOGS) | Rendered in headless Chromium through script hooks. Touch gestures and forms not yet exercised in a browser, not yet run on an iPad |
+| Flight log reader | Built-in DataFlash reader and the binlog-rs adapter unit tested on synthetic logs. Not yet run on a log from the airframe or with the real binlog-rs tool |
+| Battery profiles | Nominal planning values, not measured on either pack |
 | Vision pipeline (OpenCV detector, SLZ fusion, home pad tracker) | Verified in SITL on a synthetic camera rendered from simulator truth |
 | `PiCameraOV9281Source` (picamera2) | Hardware adapter, not yet run on the Pi 5 |
 | `HailoDetectorAdapter` (HailoRT) | Decoders unit tested on synthetic tensors, device path not yet run on a Hailo-8 |
@@ -63,7 +88,8 @@ flowchart LR
         CTRL["controllers<br/>SLZ landing, GPS-denied return, orbit"]
         SAFE["safety envelope"]
         ORCH["orchestrator<br/>20 Hz loop"]
-        REC["recorder<br/>events, summary card"]
+        GCS["mission protocol, GoTo<br/>parameter inspector, preflight"]
+        REC["recorder<br/>events, telemetry, summary card"]
         WEB["console server<br/>HTTP, WebSocket, MJPEG on 8080"]
     end
 
@@ -72,6 +98,7 @@ flowchart LR
     LINK --> ORCH
     CAM --> DET --> FUSION --> ORCH
     ORCH --> CTRL --> SAFE -->|"position, velocity, yaw setpoints"| LINK
+    ORCH <--> GCS
     ORCH --> REC
     ORCH --> WEB
     WEB <-->|"Wi-Fi, no internet needed"| IPAD["iPad field console"]
@@ -83,6 +110,19 @@ setpoint, record events and publish a snapshot to the console. Controllers
 never touch the link. They return a setpoint plus requested actions, and the
 envelope decides what reaches the autopilot.
 
+The ground station functions run on the same loop. Mission transfers and
+parameter reads and writes are state machines that the loop steps, so one
+thread owns the link and a transfer cannot interleave with a setpoint. An HTTP
+request waits for its transfer to finish, and only one transfer runs at a
+time. While a transfer is in progress the loop runs faster than 20 Hz.
+
+A mission flies in the autopilot's AUTO mode, not on companion setpoints. The
+companion uploads it, reads it back, starts it and then supervises it: it
+follows `MISSION_CURRENT`, records the items, and HOLD takes the vehicle back
+to GUIDED and stops it. A flight mode the companion did not ask for during a
+mission is a pilot override, as in any other manoeuvre. AUTO that somebody
+else started is not supervised.
+
 Safety envelope rules, in priority order:
 
 1. Heartbeat watchdog: a silent link disengages autonomy.
@@ -90,8 +130,12 @@ Safety envelope rules, in priority order:
    `YIELDED_TO_PILOT`. Setpoints stop and stay stopped until the vehicle is
    back in GUIDED and the operator taps RE-ENGAGE.
 3. Battery (4S): low voltage commands RTL, critical voltage commands a landing.
-4. Geofence: 50 m radius around home. Leaving it commands RTL.
+   The two voltages come from the selected battery profile.
+4. Geofence: 50 m radius around home. Leaving it commands RTL. GoTo targets
+   and mission items are refused beyond 48 m, the radius less a 2 m margin,
+   before anything is sent.
 5. Altitude: targets are clamped between a 0.8 m floor and a 30 m ceiling.
+   GoTo targets and mission items outside that band are refused.
 
 The autopilot's own fence and failsafes stay enabled underneath.
 
@@ -129,29 +173,152 @@ and the Pi 5 bring-up is in [`deploy/pi5-field-setup.md`](deploy/pi5-field-setup
 
 A FastAPI server on port 8080 serves a single-page console built for an iPad
 held in the field: dark, high contrast, large touch targets, no external
-requests. Every asset comes from the Pi, so it works on an isolated Wi-Fi
-link with no internet.
+requests. Every asset comes from the Pi, including the map tiles, so it works
+on an isolated Wi-Fi link with no internet. The page has four tabs. The top
+bar with the link, flight mode, armed state, autonomy state and the `HOLD`
+button stays visible on all of them, and so does the telemetry strip (battery,
+GPS, navigation source, rangefinder height, ground speed, altitude, heading,
+distance from home).
+
+The four screenshots below were captured at 1180 x 820 from the bench vehicle
+by [`scripts/capture_screenshots.cjs`](scripts/capture_screenshots.cjs).
+
+### FLY
+
+![FLY tab](docs/v2-tab-fly.png)
 
 - **Live video** from the downward camera (MJPEG) with overlays: clear landing
   patches, hazard boxes, the chosen pad, the home pad lock and the orbit
-  target.
-- **One-tap controls:** `SAFE LAND`, `GPS-KILL TEST`, `TAP-TO-ORBIT`, and
-  always-visible `HOLD` and `RTL`. `INJECT HAZARD ABORT` is offered only when
-  a simulated world is attached.
-- **State at a glance:** link, flight mode, armed state, autonomy state,
-  navigation source (GPS or flow), EKF variances, rangefinder altitude, 4S
-  voltage and a geofence radar that also accepts a tap as an orbit target.
+  target. A flight display (attitude, speed, altitude, heading) can be
+  switched on over it.
+- **Map** with the vehicle, a breadcrumb trail, home, the geofence circle and
+  the uploaded mission route. A tap opens a "Fly Here" card with the distance
+  from home, a height and a speed. The target is checked against the usable
+  geofence radius and the altitude limits before anything is sent, and a
+  refused target shows the reason.
+- **Slide-to-confirm** for everything that moves the vehicle or changes its
+  state: arm, takeoff, start mission, `SAFE LAND`, `GPS-KILL TEST`, RTL.
+  `TAP-TO-ORBIT` and `HOLD` stay one tap. `INJECT HAZARD ABORT` is offered
+  only when a simulated world is attached.
+- **Flight mode selector** for GUIDED, LOITER, ALT_HOLD, POSHOLD, BRAKE, LAND
+  and RTL. Selecting a mode other than GUIDED ends the current manoeuvre.
 - **Timeline** of every state change and event, and a **Post-Flight Summary
   Card** that opens on disarm with the measured numbers of the flight.
 - **Pilot override banner:** when the transmitter takes over, the console
   shows `YIELDED TO PILOT` and offers RE-ENGAGE only once GUIDED is selected
   again.
 
-Interfaces: `GET /api/state`, `GET /api/summary`, `GET /api/events`,
-`POST /api/command/{name}`, `GET /video.mjpg`, `GET /api/frame.jpg` and a
-WebSocket at `/ws` that pushes state at 10 Hz and accepts commands. Commands
-are whitelisted and their parameters validated before they reach the control
-loop.
+The video overlays during a hazard abort, as the first release of the console
+drew them: [`docs/console-hazard-abort.png`](docs/console-hazard-abort.png).
+
+### PLAN
+
+![PLAN tab](docs/v2-tab-plan.png)
+
+- **Mission items:** TAKEOFF, WAYPOINT, LOITER_TIME, LOITER_TURNS, ROI,
+  DO_CHANGE_SPEED, RTL and LAND. Tap the map to add waypoints, drag a marker
+  to move it, reorder and delete in the list, edit the fields of the selected
+  item.
+- **Survey grid:** lawnmower transects over a polygon tapped on the map or
+  over a default test box around home, with spacing, direction and height.
+- **Validation** on every change: each item against the usable geofence
+  radius (48 m) and the altitude floor and ceiling, plus the structure of the
+  mission. The bottom bar shows the item count, the path length, and a flight
+  time and battery use estimate for each battery profile.
+- **Upload** validates again on the server, writes the mission to the
+  autopilot and reads it back. A mission that does not validate is never
+  sent. **Download** reads the vehicle's mission into the editor.
+- **Import and export** of QGC WPL 110 files.
+- **Start mission** is a slide and is refused unless the mission on the
+  vehicle is the one that was uploaded and verified.
+
+### SYSTEM
+
+![SYSTEM tab](docs/v2-tab-system.png)
+
+- **Preflight checklist:** MAVLink link, EKF, GPS, optical flow and lidar,
+  battery against the selected profile, geofence and the pilot yield latch.
+  The checklist is a display. It does not block a command.
+- **Parameter inspector:** the full table read from the autopilot, searchable,
+  with the expected value from the airframe overlay and the battery profile
+  next to each live value and a "differences only" view.
+- **Guarded writes:** a parameter can be written only while disarmed. Frame,
+  arming, failsafe, fence, EKF enable and system identity parameters are on a
+  blocklist and cannot be written from the console at all. Values are range
+  checked, and a write counts only when the autopilot reports the new value
+  back.
+- **Battery profile** selector (locked while armed), **RC channels** with the
+  flight mode switch position, the **status text console** with the
+  autopilot's messages, and the **offline tile cache** with a prefetch form.
+
+### LOGS
+
+![LOGS tab](docs/v2-tab-logs.png)
+
+- **Log list:** sessions recorded by the companion and ArduPilot DataFlash
+  `.bin` logs from the folders given with `--logs-dir`.
+- **Health report:** duration, maximum height, distance, vibration, battery
+  minimum and sag, EKF peak and landing error, each with PASS, WARN or FAIL.
+  The thresholds are screening values for a quick look after a flight, not
+  airworthiness criteria.
+- **Time series** of altitude, battery voltage, EKF variance and vibration,
+  and a **replay** of the track on the map with a scrubber.
+- DataFlash logs are read with the binlog-rs command line tool when
+  `--binlog`, `X500_BINLOG_RS` or the `PATH` provides it, and with the
+  built-in reader (pymavlink) otherwise. The report says which one was used.
+
+### Offline map
+
+A tile request is answered from the on-disk cache when a raster tile is there
+and otherwise with a tile the server draws itself: a dark grid with latitude
+and longitude labels and a scale bar, which is enough to fly a small site by
+coordinates. Imagery only enters the cache when the operator asks for it: a
+prefetch of a bounding box with a tile URL template (`--tile-upstream` or the
+prefetch form), done once before going to the field. Without a template the
+server never opens an outbound connection, and the browser never does.
+
+### Battery profiles
+
+Two 4S packs are described in
+[`battery_profiles.py`](src/x500_companion/battery_profiles.py): a Zeee LiPo
+(`battery_zeee_lipo`, the default) and an Auline Li-ion
+(`battery_auline_liion`). A profile sets the low and critical voltages of the
+safety envelope, the values the parameter inspector expects, and the planning
+figures behind the mission time estimate. Select it with `--battery lipo` or
+`--battery liion`, or in the SYSTEM tab while disarmed. The matching autopilot
+overlays are [`params/battery_zeee_lipo.param`](params/battery_zeee_lipo.param)
+and [`params/battery_auline_liion.param`](params/battery_auline_liion.param),
+generated by `scripts/make_battery_params.py`. Capacity, current and cruise
+speed are nominal values. None of them has been measured on the airframe.
+
+### API
+
+| Area | Endpoints |
+| --- | --- |
+| State | `GET /api/state`, `GET /api/summary`, `GET /api/events`, `GET /api/health`, WebSocket `/ws` (state at 10 Hz, commands) |
+| Video | `GET /video.mjpg`, `GET /api/frame.jpg` |
+| Commands | `GET /api/commands`, `POST /api/command/{name}`, `POST /api/command/goto` |
+| Mission | `GET /api/mission`, `POST /api/mission/validate`, `/upload`, `/download`, `/clear`, `/current`, `/start`, `/survey`, `/import`, `/export` |
+| Parameters | `GET /api/params`, `POST /api/params/refresh`, `POST /api/params/set`, `PUT /api/params/{name}`, `GET /api/battery/profiles` |
+| Map tiles | `GET /api/tiles/{z}/{x}/{y}`, `GET /api/tiles/status`, `POST /api/tiles/prefetch` |
+| Logs | `GET /api/logs`, `GET /api/logs/{log_id}`, `POST /api/logs/demo` |
+
+Commands are whitelisted and their parameters validated before they reach the
+control loop. A request that fails validation gets an HTTP 4xx answer with
+`ok: false`, a `code` and a `message`: a GoTo target outside the geofence is
+400 `GEOFENCE`, a parameter write while armed is 409 `ARMED`, a protected
+parameter is 403 `BLOCKED`. A command the vehicle state does not allow gets
+200 with `ok: false` and the reason.
+
+The complete contract is in
+[`docs/ipad-api-schema.json`](docs/ipad-api-schema.json): an OpenAPI 3.1
+document of every route, the schema of the state snapshot, and the WebSocket
+messages under `x-websocket`. It is generated from the running application by
+`python scripts/export_api_schema.py`, and a unit test fails when the file and
+the code disagree. The running server gives the route part of it at
+`/api/openapi.json`.
+
+### iPad installation
 
 Add to Home Screen from Safari gives a full screen app. Browsers only register
 a service worker in a secure context, so the offline shell cache needs HTTPS
@@ -171,20 +338,47 @@ pip install -e ".[dev]"
 ### Bench demo, no hardware
 
 ```
-x500-console --demo-sim
+x500-console --demo-sim --demo-log
 ```
 
 Open port 8080 of the machine in a browser. The built-in bench vehicle takes
-off and every console control works against it. The bench vehicle is a
-kinematic model for previewing the console and for fast unit tests. It is not
-a flight dynamics model.
+off and every console control works against it: it answers the mission and
+parameter protocols, flies an uploaded mission in AUTO and accepts GoTo
+targets. `--demo-log` writes one synthetic flight session so the LOGS tab has
+something to show. The bench vehicle is a kinematic model for previewing the
+console and for fast unit tests. It is not a flight dynamics model.
+
+Options of the ground station:
+
+| Option | Purpose |
+| --- | --- |
+| `--battery lipo` or `--battery liion` | Battery profile: failsafe voltages and planning figures |
+| `--sessions-root DIR` | Folder of recorded sessions shown in the LOGS tab |
+| `--logs-dir DIR` | Folder with DataFlash `.bin` logs for the LOGS tab, repeatable |
+| `--binlog PATH` | binlog-rs command line tool for DataFlash logs |
+| `--tile-cache DIR` | Offline map tile cache |
+| `--tile-upstream TEMPLATE` | Tile URL template with `{z}`, `{x}`, `{y}` for prefetching. Without it no tile is ever fetched |
+| `--demo-log` | Write a synthetic flight session at startup |
 
 ### Tests
 
 ```
-pytest                         # unit and API suite
-pytest tests/smoke -m smoke    # starts the real console server process
-python scripts/audit_repo.py   # publication audit
+pytest                                     # unit and API suite
+pytest tests/smoke -m smoke                # starts the real console server process
+python scripts/audit_repo.py               # publication audit
+python scripts/export_api_schema.py --check    # docs/ipad-api-schema.json matches the code
+python scripts/make_battery_params.py --check  # params/battery_*.param match the profiles
+```
+
+### Screenshots
+
+The four tab screenshots are made by a Node script that drives a running
+console through its script hooks. It needs a `node_modules` folder with
+Playwright and its Chromium, and installs nothing itself:
+
+```
+x500-console --demo-sim --demo-log --host 127.0.0.1 --port 8080 &
+NODE_PATH=/path/to/node_modules node scripts/capture_screenshots.cjs --out docs
 ```
 
 ### ArduCopter SITL
@@ -211,7 +405,8 @@ x500-console --connect tcp:127.0.0.1:5760 --sitl
 ```
 
 `--sitl` attaches the synthetic camera and enables the simulation-only
-commands (takeoff, hazard injection, simulated GPS loss).
+commands (takeoff, hazard injection, simulated GPS loss). The PLAN, SYSTEM
+and LOGS tabs work against the simulator as they do against the airframe.
 
 ### Raspberry Pi 5
 
@@ -239,11 +434,12 @@ the console.
 Results are kept in three separate groups: what flew in live ArduCopter SITL,
 what is covered by the unit and API suite, and what has not been run at all.
 
-### Live ArduCopter SITL: 6 of 6 tests passed
+### Live ArduCopter SITL: 10 of 10 tests passed
 
 Every number in this section was measured by the test session itself and
 written to [`docs/sitl-verification-summary.json`](docs/sitl-verification-summary.json)
-(run of 2026-12-08, 583 s wall time).
+(run of 2026-12-08, 1038 s wall time). Tests 1 to 5 are the autonomy
+scenarios, tests 6 to 9 are the ground station functions.
 
 Setup:
 
@@ -257,8 +453,9 @@ Setup:
   takes off, flies to the start point and moves the RC switches.
 - The camera is synthetic, rendered from simulator ground truth, so EKF drift
   shows up in the image as it would in flight.
-- Setpoints and mode requests are counted on the wire, at the MAVLink send
-  call, not from the controller's own bookkeeping.
+- Setpoints, mode requests, mission messages and parameter writes are counted
+  on the wire, at the MAVLink send call, not from the controller's own
+  bookkeeping.
 
 **Test 1. SLZ landing with a hazard injected during the descent.** Two runs:
 an obstacle on the pad centre under the lidar beam, and an obstacle on the pad
@@ -269,16 +466,16 @@ edge that only the camera can see. State sequence in both: `APPROACH`,
 | Measurement | Hazard on pad centre | Hazard on pad edge, off the lidar beam |
 | --- | --- | --- |
 | Abort trigger | range flatness | vision |
-| Height when the hazard appeared | 3.56 m | 3.57 m |
-| Hazard injected to abort | 0.180 s | 0.275 s |
-| Further descent after the abort | 0.22 m | 0.24 m |
-| Abort climb (simulator truth) | 4.09 m | 3.62 m |
-| Offset from the first pad to the new pad | 3.96 m | 2.54 m |
-| Touchdown error to the new pad (truth) | 0.02 m | 0.03 m |
-| Touchdown distance from the hazard | 3.93 m | 3.50 m |
-| Nearest obstacle at touchdown | 3.10 m | 3.08 m |
+| Height when the hazard appeared | 3.58 m | 3.58 m |
+| Hazard injected to abort | 0.159 s | 0.224 s |
+| Further descent after the abort | 0.22 m | 0.22 m |
+| Abort climb (simulator truth) | 4.04 m | 3.59 m |
+| Offset from the first pad to the new pad | 4.13 m | 2.55 m |
+| Touchdown error to the new pad (truth) | 0.02 m | 0.02 m |
+| Touchdown distance from the hazard | 4.25 m | 3.52 m |
+| Nearest obstacle at touchdown | 3.07 m | 3.10 m |
 | Hazard aborts, replans | 1, 1 | 1, 1 |
-| Position setpoints on the wire | 851 | 822 |
+| Position setpoints on the wire | 852 | 820 |
 | Mode requests from the companion | 1 (LAND at the handoff) | 1 (LAND at the handoff) |
 
 **Test 2. GPS kill, optical flow return, visual home landing.** Start 20.76 m
@@ -294,30 +491,30 @@ from home at 4 m. State sequence: `SWITCH_SRC2`, `VERIFY_FLOW`, `RETURN`,
 | GPS fix type during the return | 1 (no fix), 0 samples with a usable GPS |
 | Peak EKF variance during the return | 0.033 |
 | Flow quality during the return | 51 |
-| Altitude during the return | 4.00 to 4.02 m |
+| Altitude during the return | 4.00 to 4.01 m |
 | Visual home pad lock | yes |
-| Flow dead reckoning drift when the pad was locked | 0.49 m |
+| Flow dead reckoning drift when the pad was locked | 0.48 m |
 | Touchdown error to the home pad, simulator truth | 0.06 m |
-| Touchdown error in the EKF frame | 0.22 m |
+| Touchdown error in the EKF frame | 0.18 m |
 | Degraded-flow holds | 0 |
-| GPS kill to touchdown | 39.6 s |
+| GPS kill to touchdown | 39.8 s |
 | After landing | GPS restored, EKF back on source set 1 |
 
 **Test 3. Tap-to-inspect orbit.** The tap is computed by projecting a
 structure at a known position into the live image. The orbit target resolved
-from the tap was 0.01 m from the structure.
+from the tap was less than 0.01 m from the structure.
 
 | Measurement | Value |
 | --- | --- |
 | Commanded radius, altitude | 4.00 m, 7.80 m |
-| Radius, simulator truth | mean 4.21 m, min 4.02 m, max 4.27 m (largest error 0.27 m) |
+| Radius, simulator truth | mean 4.22 m, min 4.02 m, max 4.27 m (largest error 0.27 m) |
 | Altitude, simulator truth | mean 7.81 m |
-| Mean ground speed | 1.34 m/s for 1.2 m/s commanded |
-| Orbit duration, progress | 21.7 s, 360.3 degrees |
+| Mean ground speed | 1.37 m/s for 1.2 m/s commanded |
+| Orbit duration, progress | 21.3 s, 360.0 degrees |
 | Frames saved, with metadata file | 8 of 8, yes |
-| Frame positions (degrees of orbit) | 0.0, 45.9, 90.2, 135.9, 180.2, 225.2, 270.3, 315.8 |
+| Frame positions (degrees of orbit) | 0.0, 45.9, 90.9, 135.4, 180.4, 225.2, 270.8, 316.0 |
 | Frames with the target inside the image | 8 of 8 |
-| Ground speed in the exit hover | 0.05 m/s |
+| Ground speed in the exit hover | 0.06 m/s |
 | Setpoints sent after the exit hover | 0 |
 | Flight modes seen | GUIDED only |
 
@@ -326,15 +523,15 @@ moves the flight mode switch (channel 6) to Loiter.
 
 | Measurement | Value |
 | --- | --- |
-| Switch flip to the autopilot reporting LOITER | 0.262 s |
-| Switch flip to the companion in `YIELDED_TO_PILOT` | 0.283 s |
-| Last setpoint on the wire, after the flip | 0.200 s |
-| Setpoints sent before the override | 263 |
+| Switch flip to the autopilot reporting LOITER | 0.225 s |
+| Switch flip to the companion in `YIELDED_TO_PILOT` | 0.225 s |
+| Last setpoint on the wire, after the flip | 0.195 s |
+| Setpoints sent before the override | 267 |
 | Setpoints in the 10 s after the yield | 0 |
 | Mode requests after the yield | 0 |
 | Operator command while yielded | refused: "YIELDED_TO_PILOT: re-engage required" |
 | Pilot selects GUIDED again (channel 10), 3 s later | still `YIELDED_TO_PILOT`, 0 setpoints, command refused |
-| Explicit re-engage, then HOLD | accepted, setpoints resume (31 in 1.5 s) |
+| Explicit re-engage, then HOLD | accepted, setpoints resume (30 in 1.5 s) |
 | Overrides counted in the flight summary | 1 |
 
 **Test 5. Parameter names.** Of the 48 names in
@@ -343,13 +540,107 @@ one that does not is `MAV4_OPTIONS`, which belongs to a fourth MAVLink port
 that the simulator does not configure. The 18 values the SITL parameter file
 mirrors all match.
 
-Repeatability: the suite was run in full three times on the final controller
-code. Two runs passed 6 of 6, including the one reported here. In one run the
-orbit test lost its TCP links to the simulator while an unrelated simulator
-job was running on the same host. The cause was not recovered because the
-logs had been rotated. The harness now gives each simulator a private instance
-number and keeps a failure report, and the run reported here was made with it.
-Each of the six tests has also passed when run on its own.
+**Test 6. Mission upload, readback, AUTO flight, RTL.** An 8 item mission
+goes through the companion's own API: `TAKEOFF`, `DO_CHANGE_SPEED`,
+`WAYPOINT`, `ROI`, `WAYPOINT`, `LOITER_TIME`, `WAYPOINT`, `RTL`. The vehicle
+starts disarmed on the ground. The companion arms it, starts the mission and
+supervises it to the landing.
+
+| Measurement | Value |
+| --- | --- |
+| Items on the wire | 9 (the home slot plus 8) |
+| Item requests from the autopilot | 9 `MISSION_REQUEST`, 0 `MISSION_REQUEST_INT`, each answered with `MISSION_ITEM_INT` |
+| Upload protocol time, retries | 0.10 s, 0 |
+| Upload plus readback, wall time | 0.31 s |
+| Differences between the mission sent and the readback | none |
+| Second, separate download: differences, retries | none, 0 |
+| `MISSION_CURRENT` total after the upload | 8, the home slot is not counted |
+| Arm attempts by the companion | 1 |
+| Mission start request to the autopilot in AUTO | 0.06 s |
+| Sent by the companion after the start | 1 `MAV_CMD_MISSION_START`, telemetry rate requests and heartbeats. 0 setpoints, 0 mode requests |
+| Flight modes seen | GUIDED, AUTO |
+| `MISSION_CURRENT` sequence | 0, 1, 3, 5, 6, 7, 8. The `DO_CHANGE_SPEED` and `ROI` items never become the current item |
+| Time in AUTO | 97.4 s |
+| Largest distance from home, altitude (simulator truth) | 22.87 m, 15.0 m |
+| Closest approach to the fly-to items 3, 5, 6, 7 (truth) | 0.72 m, 0.01 m, 0.02 m, 0.02 m |
+| Landing error to home (truth) | 0.01 m |
+| End state | landed and disarmed by the autopilot, companion back in `IDLE`, 0 pilot overrides |
+
+**Test 7. GoTo inside and outside the geofence.** The vehicle hovers in
+GUIDED. Two targets inside the fence are flown, one through the command
+interface and one through `POST /api/command/goto`. Four targets that break a
+limit are then sent while every outgoing message is counted.
+
+| Accepted target | Command, 23.32 m from home at 10 m, 3 m/s | HTTP, 18.03 m from home at 8 m, 2 m/s |
+| --- | --- | --- |
+| Arrival error, horizontal (truth) | 0.18 m | 0.12 m |
+| Arrival error, height (truth) | -0.01 m | 0.00 m |
+| Flight time | 9.4 s | 21.4 s |
+| Largest ground speed | 3.02 m/s | 2.05 m/s |
+| Global position setpoints on the wire | 10 | 21 |
+| Speed requests on the wire | 1 | 1 |
+| Flight modes seen | GUIDED only | GUIDED only |
+
+| Rejected target | Answer |
+| --- | --- |
+| HTTP, 60 m from home | 400 `GEOFENCE`, limit 48 m |
+| Command, 49 m from home, inside the 2 m margin | `GEOFENCE`, limit 48 m |
+| HTTP, above the altitude ceiling | 400 `ALTITUDE_CEILING` |
+| Command, below the altitude floor | `ALTITUDE_FLOOR` |
+| Setpoints sent during the 6.0 s of the four rejections | 0 |
+| Everything the companion sent in that window | 6 heartbeats |
+| Hover drift in that window (truth) | 0.05 m |
+| Afterwards | armed, GUIDED, companion `IDLE`, 4 `GOTO_REJECTED` events recorded |
+
+**Test 8. Parameter read and guarded write.**
+
+| Measurement | Value |
+| --- | --- |
+| Parameters read | 1460 of 1460 in 0.81 s, 0 gaps re-requested |
+| Expected names (airframe overlay plus battery profile) | 52, of which `MAV4_OPTIONS` is missing on this build |
+| Expected values that differ on the simulator | 9: battery arming voltage, fence type, sensor types, serial and stream rate settings. The simulator does not load the airframe overlay |
+| Safe write while disarmed | `RTL_ALT_M` 15 to 12, confirmed by the autopilot's readback |
+| Same parameter read over the second link | 12.0 |
+| Restore | 12 to 15, confirmed, 15.0 over the second link |
+| `PARAM_SET` messages for the two writes | 2 |
+| Protected parameters `FRAME_CLASS`, `ARMING_SKIPCHK` | 403 `BLOCKED`, 0 `PARAM_SET`, values unchanged |
+| Value out of range, unknown name | 400 `OUT_OF_RANGE`, 404 `UNKNOWN_PARAM`, 0 `PARAM_SET` |
+| Write while armed and flying (command, HTTP POST, HTTP PUT) | 409 `ARMED` all three, 0 `PARAM_SET` |
+| Parameter table while armed | locked, rows not editable |
+| Value over the second link after the refused writes | 15.0 |
+
+**Test 9. Mission abort, resume and pilot override in AUTO.** A 6 item
+mission is flying when the operator taps HOLD. The mission is started again,
+and then the pilot link moves the flight mode switch to Loiter.
+
+| Measurement | Value |
+| --- | --- |
+| Ground speed and distance from home at the HOLD | 1.94 m/s, 8.05 m |
+| HOLD to the autopilot in GUIDED | 0.05 s |
+| HOLD to stopped | 1.1 s |
+| Largest distance past the abort point (truth) | 1.58 m |
+| Settled position from the abort point, ground speed | 0.05 m, 0.03 m/s |
+| Drift over the next 3 s | 0.02 m |
+| Sent for the abort | 1 mode request (GUIDED), 31 local position setpoints, heartbeats |
+| Companion state after the abort | `HOLD`, not yielded |
+| Mission item at the abort, after the second start | 3, 3. The autopilot resumes at the interrupted item |
+| Switch flip to the autopilot reporting LOITER | 0.242 s |
+| Switch flip to the companion in `YIELDED_TO_PILOT` | 0.283 s |
+| Sent by the companion between the flip and the yield | nothing |
+| Sent in the 8 s after the yield | 8 heartbeats |
+| Mission start and HOLD while yielded | both refused |
+| Overrides counted | 1 |
+
+Repeatability: the complete suite of ten was run once on the final code, and
+that run is the one reported here. Before the last changes to the mission
+start supervision and the parameter readback check, the six autonomy tests
+(6 of 6) and the four ground station tests (4 of 4) had each passed as a
+group on the same day. The run reported here is the only live run made after
+those changes. Earlier, for the first release, the six autonomy tests were run
+in full three times: two runs passed 6 of 6, and in one the orbit test lost
+its TCP links to the simulator while an unrelated simulator job was running on
+the same host. The harness gives each simulator a private instance number and
+keeps a failure report since then.
 
 What these SITL results do not show:
 
@@ -364,24 +655,47 @@ What these SITL results do not show:
 - A real GPS outage. The loss is the simulator GPS being disabled.
 - A real transmitter. The switch moves are `RC_CHANNELS_OVERRIDE` messages
   from the ground-station link.
+- A mission with `LOITER_TURNS` or `LAND` items, a survey grid, mission clear
+  and set-current. Those ran on the bench vehicle only.
+- A slow or lossy telemetry link. The mission and parameter transfers ran over
+  a local TCP link with no retries needed. Retries, timeouts and a mission
+  start that the autopilot accepts late are covered by unit tests only.
 
-### Unit and API suite: 411 tests passed
+### Unit and API suite: 1239 tests passed, 1 skipped
 
-`pytest` runs 411 tests in about six and a half minutes: geometry, telemetry
-parsing, the MAVLink client against an in-memory loopback, every safety rule,
-the detector, Hailo output decoders, SLZ fusion, the home pad tracker, each
-controller's transition table and full scenarios, the orchestrator, the
-recorder, the console HTTP and WebSocket API, the CLI and the publication
-audit. Controller scenarios run on the kinematic bench vehicle with a stepped
-clock. They test the logic. They are not evidence of flight behaviour.
+`pytest` runs 1240 tests. 1239 passed. The one skipped test compares the
+binlog-rs adapter with the built-in DataFlash reader and needs the real
+binlog-rs tool, which was not installed on the test host. The suite covers
+the first release (geometry, telemetry parsing, the MAVLink client against an
+in-memory loopback, every safety rule, the detector, Hailo output decoders,
+SLZ fusion, the home pad tracker, each controller's transition table and full
+scenarios, the orchestrator, the recorder, the console HTTP and WebSocket API,
+the CLI and the publication audit) and the ground station: the mission
+protocol with retries and timeouts, validation, WPL files, the survey grid,
+time and battery estimates, GoTo, the parameter inspector and its write
+guard, battery profiles, RC decoding, the preflight checklist, map tiles and
+the tile cache, flight log reports, every new API route with its error codes,
+the API schema file, and the structure of the console pages (every asset
+local, no external address, element ids that the scripts use).
 
-`pytest tests/smoke -m smoke` adds 5 tests that start the real console
-server process and drive it over real sockets (page and assets, MJPEG,
-WebSocket commands, HOLD and SAFE LAND over HTTP on the bench vehicle).
+Scenarios run on the kinematic bench vehicle with a stepped clock. They test
+the logic. They are not evidence of flight behaviour.
 
-The `x500-console --connect ... --sitl` path from the quickstart was also
-exercised by hand against the simulator: takeoff, video frame, HOLD, land and
-disarm through the HTTP API.
+`pytest tests/smoke -m smoke` adds 14 tests, all passed, that start the real
+console server process and drive it over real sockets: page and assets,
+MJPEG, WebSocket commands, HOLD and SAFE LAND, and for the ground station a
+parameter read, diff and write, a survey planned, uploaded and verified, arm
+and takeoff, the parameter lock while armed, a GoTo inside the fence and a
+rejection outside it, a mission started and aborted with HOLD, the WebSocket
+state, and the session files staying in the session folder.
+
+Unit and smoke suites together: 1253 passed, 1 skipped, in 544 s.
+
+The four screenshots in this file come from one run of
+`scripts/capture_screenshots.cjs` against the bench vehicle. That run drove
+the pages through their script hooks (survey grid, validation, upload,
+mission start, parameter table, log report) with no script error, and the
+images were inspected by eye.
 
 ### Not yet verified
 
@@ -392,9 +706,34 @@ disarm through the HTTP API.
 - The OpenCV detector on real downward imagery, and the 110 degree lens
   calibration that the ground projection needs.
 - `deploy/` files and the Pi 5 setup guide on the companion computer.
-- `params/x500_autonomy_ek3_src2.param` on the Pixhawk 6C.
-- The console on an iPad over the field Wi-Fi link. The page was rendered in
-  desktop Chrome at tablet size only.
+- `params/x500_autonomy_ek3_src2.param` and the two battery overlays on the
+  Pixhawk 6C.
+- The console on an iPad over the field Wi-Fi link, including Add to Home
+  Screen and the offline cache over HTTPS. The pages were rendered in headless
+  desktop Chromium at tablet size only.
+- Touch and keyboard interaction in a browser. The screenshot run uses script
+  hooks. Nobody has yet dragged a slide control or a waypoint marker, tapped
+  the map for "Fly Here", typed into the item editor or the parameter form,
+  picked a file for import, or scrubbed the replay in a real browser.
+- The flight log reader on a DataFlash log from the airframe, and the
+  binlog-rs adapter with the real tool. Both were tested on synthetic logs
+  and a stand-in for the tool.
+- Tile prefetch from a real tile server. It was tested against a local
+  stand-in.
+- Battery profile figures. Capacity, current and cruise speed are nominal, so
+  the mission time and battery estimates are planning aids, not measurements.
+
+### Known limitations
+
+- A GoTo with a speed sends `DO_CHANGE_SPEED`, and the autopilot keeps that
+  speed for later GUIDED flight until another speed is set.
+- The mission editor knows eight commands. A mission downloaded from the
+  vehicle that contains another command is shown but cannot be validated or
+  uploaded again.
+- At 1180 x 820 the right column of the SYSTEM tab scrolls, and in portrait
+  the tabs are scrolling pages.
+- Event records keep seven decimals for latitude and longitude fields.
+  Coordinates stored inside a list are rounded to four decimals.
 
 ## Repository layout
 
@@ -403,18 +742,25 @@ src/x500_companion/
     mavlink_client.py, telemetry.py    link, vehicle state, setpoints, commands
     safety.py                          safety envelope
     perception/                        camera sources, detectors, SLZ fusion, home pad tracker
-    controllers/                       slz_landing, gps_denied_return, standoff_orbit
-    orchestrator.py, recorder.py       control loop, events, summary card
-    console/                           FastAPI server and the offline PWA
+    controllers/                       slz_landing, gps_denied_return, standoff_orbit, goto
+    mission.py                         mission items, validation, WPL files, survey grid, mission protocol
+    linkops.py                         one link transfer at a time, shared by missions and parameters
+    param_inspector.py                 parameter table, profile diff, guarded writes
+    battery_profiles.py                the two 4S packs: failsafe voltages and planning figures
+    preflight.py, rc.py                preflight checklist, RC channel decoding
+    orchestrator.py, recorder.py       control loop, events, telemetry log, summary card
+    tiles.py, flightlog.py             offline map tiles, session and DataFlash log reports
+    console/                           FastAPI server, API models and schema, the offline PWA
     sim/                               synthetic world, MAVLink loopback, bench vehicle
     cli.py                             x500-console, python -m x500_companion
-params/                                ArduCopter overlay for the airframe and its SITL mirror
+params/                                ArduCopter overlay for the airframe, its SITL mirror, battery overlays
 deploy/                                mavlink-router, systemd unit, Pi 5 setup guide
 tests/unit/                            unit and API suite
 tests/smoke/                           real server process on the bench vehicle
 tests/sitl/                            live ArduCopter SITL end-to-end suite
-docs/                                  SITL verification summary, console screenshot
-scripts/                               publication audit, icon generator
+docs/                                  SITL verification summary, API schema, console screenshots
+scripts/                               publication audit, API schema export, battery overlays,
+                                       screenshot capture, icon generator
 ```
 
 ## Safety
