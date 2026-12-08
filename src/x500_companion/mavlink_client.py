@@ -45,6 +45,8 @@ MASK_VELOCITY_YAW = _IGNORE_POS | _IGNORE_ACC | _IGNORE_YAW_RATE
 MASK_POSVEL = _IGNORE_ACC | _IGNORE_YAW | _IGNORE_YAW_RATE
 MASK_POSVEL_YAW = _IGNORE_ACC | _IGNORE_YAW_RATE
 
+MISSION_TYPE_MISSION = 0  # MAV_MISSION_TYPE_MISSION
+
 # Telemetry the stack needs, with the rate requested from the autopilot.
 STREAM_RATES_HZ: dict[int, float] = {
     mavlink.MAVLINK_MSG_ID_HEARTBEAT: 5.0,
@@ -58,6 +60,12 @@ STREAM_RATES_HZ: dict[int, float] = {
     mavlink.MAVLINK_MSG_ID_BATTERY_STATUS: 2.0,
     mavlink.MAVLINK_MSG_ID_HOME_POSITION: 1.0,
     mavlink.MAVLINK_MSG_ID_GPS_GLOBAL_ORIGIN: 1.0,
+    # Ground station telemetry for the v2 console: map, flight display, RC and mission progress.
+    mavlink.MAVLINK_MSG_ID_GLOBAL_POSITION_INT: 5.0,
+    mavlink.MAVLINK_MSG_ID_VFR_HUD: 5.0,
+    mavlink.MAVLINK_MSG_ID_RC_CHANNELS: 5.0,
+    mavlink.MAVLINK_MSG_ID_MISSION_CURRENT: 2.0,
+    mavlink.MAVLINK_MSG_ID_VIBRATION: 2.0,
 }
 # Simulator ground truth. Harmless on hardware: the autopilot rejects it.
 SIM_STREAM_RATES_HZ: dict[int, float] = {
@@ -133,6 +141,9 @@ class MavlinkClient:
         self.last_setpoint_t = -1.0
         self.setpoint_log: Deque[SentSetpoint] = deque(maxlen=400)
         self.commands_sent = 0
+        self.global_setpoints_sent = 0
+        # Protocol handlers (mission, parameters) see every decoded message.
+        self.listeners: list[Callable[[Any, float], None]] = []
 
     # Connection ---------------------------------------------------------
 
@@ -191,6 +202,8 @@ class MavlinkClient:
             elif kind == "PARAM_VALUE":
                 name = msg.param_id if isinstance(msg.param_id, str) else msg.param_id.decode("ascii", "ignore")
                 self.params[name.rstrip("\x00")] = float(msg.param_value)
+            for listener in self.listeners:
+                listener(msg, now)
             out.append(msg)
         return out
 
@@ -277,6 +290,40 @@ class MavlinkClient:
         self.last_setpoint_t = now
         self.setpoint_log.append(SentSetpoint(now, kind, north, east, down, vn, ve, vd, yaw))
 
+    def send_position_target_global(
+        self, lat: float, lon: float, alt_rel_m: float, yaw: float | None = None
+    ) -> None:
+        """GUIDED fly-to in latitude, longitude and height above home.
+
+        SET_POSITION_TARGET_GLOBAL_INT in the MAV_FRAME_GLOBAL_RELATIVE_ALT_INT
+        frame, position only. yaw is in radians, or None to leave the heading
+        to the autopilot.
+        """
+        mask = MASK_POSITION if yaw is None else MASK_POSITION_YAW
+        now = self.clock()
+        self.connection.mav.set_position_target_global_int_send(
+            int(now * 1000.0) & 0xFFFFFFFF,
+            self.target_system,
+            self.target_component,
+            mavlink.MAV_FRAME_GLOBAL_RELATIVE_ALT_INT,
+            mask,
+            int(round(lat * 1e7)),
+            int(round(lon * 1e7)),
+            float(alt_rel_m),
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0 if yaw is None else yaw,
+            0.0,
+        )
+        self.setpoints_sent += 1
+        self.global_setpoints_sent += 1
+        self.last_setpoint_t = now
+        self.setpoint_log.append(SentSetpoint(now, "global", lat, lon, -alt_rel_m, 0.0, 0.0, 0.0, yaw))
+
     # Commands -----------------------------------------------------------
 
     def _command_long(self, command: int, *params: float) -> None:
@@ -308,16 +355,104 @@ class MavlinkClient:
     def send_banner_request(self) -> None:
         self._command_long(mavlink.MAV_CMD_DO_SEND_BANNER)
 
+    def change_speed(self, speed_ms: float) -> None:
+        """Horizontal speed for GUIDED and AUTO navigation (MAV_CMD_DO_CHANGE_SPEED)."""
+        self._command_long(mavlink.MAV_CMD_DO_CHANGE_SPEED, 1.0, float(speed_ms), -1.0)
+
+    # Mission protocol primitives ----------------------------------------
+    # The state machine that sequences these lives in mission.MissionProtocol.
+
+    def mission_count_send(self, count: int) -> None:
+        self.connection.mav.mission_count_send(
+            self.target_system, self.target_component, int(count), MISSION_TYPE_MISSION
+        )
+
+    def mission_item_int_send(
+        self,
+        seq: int,
+        frame: int,
+        command: int,
+        current: int,
+        autocontinue: int,
+        param1: float,
+        param2: float,
+        param3: float,
+        param4: float,
+        x: int,
+        y: int,
+        z: float,
+    ) -> None:
+        self.connection.mav.mission_item_int_send(
+            self.target_system,
+            self.target_component,
+            int(seq),
+            int(frame),
+            int(command),
+            int(current),
+            int(autocontinue),
+            float(param1),
+            float(param2),
+            float(param3),
+            float(param4),
+            int(x),
+            int(y),
+            float(z),
+            MISSION_TYPE_MISSION,
+        )
+
+    def mission_request_list_send(self) -> None:
+        self.connection.mav.mission_request_list_send(
+            self.target_system, self.target_component, MISSION_TYPE_MISSION
+        )
+
+    def mission_request_int_send(self, seq: int) -> None:
+        self.connection.mav.mission_request_int_send(
+            self.target_system, self.target_component, int(seq), MISSION_TYPE_MISSION
+        )
+
+    def mission_request_send(self, seq: int) -> None:
+        """Legacy MISSION_REQUEST, the fallback for autopilots without the INT form."""
+        self.connection.mav.mission_request_send(
+            self.target_system, self.target_component, int(seq), MISSION_TYPE_MISSION
+        )
+
+    def mission_ack_send(self, result: int = 0) -> None:
+        self.connection.mav.mission_ack_send(
+            self.target_system, self.target_component, int(result), MISSION_TYPE_MISSION
+        )
+
+    def mission_clear_all_send(self) -> None:
+        self.connection.mav.mission_clear_all_send(
+            self.target_system, self.target_component, MISSION_TYPE_MISSION
+        )
+
+    def mission_set_current_send(self, seq: int) -> None:
+        self.connection.mav.mission_set_current_send(self.target_system, self.target_component, int(seq))
+
+    def mission_set_current_command(self, seq: int) -> None:
+        """MAV_CMD_DO_SET_MISSION_CURRENT, the command form of MISSION_SET_CURRENT."""
+        self._command_long(mavlink.MAV_CMD_DO_SET_MISSION_CURRENT, float(seq))
+
+    def mission_start(self) -> None:
+        """MAV_CMD_MISSION_START. ArduCopter switches to AUTO and runs the mission."""
+        self._command_long(mavlink.MAV_CMD_MISSION_START)
+
     # Parameters ---------------------------------------------------------
 
-    def param_set(self, name: str, value: float) -> None:
+    def param_set(self, name: str, value: float, param_type: int | None = None) -> None:
         self.connection.mav.param_set_send(
             self.target_system,
             self.target_component,
             name.encode("ascii"),
             float(value),
-            mavlink.MAV_PARAM_TYPE_REAL32,
+            mavlink.MAV_PARAM_TYPE_REAL32 if param_type is None else int(param_type),
         )
+
+    def param_request_list(self) -> None:
+        self.connection.mav.param_request_list_send(self.target_system, self.target_component)
+
+    def param_request_index(self, index: int) -> None:
+        self.connection.mav.param_request_read_send(self.target_system, self.target_component, b"", int(index))
 
     def param_request(self, name: str) -> None:
         self.connection.mav.param_request_read_send(

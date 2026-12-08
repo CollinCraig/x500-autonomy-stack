@@ -9,7 +9,10 @@ unit tests of the controllers. It models just enough behaviour for that:
   flow (scale error plus bias), so a visual home lock has real work to do,
 * MTF-01P style rangefinder and flow reports, including the 12 m range limit
   and obstacles from the shared GroundWorld,
-* a 4S battery with load sag.
+* a 4S battery with load sag,
+* mission storage and AUTO execution (takeoff, waypoints, loiter, speed
+  changes, RTL, land), global fly-to targets, a parameter table, RC input
+  channels and a vibration report, so every console feature has data.
 
 It is not a flight dynamics model and proves nothing about real flight. All
 flight behaviour claims in this repository come from ArduCopter SITL.
@@ -21,9 +24,10 @@ import math
 from typing import Any
 
 from ..config import MTF01P_MAX_RANGE_M, MTF01P_MIN_RANGE_M
-from ..geometry import clamp, latlon_from_ne, wrap_pi
+from ..geometry import clamp, latlon_from_ne, ne_from_latlon, wrap_pi
 from ..telemetry import COPTER_MODES, MODE_NUMBERS
-from .loopback import LoopbackConnection, mavlink2
+from .default_params import BENCH_PARAMS
+from .loopback import LoopbackConnection, VehicleMissionServer, mavlink2
 
 G = 9.80665
 
@@ -42,7 +46,22 @@ _DEFAULT_RATES_HZ = {
     mavlink2.MAVLINK_MSG_ID_HOME_POSITION: 1.0,
     mavlink2.MAVLINK_MSG_ID_GPS_GLOBAL_ORIGIN: 1.0,
     mavlink2.MAVLINK_MSG_ID_SIM_STATE: 10.0,
+    mavlink2.MAVLINK_MSG_ID_GLOBAL_POSITION_INT: 5.0,
+    mavlink2.MAVLINK_MSG_ID_VFR_HUD: 5.0,
+    mavlink2.MAVLINK_MSG_ID_RC_CHANNELS: 5.0,
+    mavlink2.MAVLINK_MSG_ID_MISSION_CURRENT: 2.0,
+    mavlink2.MAVLINK_MSG_ID_VIBRATION: 2.0,
 }
+
+# MISSION_STATE values reported in MISSION_CURRENT.
+_MISSION_NO_MISSION = 1
+_MISSION_NOT_STARTED = 2
+_MISSION_ACTIVE = 3
+_MISSION_COMPLETE = 5
+
+_NAV_COMMANDS = frozenset({16, 18, 19, 20, 21, 22})
+_PARAMS_PER_STEP = 25
+_WP_RADIUS_M = 1.0
 
 
 class KinematicVehicleSim:
@@ -80,7 +99,18 @@ class KinematicVehicleSim:
         self.mode = MODE_NUMBERS["STABILIZE"]
         self.armed = False
         self.ekf_source = 1
-        self.params: dict[str, float] = {"SIM_GPS1_ENABLE": 1.0}
+        self.params: dict[str, float] = dict(BENCH_PARAMS)
+        self.missions = VehicleMissionServer(self.mav, lambda: self.t)
+        self.mission_state = _MISSION_NO_MISSION
+        self.speed_limit_ms = 3.0
+        self.roi: tuple[float, float] | None = None
+        # RC input: roll, pitch, throttle, yaw, mode switch, kill switch, aux 1, aux 2.
+        self.rc: list[int] = [1500, 1500, 1000, 1500, 1165, 1000, 1500, 1500]
+        self.rc_auto_throttle = True
+        self._auto: dict[str, Any] = {}
+        self._auto_landing = False
+        self._param_queue: list[str] = []
+        self._missions_seen = 0
         self.target: dict[str, Any] | None = None
         self.yaw_target: float | None = None
         self.flow_quality_override: int | None = None
@@ -157,6 +187,8 @@ class KinematicVehicleSim:
         if not data:
             return
         for msg in self._parser.parse_buffer(data) or []:
+            if self.missions.handle(msg):
+                continue
             handler = getattr(self, "_rx_" + msg.get_type().lower(), None)
             if handler is not None:
                 handler(msg)
@@ -180,7 +212,14 @@ class KinematicVehicleSim:
             self._ack(cmd)
         elif cmd == m.MAV_CMD_DO_SET_MODE:
             number = int(msg.param2)
-            if number in COPTER_MODES:
+            if number == MODE_NUMBERS["AUTO"]:
+                # AUTO needs a mission, as on the autopilot.
+                if self._start_mission():
+                    self._ack(cmd)
+                else:
+                    self._text("Mode change to AUTO failed: no mission")
+                    self._ack(cmd, m.MAV_RESULT_FAILED)
+            elif number in COPTER_MODES:
                 self._set_mode(number)
                 self._ack(cmd)
             else:
@@ -210,6 +249,24 @@ class KinematicVehicleSim:
         elif cmd == m.MAV_CMD_DO_SEND_BANNER:
             self._text("KinematicVehicleSim (bench model, not ArduPilot)")
             self._ack(cmd)
+        elif cmd == m.MAV_CMD_DO_CHANGE_SPEED:
+            if msg.param2 > 0.0:
+                self.speed_limit_ms = clamp(float(msg.param2), 0.2, 10.0)
+                self._ack(cmd)
+            else:
+                self._ack(cmd, m.MAV_RESULT_FAILED)
+        elif cmd == m.MAV_CMD_MISSION_START:
+            if self.armed and self._start_mission():
+                self._ack(cmd)
+            else:
+                self._ack(cmd, m.MAV_RESULT_FAILED)
+        elif cmd == m.MAV_CMD_DO_SET_MISSION_CURRENT:
+            if self.missions.set_current(int(msg.param1)):
+                self._auto = {}
+                self._ack(cmd)
+                self.missions.send_current(state=self.mission_state)
+            else:
+                self._ack(cmd, m.MAV_RESULT_FAILED)
         else:
             self._ack(cmd, m.MAV_RESULT_UNSUPPORTED)
 
@@ -232,6 +289,24 @@ class KinematicVehicleSim:
         if not (mask & 0b0100_0000_0000):
             self.yaw_target = float(msg.yaw)
 
+    def _rx_set_position_target_global_int(self, msg: Any) -> None:
+        self.setpoints_received += 1
+        if not self.armed or self.mode_name != "GUIDED":
+            return
+        mask = int(msg.type_mask)
+        if mask & 0b111:
+            return
+        north, east = ne_from_latlon(msg.lat_int * 1e-7, msg.lon_int * 1e-7, self.home_lat, self.home_lon)
+        frame = int(msg.coordinate_frame)
+        relative = frame in (mavlink2.MAV_FRAME_GLOBAL_RELATIVE_ALT, mavlink2.MAV_FRAME_GLOBAL_RELATIVE_ALT_INT)
+        alt = float(msg.alt) if relative else float(msg.alt) - self.home_alt_m
+        self.target = {"kind": "position", "pos": (north, east, -alt), "vel": (0.0, 0.0, 0.0), "t": self.t}
+        if not (mask & 0b0100_0000_0000):
+            self.yaw_target = float(msg.yaw)
+
+    def _rx_param_request_list(self, msg: Any) -> None:
+        self._param_queue = sorted(self.params)
+
     def _rx_param_set(self, msg: Any) -> None:
         name = msg.param_id if isinstance(msg.param_id, str) else msg.param_id.decode("ascii", "ignore")
         name = name.rstrip("\x00")
@@ -240,6 +315,12 @@ class KinematicVehicleSim:
             self._param_value(name)
 
     def _rx_param_request_read(self, msg: Any) -> None:
+        index = int(msg.param_index)
+        if index >= 0:
+            names = sorted(self.params)
+            if index < len(names):
+                self._param_value(names[index])
+            return
         name = msg.param_id if isinstance(msg.param_id, str) else msg.param_id.decode("ascii", "ignore")
         name = name.rstrip("\x00")
         if name in self.params:
@@ -247,9 +328,17 @@ class KinematicVehicleSim:
 
     def _param_value(self, name: str) -> None:
         if not self.silent:
+            names = sorted(self.params)
             self.mav.param_value_send(
-                name.encode("ascii"), self.params[name], mavlink2.MAV_PARAM_TYPE_REAL32, len(self.params), 0
+                name.encode("ascii"), self.params[name], mavlink2.MAV_PARAM_TYPE_REAL32, len(names), names.index(name)
             )
+
+    def _stream_params(self) -> None:
+        """Answer PARAM_REQUEST_LIST a few parameters per step, like a real link."""
+        batch, self._param_queue = self._param_queue[:_PARAMS_PER_STEP], self._param_queue[_PARAMS_PER_STEP:]
+        for name in batch:
+            if name in self.params:
+                self._param_value(name)
 
     def _text(self, text: str) -> None:
         if not self.silent:
@@ -260,6 +349,131 @@ class KinematicVehicleSim:
             self.mode = number
             self.target = None
             self._landed_t = None
+            self._auto = {}
+            self._auto_landing = False
+
+    # Mission execution --------------------------------------------------
+
+    def _start_mission(self) -> bool:
+        """Enter AUTO and run the stored mission from the current item."""
+        if len(self.missions.items) < 2:
+            return False
+        if self.missions.current < 1 or self.mission_state == _MISSION_COMPLETE:
+            self.missions.current = 1
+        self._set_mode(MODE_NUMBERS["AUTO"])
+        self.mission_state = _MISSION_ACTIVE
+        self._auto = {}
+        self._text("Mission: starting at item %d" % self.missions.current)
+        return True
+
+    def _mission_point(self, item: dict[str, Any]) -> tuple[float, float]:
+        return ne_from_latlon(item["x"] * 1e-7, item["y"] * 1e-7, self.home_lat, self.home_lon)
+
+    def _advance_mission(self) -> None:
+        if not self.silent:
+            self.mav.mission_item_reached_send(self.missions.current)
+        self._auto = {}
+        if self.missions.current + 1 >= len(self.missions.items):
+            self.mission_state = _MISSION_COMPLETE
+            self._text("Mission complete")
+            return
+        self.missions.current += 1
+        self.missions.send_current(state=self.mission_state)
+
+    def _fly_towards(self, north: float, east: float, down: float, speed: float) -> tuple[float, float, float]:
+        vn = 1.0 * (north - self.est_north)
+        ve = 1.0 * (east - self.est_east)
+        horizontal = math.hypot(vn, ve)
+        if horizontal > speed:
+            vn, ve = vn * speed / horizontal, ve * speed / horizontal
+        return vn, ve, 1.2 * (down - self.down)
+
+    def _auto_commands(self, dt: float) -> tuple[float, float, float]:
+        """Velocity command for AUTO. Returns (vn, ve, vd)."""
+        hold = self._fly_towards(*self._auto.get("hold", (self.est_north, self.est_east, self.down)), self.speed_limit_ms)
+        if self.mission_state != _MISSION_ACTIVE:
+            return hold
+        if len(self.missions.items) < 2:
+            # The mission was cleared in flight: hold. _emit reports NO_MISSION after this step.
+            return hold
+        if self.missions.current < 1:
+            # Sequence 0 is the home position, not a waypoint. A mission that was
+            # replaced or rewound in flight restarts at its first item.
+            self.missions.current = 1
+            self._auto = {}
+        for _ in range(8):  # at most a few non-navigation items per step
+            item = self.missions.items[self.missions.current]
+            command = item["command"]
+            if command in _NAV_COMMANDS:
+                break
+            if command == mavlink2.MAV_CMD_DO_CHANGE_SPEED and item["param2"] > 0.0:
+                self.speed_limit_ms = clamp(item["param2"], 0.2, 10.0)
+            elif command in (mavlink2.MAV_CMD_DO_SET_ROI_LOCATION, mavlink2.MAV_CMD_DO_SET_ROI):
+                self.roi = self._mission_point(item)
+            self._advance_mission()
+            if self.mission_state != _MISSION_ACTIVE:
+                self._auto["hold"] = (self.est_north, self.est_east, self.down)
+                return hold
+        item = self.missions.items[self.missions.current]
+        command = item["command"]
+        auto = self._auto
+        speed = self.speed_limit_ms
+        if self.roi is not None:
+            self.yaw_target = math.atan2(self.roi[1] - self.est_east, self.roi[0] - self.est_north)
+
+        if command == mavlink2.MAV_CMD_NAV_TAKEOFF:
+            target_down = -float(item["z"])
+            if abs(self.down - target_down) < 0.3 or self.down < target_down:
+                auto["hold"] = (self.est_north, self.est_east, target_down)
+                self._advance_mission()
+                self._auto["hold"] = (self.est_north, self.est_east, target_down)
+            return self._fly_towards(auto.setdefault("n", self.est_north), auto.setdefault("e", self.est_east), target_down, speed)
+
+        if command in (mavlink2.MAV_CMD_NAV_WAYPOINT, mavlink2.MAV_CMD_NAV_LOITER_TIME, mavlink2.MAV_CMD_NAV_LOITER_TURNS):
+            north, east = self._mission_point(item)
+            target_down = -float(item["z"])
+            if self.roi is None:
+                bearing = math.atan2(east - self.est_east, north - self.est_north)
+                if math.hypot(east - self.est_east, north - self.est_north) > 2.0:
+                    self.yaw_target = bearing
+            radius = float(item["param3"]) if command == mavlink2.MAV_CMD_NAV_LOITER_TURNS else 0.0
+            dist = math.hypot(north - self.est_north, east - self.est_east)
+            if "arrived_t" not in auto:
+                if dist <= radius + _WP_RADIUS_M and abs(self.down - target_down) < 0.5:
+                    auto["arrived_t"] = self.t
+                    auto["angle"] = math.atan2(self.est_east - east, self.est_north - north)
+                    auto["swept"] = 0.0
+                return self._fly_towards(north, east, target_down, speed)
+            if command == mavlink2.MAV_CMD_NAV_LOITER_TURNS and radius > 0.0:
+                step = speed / radius * dt
+                auto["angle"] += step
+                auto["swept"] += step
+                if auto["swept"] >= 2.0 * math.pi * max(float(item["param1"]), 0.0):
+                    self._advance_mission()
+                    self._auto["hold"] = (self.est_north, self.est_east, target_down)
+                    return hold
+                lead = auto["angle"] + 0.5 * speed / radius
+                return self._fly_towards(north + radius * math.cos(lead), east + radius * math.sin(lead), target_down, speed)
+            dwell = float(item["param1"]) if command != mavlink2.MAV_CMD_NAV_LOITER_TURNS else 0.0
+            if self.t - auto["arrived_t"] >= dwell:
+                self._advance_mission()
+                self._auto["hold"] = (north, east, target_down)
+            return self._fly_towards(north, east, target_down, speed)
+
+        if command in (mavlink2.MAV_CMD_NAV_RETURN_TO_LAUNCH, mavlink2.MAV_CMD_NAV_LAND):
+            if command == mavlink2.MAV_CMD_NAV_RETURN_TO_LAUNCH:
+                north, east = 0.0, 0.0
+            elif item["x"] or item["y"]:
+                north, east = self._mission_point(item)
+            else:
+                north, east = auto.setdefault("n", self.est_north), auto.setdefault("e", self.est_east)
+            self._auto_landing = True
+            if math.hypot(north - self.est_north, east - self.est_east) > 0.4 and not auto.get("descending"):
+                return self._fly_towards(north, east, self.down, speed)
+            auto["descending"] = True
+            vn, ve, _ = self._fly_towards(north, east, self.down, speed)
+            return vn, ve, 0.5
+        return hold
 
     # Dynamics -----------------------------------------------------------
 
@@ -336,6 +550,8 @@ class KinematicVehicleSim:
                     vd_cmd += target["vel"][2]
             elif self.t - target["t"] < 3.0:
                 vn_cmd, ve_cmd, vd_cmd = target["vel"]
+        elif mode == "AUTO":
+            vn_cmd, ve_cmd, vd_cmd = self._auto_commands(dt)
         elif mode == "LAND":
             vd_cmd = 0.5
         elif mode == "RTL":
@@ -346,8 +562,9 @@ class KinematicVehicleSim:
             else:
                 vd_cmd = 0.5
         speed = math.hypot(vn_cmd, ve_cmd)
-        if speed > 3.0:
-            vn_cmd, ve_cmd = vn_cmd * 3.0 / speed, ve_cmd * 3.0 / speed
+        limit = self.speed_limit_ms if mode in ("AUTO", "GUIDED") else 3.0
+        if speed > limit:
+            vn_cmd, ve_cmd = vn_cmd * limit / speed, ve_cmd * limit / speed
         vd_cmd = clamp(vd_cmd, -1.5, 1.0)
 
         max_dv = 3.0 * dt
@@ -370,7 +587,7 @@ class KinematicVehicleSim:
         right = -sy * self._accel_n + cy * self._accel_e
         self.pitch = clamp(-forward / G, -0.45, 0.45)
         self.roll = clamp(right / G, -0.45, 0.45)
-        if self.yaw_target is not None and mode == "GUIDED":
+        if self.yaw_target is not None and mode in ("GUIDED", "AUTO"):
             err = wrap_pi(self.yaw_target - self.yaw)
             self.yaw = wrap_pi(self.yaw + clamp(err, -1.2 * dt, 1.2 * dt))
 
@@ -378,13 +595,16 @@ class KinematicVehicleSim:
         if self.down >= 0.0:
             self.down = 0.0
             self.vd = min(self.vd, 0.0)
-            if mode in ("LAND", "RTL"):
+            if mode in ("LAND", "RTL") or (mode == "AUTO" and self._auto_landing):
                 self.vn = self.ve = 0.0
                 if self._landed_t is None:
                     self._landed_t = self.t
                 elif self.t - self._landed_t > 1.0:
                     self.armed = False
                     self._text("Disarming motors")
+                    if mode == "AUTO":
+                        self.mission_state = _MISSION_COMPLETE
+                        self._auto_landing = False
         else:
             self._landed_t = None
 
@@ -402,9 +622,29 @@ class KinematicVehicleSim:
         open_circuit = 16.8 - 2.6 * min(1.0, self.used_ah / self.capacity_ah)
         return open_circuit - 0.02 * self.current_a
 
+    def vibration(self) -> tuple[float, float, float]:
+        """Synthetic vibration levels in m/s/s: idle floor, motor load and manoeuvring."""
+        if not self.armed:
+            return 0.02, 0.02, 0.03
+        accel = math.hypot(self._accel_n, self._accel_e)
+        ripple = 0.5 + 0.5 * math.sin(self.t * 1.7)
+        base = 0.9 + 0.25 * accel + 0.5 * abs(self.vd)
+        return base + 0.15 * ripple, base * 0.9 + 0.1 * (1.0 - ripple), 1.6 * base + 0.2 * ripple
+
     # Outgoing MAVLink ---------------------------------------------------
 
     def _emit(self) -> None:
+        self.missions.step()
+        if self.missions.changed != self._missions_seen:
+            # The stored mission changed: restart progress, as the autopilot does.
+            self._missions_seen = self.missions.changed
+            self._auto = {}
+            if len(self.missions.items) < 2:
+                self.mission_state = _MISSION_NO_MISSION
+            elif self.mode_name != "AUTO":
+                self.mission_state = _MISSION_NOT_STARTED
+        if self._param_queue:
+            self._stream_params()
         for mid, period in self._intervals.items():
             if self.t - self._last_sent.get(mid, -1e9) >= period - 1e-6:
                 self._last_sent[mid] = self.t
@@ -492,6 +732,29 @@ class KinematicVehicleSim:
             )
         elif mid == m.MAVLINK_MSG_ID_GPS_GLOBAL_ORIGIN:
             mav.gps_global_origin_send(int(self.home_lat * 1e7), int(self.home_lon * 1e7), int(self.home_alt_m * 1000))
+        elif mid == m.MAVLINK_MSG_ID_GLOBAL_POSITION_INT:
+            lat, lon = latlon_from_ne(self.est_north, self.est_east, self.home_lat, self.home_lon)
+            mav.global_position_int_send(
+                boot_ms, int(round(lat * 1e7)), int(round(lon * 1e7)), int((self.home_alt_m - self.down) * 1000),
+                int(-self.down * 1000), int(self.vn * 100), int(self.ve * 100), int(self.vd * 100),
+                int(math.degrees(self.yaw) % 360.0 * 100) % 36000,
+            )
+        elif mid == m.MAVLINK_MSG_ID_VFR_HUD:
+            throttle = 0 if not self.armed else int(clamp(38.0 - 25.0 * self.vd, 0.0, 100.0))
+            mav.vfr_hud_send(
+                0.0, math.hypot(self.vn, self.ve), int(math.degrees(self.yaw) % 360.0), throttle,
+                self.home_alt_m - self.down, -self.vd,
+            )
+        elif mid == m.MAVLINK_MSG_ID_RC_CHANNELS:
+            channels = list(self.rc[:8]) + [0] * 10
+            if self.rc_auto_throttle:
+                channels[2] = 1000 if not self.armed else int(clamp(1500.0 - 250.0 * self.vd, 1000.0, 2000.0))
+            mav.rc_channels_send(boot_ms, 8, *channels, 255)
+        elif mid == m.MAVLINK_MSG_ID_MISSION_CURRENT:
+            self.missions.send_current(state=self.mission_state)
+        elif mid == m.MAVLINK_MSG_ID_VIBRATION:
+            x, y, z = self.vibration()
+            mav.vibration_send(int(self.t * 1e6), x, y, z, 0, 0, 0)
         elif mid == m.MAVLINK_MSG_ID_SIM_STATE:
             lat, lon = latlon_from_ne(self.north, self.east, self.home_lat, self.home_lon)
             mav.sim_state_send(
