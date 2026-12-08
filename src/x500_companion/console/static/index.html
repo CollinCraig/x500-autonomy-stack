@@ -1,0 +1,216 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="X500 Console">
+<meta name="application-name" content="X500 Console">
+<meta name="theme-color" content="#05080b">
+<meta name="format-detection" content="telephone=no">
+<meta name="color-scheme" content="dark">
+<title>X500 Field Console</title>
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="apple-touch-icon" href="/static/icons/icon-180.png">
+<link rel="icon" type="image/png" sizes="192x192" href="/static/icons/icon-192.png">
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<div id="app" class="app">
+
+  <header class="topbar">
+    <div class="brand">
+      <svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true">
+        <circle cx="7" cy="7" r="5" fill="none" stroke="currentColor" stroke-width="2"/>
+        <circle cx="25" cy="7" r="5" fill="none" stroke="currentColor" stroke-width="2"/>
+        <circle cx="7" cy="25" r="5" fill="none" stroke="currentColor" stroke-width="2"/>
+        <circle cx="25" cy="25" r="5" fill="none" stroke="currentColor" stroke-width="2"/>
+        <path d="M10.5 10.5 L21.5 21.5 M21.5 10.5 L10.5 21.5" stroke="currentColor" stroke-width="2.5"/>
+        <rect x="13" y="13" width="6" height="6" fill="currentColor"/>
+      </svg>
+      <div class="brand-text">
+        <span class="brand-title">X500 FIELD CONSOLE</span>
+        <span class="brand-sub" id="sessionTag">ONBOARD AUTONOMY</span>
+      </div>
+    </div>
+    <div class="badges">
+      <span class="badge" id="linkBadge" data-level="bad">NO LINK</span>
+      <span class="badge badge-mode" id="modeBadge">MODE</span>
+      <span class="badge" id="armedBadge" data-level="idle">DISARMED</span>
+      <span class="pill" id="autonomyPill" data-level="idle">IDLE</span>
+    </div>
+    <div class="nav-source" id="navSource" data-src="1">
+      <span class="nav-label">NAV</span>
+      <span class="nav-value" id="navValue">GPS M10 [EK3_SRC1]</span>
+    </div>
+  </header>
+
+  <div class="banner hidden" id="banner" role="alert">
+    <div class="banner-text">
+      <span class="banner-title" id="bannerTitle">YIELDED TO PILOT</span>
+      <span class="banner-detail" id="bannerDetail"></span>
+    </div>
+    <button class="btn btn-engage" id="btnEngage" data-cmd="engage" type="button">RE-ENGAGE</button>
+  </div>
+
+  <main class="layout">
+
+    <section class="col-main">
+      <div class="video-wrap" id="videoWrap">
+        <img id="video" class="video" alt="OV9281 downward camera" draggable="false">
+        <canvas id="overlay" class="overlay"></canvas>
+        <div class="video-tag tag-left" id="camTag">OV9281 MONO 110 DEG</div>
+        <div class="video-tag tag-right" id="detTag">DETECTOR</div>
+        <div class="video-tag tag-bottom hidden" id="tapHint">TAP A GROUND TARGET TO ORBIT</div>
+        <div class="no-video" id="noVideo">WAITING FOR CAMERA</div>
+      </div>
+
+      <div class="actions actions-primary">
+        <button class="btn btn-go" id="btnSafeLand" data-cmd="safe_land" type="button">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v11M7 10l5 5 5-5M4 20h16" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <span>SAFE LAND</span>
+        </button>
+        <button class="btn btn-warn sim-only" id="btnInject" data-cmd="inject_hazard" type="button">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 2 21h20L12 3zM12 10v5M12 18v.5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <span>INJECT HAZARD ABORT</span>
+        </button>
+        <button class="btn btn-warn" id="btnGpsKill" data-cmd="gps_kill" type="button">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8" fill="none" stroke="currentColor" stroke-width="2.2"/><path d="M5 5l14 14" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg>
+          <span>GPS-KILL TEST</span>
+        </button>
+        <button class="btn btn-info" id="btnOrbit" type="button" aria-pressed="false">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8" fill="none" stroke="currentColor" stroke-width="2.2" stroke-dasharray="4 3"/><circle cx="12" cy="12" r="2.2" fill="currentColor"/></svg>
+          <span>TAP-TO-ORBIT</span>
+        </button>
+        <button class="btn btn-hold" id="btnHold" data-cmd="hold" type="button">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14M16 5v14" stroke="currentColor" stroke-width="3.4" stroke-linecap="round"/></svg>
+          <span>HOLD</span>
+        </button>
+        <button class="btn btn-rtl" id="btnRtl" data-cmd="rtl" type="button">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 11.5 12 4l9 7.5M6 10v10h12V10" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <span>RTL</span>
+        </button>
+      </div>
+
+      <div class="actions actions-secondary">
+        <button class="btn btn-ghost" id="btnSummary" type="button">FLIGHT SUMMARY</button>
+        <button class="btn btn-ghost" id="btnGpsRestore" data-cmd="gps_restore" type="button">GPS RESTORE</button>
+        <button class="btn btn-ghost sim-only" id="btnTakeoff" data-cmd="takeoff" type="button">SIM TAKEOFF</button>
+        <button class="btn btn-ghost sim-only" id="btnClear" data-cmd="clear_hazards" type="button">CLEAR HAZARDS</button>
+        <button class="btn btn-ghost sim-only" id="btnLandNow" data-cmd="land_now" type="button">SIM LAND</button>
+      </div>
+
+      <div class="card timeline-card">
+        <div class="card-head">
+          <span class="card-title">EVENT TIMELINE</span>
+          <span class="card-note" id="timelineNote">0 events</span>
+        </div>
+        <ol class="timeline" id="timeline"></ol>
+      </div>
+    </section>
+
+    <section class="col-hud">
+
+      <div class="card" id="ekfCard">
+        <div class="card-head">
+          <span class="card-title">EKF3 HEALTH</span>
+          <span class="chip" id="ekfChip" data-level="idle">NO DATA</span>
+        </div>
+        <div class="meters" id="ekfMeters">
+          <div class="meter" data-key="vel_var"><span class="meter-name">VEL</span><div class="meter-track"><div class="meter-fill"></div><i class="meter-mark mark-warn"></i><i class="meter-mark mark-bad"></i></div><span class="meter-val">0.00</span></div>
+          <div class="meter" data-key="pos_horiz_var"><span class="meter-name">POS H</span><div class="meter-track"><div class="meter-fill"></div><i class="meter-mark mark-warn"></i><i class="meter-mark mark-bad"></i></div><span class="meter-val">0.00</span></div>
+          <div class="meter" data-key="pos_vert_var"><span class="meter-name">POS V</span><div class="meter-track"><div class="meter-fill"></div><i class="meter-mark mark-warn"></i><i class="meter-mark mark-bad"></i></div><span class="meter-val">0.00</span></div>
+          <div class="meter" data-key="compass_var"><span class="meter-name">MAG</span><div class="meter-track"><div class="meter-fill"></div><i class="meter-mark mark-warn"></i><i class="meter-mark mark-bad"></i></div><span class="meter-val">0.00</span></div>
+          <div class="meter" data-key="terrain_var"><span class="meter-name">TERR</span><div class="meter-track"><div class="meter-fill"></div><i class="meter-mark mark-warn"></i><i class="meter-mark mark-bad"></i></div><span class="meter-val">0.00</span></div>
+        </div>
+        <div class="kv-row">
+          <span class="kv"><b id="gpsFix">NO FIX</b><i>GPS</i></span>
+          <span class="kv"><b id="gpsSats">0</b><i>SATS</i></span>
+          <span class="kv"><b id="flowQual">0</b><i>FLOW Q</i></span>
+          <span class="kv"><b id="ekfFlags">0x000</b><i>FLAGS</i></span>
+        </div>
+      </div>
+
+      <div class="card-pair">
+      <div class="card" id="rangeCard">
+        <div class="card-head">
+          <span class="card-title">MTF-01P ALTITUDE</span>
+          <span class="chip" id="flatChip" data-level="idle">FLATNESS</span>
+        </div>
+        <div class="big-row">
+          <span class="big" id="rangeAlt">0.00</span><span class="unit">m AGL</span>
+          <span class="side" id="altHome">HOME +0.0 m</span>
+        </div>
+        <div class="bar"><div class="bar-fill" id="rangeBar"></div><i class="bar-mark" style="left:100%"></i></div>
+        <div class="bar-scale"><span>0</span><span>6</span><span>12 m</span></div>
+        <div class="kv-row">
+          <span class="kv"><b id="flatVar">0.0000</b><i>RANGE VAR m2</i></span>
+          <span class="kv"><b id="flatLimit">0.0100</b><i>LIMIT</i></span>
+          <span class="kv"><b id="hazCount">0</b><i>HAZARDS</i></span>
+          <span class="kv"><b id="slzCount">0</b><i>SLZ</i></span>
+        </div>
+      </div>
+
+      <div class="card" id="battCard">
+        <div class="card-head">
+          <span class="card-title">BATTERY 4S</span>
+          <span class="chip" id="battChip" data-level="idle">NO DATA</span>
+        </div>
+        <div class="big-row">
+          <span class="big" id="battV">0.00</span><span class="unit">V</span>
+          <span class="side" id="battCell">0.00 V/cell</span>
+        </div>
+        <div class="bar"><div class="bar-fill" id="battBar"></div><i class="bar-mark" id="battLowMark"></i><i class="bar-mark mark-crit" id="battCritMark"></i></div>
+        <div class="sag">
+          <span class="sag-name">SAG</span>
+          <div class="bar bar-thin"><div class="bar-fill fill-sag" id="sagBar"></div></div>
+          <span class="sag-val" id="sagVal">0.00 V</span>
+        </div>
+        <div class="kv-row">
+          <span class="kv"><b id="battA">0.0</b><i>AMPS</i></span>
+          <span class="kv"><b id="battMah">0</b><i>mAh USED</i></span>
+          <span class="kv"><b id="battPct">0</b><i>PCT</i></span>
+          <span class="kv"><b id="battMin">0.00</b><i>MIN V</i></span>
+        </div>
+      </div>
+
+      </div>
+
+      <div class="card radar-card">
+        <div class="card-head">
+          <span class="card-title">GEOFENCE RADAR</span>
+          <button class="chip chip-btn" id="radarZoom" type="button">60 m</button>
+        </div>
+        <div class="radar-wrap">
+          <svg id="radar" class="radar" viewBox="-60 -60 120 120" role="img" aria-label="Geofence radar"></svg>
+        </div>
+        <div class="kv-row">
+          <span class="kv"><b id="distHome">0.0</b><i>HOME m</i></span>
+          <span class="kv"><b id="heading">000</b><i>HDG</i></span>
+          <span class="kv"><b id="speed">0.0</b><i>m/s</i></span>
+          <span class="kv"><b id="clamps">0</b><i>CLAMPS</i></span>
+        </div>
+      </div>
+
+    </section>
+  </main>
+
+  <div class="toast hidden" id="toast" role="status"></div>
+
+  <div class="modal hidden" id="summaryModal" role="dialog" aria-modal="true" aria-labelledby="summaryTitle">
+    <div class="modal-box">
+      <div class="modal-head">
+        <span class="modal-title" id="summaryTitle">POST-FLIGHT SUMMARY</span>
+        <button class="btn btn-ghost btn-close" id="summaryClose" type="button">CLOSE</button>
+      </div>
+      <div class="modal-body" id="summaryBody"></div>
+    </div>
+  </div>
+
+</div>
+<noscript><p class="noscript">The field console needs JavaScript.</p></noscript>
+<script src="/static/app.js"></script>
+</body>
+</html>

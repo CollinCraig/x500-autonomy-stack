@@ -35,6 +35,10 @@ x500_companion = ["console/static/*", "console/static/icons/*"]
 testpaths = ["tests/unit"]
 pythonpath = ["src", "tests"]
 addopts = "-ra"
+filterwarnings = [
+    "ignore:.*opentelemetry.*:DeprecationWarning",
+    "ignore:Using .httpx. with .starlette.testclient.*",
+]
 markers = [
     "sitl: live ArduCopter SITL integration test (needs ARDUPILOT_HOME)",
     "smoke: launches the real console server process",
