@@ -1445,8 +1445,9 @@ def test_blocking_operations_work_with_the_loop_thread_running(tmp_path):
         written = orch.param_write("RTL_ALT", 1200.0)
         assert written["ok"] is True and written["value"] == 1200.0 and written["previous"] == 1500.0
         assert stack.sim.params["RTL_ALT"] == 1200.0
-        assert orch.submit("set_mode", mode="GUIDED")["ok"] is True
+        # Check refusal before the loop can receive the requested GUIDED mode.
         assert orch.submit("hold")["ok"] is False
+        assert orch.submit("set_mode", mode="GUIDED")["ok"] is True
     finally:
         orch.stop()
     assert not orch.loop_running
