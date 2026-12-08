@@ -234,10 +234,22 @@ class WireCounter:
         self.setpoints = 0
         self.mode_requests = 0
         self.last_setpoint_t = -1.0
+        # Every message type the companion sent. COMMAND_LONG is split by command id.
+        self.counts: dict[str, int] = {}
         client.connection.mav.set_send_callback(self._on_send)
+
+    def snapshot(self) -> dict[str, int]:
+        return dict(self.counts)
+
+    def since(self, snapshot: dict[str, int]) -> dict[str, int]:
+        """Messages sent since snapshot(), by type. Types with no new message are left out."""
+        now = dict(self.counts)
+        return {key: now[key] - snapshot.get(key, 0) for key in sorted(now) if now[key] != snapshot.get(key, 0)}
 
     def _on_send(self, msg: Any, *args: Any, **kwargs: Any) -> None:
         kind = msg.get_type()
+        key = "COMMAND_LONG:%d" % msg.command if kind == "COMMAND_LONG" else kind
+        self.counts[key] = self.counts.get(key, 0) + 1
         if kind == "SET_POSITION_TARGET_LOCAL_NED":
             self.setpoints += 1
             self.last_setpoint_t = time.monotonic()
@@ -319,6 +331,24 @@ class SitlRig:
             if text.startswith("ArduCopter"):
                 return text
         return ""
+
+    def wait_ready(self, timeout_s: float = 120.0) -> None:
+        """Wait until the EKF has an absolute position, home is set and the GPS is good."""
+        s = self.state
+        self.wait(lambda: s.home_known and s.ekf_pos_abs and s.truth_known and s.gps_ok, timeout_s, "EKF and GPS ready")
+
+    def pilot_param(self, name: str, timeout_s: float = 10.0) -> float:
+        """Read one parameter on the pilot link, independently of the companion."""
+        self.pilot.params.pop(name, None)
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            self.pilot.param_read(name)
+            end = time.monotonic() + 1.0
+            while time.monotonic() < end:
+                if name in self.pilot.params:
+                    return self.pilot.params[name]
+                time.sleep(0.02)
+        raise AssertionError("pilot link got no PARAM_VALUE for %s" % name)
 
     def takeoff(self, alt_m: float) -> None:
         """The pilot link arms in GUIDED and takes off. The companion stays idle."""
