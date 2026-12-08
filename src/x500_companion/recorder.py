@@ -1,29 +1,76 @@
-"""Flight session recorder and post-flight summary card."""
+"""Flight session recorder and post-flight summary card.
+
+A session directory holds three files:
+
+    events.jsonl      one JSON object per event, as it happens
+    telemetry.jsonl   one JSON object per telemetry sample (2 Hz armed, 0.5 Hz disarmed)
+    summary.json      the summary card, written when a manoeuvre ends and at shutdown
+
+flightlog.py turns these into the flight health report and the replay track.
+"""
 
 from __future__ import annotations
 
 import json
+import math
 import time
 from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Deque
+from typing import Any, Callable, Deque
 
 from .telemetry import VehicleState
 
 
-def _jsonable(value: Any) -> Any:
+def _is_coordinate_key(key: str) -> bool:
+    return key in ("lat", "lon") or key.endswith(("_lat", "_lon"))
+
+
+def _jsonable(value: Any, key: str = "") -> Any:
     if isinstance(value, dict):
-        return {str(k): _jsonable(v) for k, v in value.items()}
+        return {str(k): _jsonable(v, str(k)) for k, v in value.items()}
     if isinstance(value, (list, tuple, set, frozenset)):
         return [_jsonable(v) for v in value]
     if isinstance(value, float):
-        return round(value, 4)
+        # Four decimals of a degree is about 11 m: latitude and longitude keep seven.
+        return round(value, 7 if _is_coordinate_key(key) else 4)
     if isinstance(value, (str, int, bool)) or value is None:
         return value
     if isinstance(value, Path):
         return str(value)
     return str(value)
+
+
+SAMPLE_PERIOD_ARMED_S = 0.5
+SAMPLE_PERIOD_DISARMED_S = 2.0
+MAX_SAMPLES = 14400
+
+
+def telemetry_sample(t: float, state: VehicleState, autonomy_state: str) -> dict[str, Any]:
+    """One row of telemetry.jsonl."""
+    lat, lon = state.latlon
+    return {
+        "t": round(t, 2),
+        "lat": round(lat, 7),
+        "lon": round(lon, 7),
+        "alt_m": round(state.alt_rel_home_m, 2),
+        "agl_m": round(state.agl_m, 2),
+        "batt_v": round(state.batt_voltage, 3),
+        "batt_a": round(state.batt_current, 2),
+        "ekf_var": round(state.ekf_max_variance, 4),
+        "vib_rms": round(state.vib_rms, 3),
+        "gs_ms": round(state.groundspeed_ms, 2),
+        "climb_ms": round(state.climb_rate_ms, 2),
+        "roll_deg": round(math.degrees(state.roll), 1),
+        "pitch_deg": round(math.degrees(state.pitch), 1),
+        "hdg_deg": round(state.heading_deg, 1),
+        "sats": state.gps_sats,
+        "dist_home_m": round(state.dist_home_m, 2),
+        "mode": state.mode,
+        "armed": state.armed,
+        "state": autonomy_state,
+        "mission_seq": state.mission_seq,
+    }
 
 
 class FlightRecorder:
@@ -33,6 +80,11 @@ class FlightRecorder:
         self.session_dir = Path(session_dir) if session_dir else None
         self.started_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         self.events: Deque[dict[str, Any]] = deque(maxlen=max_events)
+        self.samples: Deque[dict[str, Any]] = deque(maxlen=MAX_SAMPLES)
+        self.event_listeners: list[Callable[[dict[str, Any]], None]] = []
+        self._last_sample_t = -1e9
+        self._home_logged = False
+        self._samples_file = None
         self.transitions: list[dict[str, Any]] = []
         self._t0: float | None = None
         self._last_t = 0.0
@@ -46,6 +98,7 @@ class FlightRecorder:
         if self.session_dir is not None:
             self.session_dir.mkdir(parents=True, exist_ok=True)
             self._events_file = open(self.session_dir / "events.jsonl", "a", encoding="ascii")
+            self._samples_file = open(self.session_dir / "telemetry.jsonl", "a", encoding="ascii")
 
     # Recording ----------------------------------------------------------
 
@@ -67,7 +120,33 @@ class FlightRecorder:
         if self._events_file is not None:
             self._events_file.write(json.dumps(record) + "\n")
             self._events_file.flush()
+        for listener in self.event_listeners:
+            listener(record)
         return record
+
+    def sample(self, now: float, state: VehicleState, autonomy_state: str) -> dict[str, Any] | None:
+        """Store a telemetry sample if one is due. Call once per control tick."""
+        if state.home_known and not self._home_logged:
+            # The flight log report measures the landing error from this point.
+            self._home_logged = True
+            self.event(
+                now,
+                "HOME",
+                "home position set",
+                {"lat": round(state.home_lat, 7), "lon": round(state.home_lon, 7), "alt_m": round(state.home_alt_m, 2)},
+            )
+        period = SAMPLE_PERIOD_ARMED_S if state.armed else SAMPLE_PERIOD_DISARMED_S
+        if now - self._last_sample_t < period - 1e-6:
+            return None
+        if not state.connected or not state.position_known:
+            return None
+        self._last_sample_t = now
+        row = telemetry_sample(self._rel(now), state, autonomy_state)
+        self.samples.append(row)
+        if self._samples_file is not None:
+            self._samples_file.write(json.dumps(row) + "\n")
+            self._samples_file.flush()
+        return row
 
     def update(self, now: float, state: VehicleState, autonomy_state: str, controller: str | None, reason: str = "") -> None:
         """Call once per control tick."""
@@ -184,3 +263,6 @@ class FlightRecorder:
         if self._events_file is not None:
             self._events_file.close()
             self._events_file = None
+        if self._samples_file is not None:
+            self._samples_file.close()
+            self._samples_file = None

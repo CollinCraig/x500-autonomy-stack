@@ -10,6 +10,15 @@ One tick does, in order:
 
 Controllers never reach the link directly. Operator commands are queued and
 executed inside the tick, so the loop stays single-threaded and repeatable.
+
+The ground station functions sit on the same loop. The mission and parameter
+protocols are stepped here, so their transfers share the one thread that owns
+the link. The blocking calls (mission_upload, mission_download, param_write
+and friends) are made from API threads and wait for the loop to finish the
+transfer.
+
+Supervisor states: IDLE, HOLD, RTL, FAULT and YIELDED_TO_PILOT from v1, plus
+MISSION while the vehicle flies an AUTO mission the companion started.
 """
 
 from __future__ import annotations
@@ -18,28 +27,81 @@ import math
 import queue
 import threading
 import time
+from collections import deque
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable
 
 import cv2
 
+from .battery_profiles import PROFILES, BatteryProfile, get_profile, profile_for_safety
 from .config import StackConfig
 from .controllers.base import Action, ControlContext, ControlOutput, Controller
+from .controllers.goto import GotoController
 from .controllers.gps_denied_return import GpsDeniedReturnController
 from .controllers.slz_landing import SLZLandingController
 from .controllers.standoff_orbit import OrbitPlanError, StandoffOrbitController
 from .geometry import CameraPose, ground_to_pixel
+from .linkops import LinkOpError
 from .mavlink_client import MavlinkClient
+from .mission import (
+    HomePoint,
+    MissionItem,
+    MissionProtocol,
+    from_wire,
+    items_match,
+    mission_metrics,
+    to_wire,
+    validate_mission,
+)
+from .param_inspector import ParamInspector
 from .perception.camera import CameraFrame, CameraSource
 from .perception.detector import DetectionResult, HazardDetector, OpenCVHazardDetector
 from .perception.home_pad import HomePadLock, HomePadTracker
 from .perception.slz_fusion import SLZFusionEngine, SLZSolution
+from .preflight import preflight_report
+from .rc import RcConfig, decode_rc
 from .recorder import FlightRecorder
 from .safety import SafetyAction, SafetyEnvelope, SafetyVerdict, Setpoint
 from .telemetry import VehicleState
 
 HOLD_SETPOINT_S = 1.5
 SIM_COMMANDS = frozenset({"takeoff", "inject_hazard", "clear_hazards", "land_now"})
+# Flight modes the operator may select from the console.
+OPERATOR_MODES = frozenset({"GUIDED", "LOITER", "ALT_HOLD", "POSHOLD", "BRAKE", "LAND", "RTL"})
+# Modes an AUTO mission may be in by itself.
+MISSION_MODES = frozenset({"AUTO"})
+MISSION_START_GRACE_S = 6.0
+# After a start is given up, a late switch to AUTO is still taken under supervision for this long.
+MISSION_LATE_START_S = 10.0
+MODE_CHANGE_GRACE_S = 4.0
+# After an abort of a mission start that was not confirmed yet: how long the
+# hold waits before it trusts a GUIDED report (one heartbeat period and a margin).
+MISSION_ABORT_SETTLE_S = 1.5
+LEGACY_READBACK_TOLERANCE_DEG = 2e-5
+SNAPSHOT_TRAIL_POINTS = 300
+SNAPSHOT_MISSION_ITEMS = 150
+SNAPSHOT_LOG_LINES = 80
+CONSOLE_LOG_MAX = 300
+# MAV_SEVERITY of companion events in the status text console (default 6, INFO).
+_EVENT_SEVERITY = {
+    "LINK_LOST": 2,
+    "SAFETY_LAND": 2,
+    "LOOP_ERROR": 2,
+    "HAZARD_ABORT": 3,
+    "DEGRADED_FLOW": 3,
+    "PILOT_OVERRIDE": 4,
+    "SAFETY_RTL": 4,
+    "SAFETY_HOLD": 4,
+    "SAFETY_CLAMP": 4,
+    "GOTO_TIMEOUT": 4,
+    "GOTO_REJECTED": 4,
+    "MISSION_REJECTED": 4,
+    "MISSION_ABORT": 4,
+    "PARAM_REJECTED": 4,
+}
+# Events that are too frequent for the status text console.
+_QUIET_EVENTS = frozenset({"ORBIT_FRAME"})
 
 
 class Orchestrator:
@@ -71,6 +133,31 @@ class Orchestrator:
         self.slz = SLZLandingController(self.config.slz)
         self.gps_denied = GpsDeniedReturnController(self.config.gps_denied)
         self.orbit = StandoffOrbitController(self.config.orbit)
+        self.goto = GotoController(self.config.goto)
+        self.battery_profile: BatteryProfile = profile_for_safety(self.config.safety)
+        self.rc_config = RcConfig()
+        self.console_log: deque[dict[str, Any]] = deque(maxlen=CONSOLE_LOG_MAX)
+        self._log_seq = 0
+        self.recorder.event_listeners.append(self._on_recorder_event)
+        self.mission = MissionProtocol(client, clock, waiter=self.wait_event)
+        self.params = ParamInspector(client, clock, waiter=self.wait_event)
+        client.listeners.append(self.mission.handle)
+        client.listeners.append(self.params.handle)
+        client.listeners.append(self._on_link_message)
+        # What the companion knows about the mission stored on the vehicle.
+        self.vehicle_mission: list[MissionItem] | None = None
+        self.vehicle_mission_home: HomePoint | None = None
+        self.vehicle_mission_source = ""
+        self.vehicle_mission_verified = False
+        self.mission_revision = 0
+        self._mission: dict[str, Any] | None = None
+        self._mode_grace: tuple[frozenset[str], float] = (frozenset(), -1.0)
+        self._hold_wait_guided = False
+        self._hold_wait_min_t = -1e9
+        self._guided_request_t = -1e9
+        # Stepped tests and scripts set this to advance the simulated vehicle
+        # while a blocking link operation waits (see wait_event).
+        self.idle_pump: Callable[[], None] | None = None
         self.active: Controller | None = None
         self.supervisor = "IDLE"
         self.fault_reason = ""
@@ -131,14 +218,72 @@ class Orchestrator:
     def _engaged(self) -> bool:
         if self.active is not None and self.active.active and self.active.commands_vehicle:
             return True
-        return self.supervisor in ("HOLD", "RTL")
+        return self.supervisor in ("HOLD", "RTL", "MISSION")
 
     def _expected_modes(self) -> frozenset[str]:
         if self.active is not None and self.active.active:
             return self.active.expected_modes()
+        modes, until = self._mode_grace
+        # A mode change the companion requested takes a moment to be reported.
+        extra = modes if self._last_tick_t is not None and self._last_tick_t < until else frozenset()
         if self.supervisor == "RTL":
-            return frozenset({"GUIDED", "RTL", "LAND"})
-        return frozenset({"GUIDED"})
+            return frozenset({"GUIDED", "RTL", "LAND"}) | extra
+        if self.supervisor == "MISSION":
+            return MISSION_MODES | extra
+        return frozenset({"GUIDED"}) | extra
+
+    # Link operations ----------------------------------------------------
+
+    @property
+    def loop_running(self) -> bool:
+        return self._run_thread is not None and self._run_thread.is_alive()
+
+    @property
+    def link_busy(self) -> bool:
+        return self.mission.busy or self.params.busy
+
+    def wait_event(self, event: threading.Event, timeout_s: float) -> bool:
+        """Wait for a link operation that the control loop is advancing.
+
+        With the loop thread running this blocks on the event. Without it
+        (stepped tests and scripts) the caller drives the loop itself: through
+        idle_pump when one is set, which also advances a simulated vehicle, or
+        by ticking directly.
+        """
+        if self.loop_running:
+            return event.wait(timeout_s)
+        start = self.clock()
+        real_deadline = time.monotonic() + timeout_s + 5.0
+        while not event.is_set():
+            if self.clock() - start > timeout_s or time.monotonic() > real_deadline:
+                break
+            if self.idle_pump is not None:
+                self.idle_pump()
+            else:
+                self.tick()
+                time.sleep(0.002)
+        return event.is_set()
+
+    def _on_link_message(self, msg: Any, now: float) -> None:
+        if msg.get_type() != "STATUSTEXT":
+            return
+        text = msg.text if isinstance(msg.text, str) else bytes(msg.text).decode("ascii", "replace")
+        self._log(int(msg.severity), text.rstrip("\x00"), "autopilot", self.recorder._rel(now))
+
+    def _on_recorder_event(self, record: dict[str, Any]) -> None:
+        kind = record["kind"]
+        if kind in _QUIET_EVENTS:
+            return
+        severity = _EVENT_SEVERITY.get(kind, 6)
+        if kind == "COMMAND" and record["data"].get("ok") is False:
+            severity = 4
+        self._log(severity, "%s: %s" % (kind, record["message"]), "companion", record["t"])
+
+    def _log(self, severity: int, text: str, source: str, rel_t: float) -> None:
+        self._log_seq += 1
+        self.console_log.append(
+            {"seq": self._log_seq, "t": round(rel_t, 2), "severity": int(severity), "text": text, "source": source}
+        )
 
     # Main loop ----------------------------------------------------------
 
@@ -151,12 +296,16 @@ class Orchestrator:
             for hook in self.pre_tick_hooks:
                 hook(now)
             self.client.poll()
+            self.mission.step(now)
+            self.params.step(now)
             self._housekeeping(now)
             state = self.state
             self._update_height(state, now)
             frame = self._perceive(state, now)
             self._drain_commands(now)
             self._step_takeoff(now)
+            self._step_mission(now)
+            self._step_hold_wait(now)
             verdict = self.safety.evaluate(
                 state, now, engaged=self._engaged(), expected_modes=self._expected_modes()
             )
@@ -166,6 +315,7 @@ class Orchestrator:
             reason = self.active.reason if self.active is not None else self.fault_reason
             name = self.active.name if self.active is not None else None
             self.recorder.update(now, state, self.autonomy_state, name, reason)
+            self.recorder.sample(now, state, self.autonomy_state)
             if self._save_pending:
                 # Saved after the recorder has logged the final transition.
                 self._save_pending = False
@@ -242,6 +392,8 @@ class Orchestrator:
             self.active = None
         self._hold_until = -1.0
         self._takeoff = None
+        self._mission = None
+        self._hold_wait_guided = False
 
     def _apply_verdict(self, verdict: SafetyVerdict, now: float) -> None:
         state = self.state
@@ -282,7 +434,7 @@ class Orchestrator:
                     self.fault_reason = ",".join(verdict.reasons) + " (GPS-denied: LAND)"
                     self.recorder.event(now, "SAFETY_LAND", "safety envelope commanded LAND", {"reasons": verdict.reasons})
                 else:
-                    self.client.set_mode("RTL")
+                    self._request_mode("RTL", now)
                     self.supervisor = "RTL"
                     self.fault_reason = ",".join(verdict.reasons)
                     self.recorder.event(now, "SAFETY_RTL", "safety envelope commanded RTL", {"reasons": verdict.reasons})
@@ -293,6 +445,17 @@ class Orchestrator:
                 self.recorder.event(now, "SAFETY_HOLD", "safety envelope commanded HOLD", {"reasons": verdict.reasons})
         if self.supervisor == "RTL" and not state.armed and state.last_heartbeat_t >= 0:
             self.supervisor = "IDLE"
+
+    def _request_mode(self, name: str, now: float) -> None:
+        """Request a flight mode and tolerate the current one until the change is reported.
+
+        Without the grace the mode the vehicle is still in (AUTO during a
+        mission, or a mode the operator chose) would look like a pilot
+        override on the next tick. A different mode is still an override at
+        once, and so is the old mode once the grace has run out.
+        """
+        self._mode_grace = (frozenset({self.state.mode}), now + MODE_CHANGE_GRACE_S)
+        self.client.set_mode(name)
 
     def _enter_hold(self, now: float, reason: str) -> None:
         s = self.state
@@ -312,6 +475,8 @@ class Orchestrator:
             self._apply_output(out, now, send_setpoint=controller.commands_vehicle and verdict.allow_setpoints)
             if not controller.active:
                 self._on_controller_finished(controller, now)
+            return
+        if self._hold_wait_guided:
             return
         if self.supervisor == "HOLD" and verdict.allow_setpoints and now < self._hold_until and self._hold_target:
             north, east, down, yaw = self._hold_target
@@ -350,6 +515,10 @@ class Orchestrator:
                 self.recorder.event(now, "SIM_GPS", "simulated GPS %s" % ("enabled" if enable else "disabled"))
             else:
                 self.recorder.event(now, "SIM_GPS_IGNORED", "simulated GPS control is disabled outside simulation")
+        elif action.kind == "change_speed":
+            speed = min(float(action.value), self.config.safety.max_horizontal_speed_ms)
+            self.client.change_speed(speed)
+            self.recorder.event(now, "SPEED_REQUEST", "requested %.1f m/s" % speed)
 
     def _send(self, setpoint: Setpoint, now: float) -> None:
         filtered, notes = self.safety.filter_setpoint(setpoint, self.state)
@@ -357,7 +526,9 @@ class Orchestrator:
             if now - self._note_times.get(note, -1e9) >= 2.0:
                 self._note_times[note] = now
                 self.recorder.event(now, "SAFETY_CLAMP", note)
-        if filtered.kind == "position":
+        if filtered.kind == "global":
+            self.client.send_position_target_global(filtered.lat, filtered.lon, filtered.alt_m, filtered.yaw)
+        elif filtered.kind == "position":
             self.client.send_position_target(filtered.north, filtered.east, filtered.down, filtered.yaw)
         elif filtered.kind == "velocity":
             self.client.send_velocity_target(filtered.vn, filtered.ve, filtered.vd, filtered.yaw)
@@ -410,6 +581,8 @@ class Orchestrator:
             return False, "busy: %s is %s (HOLD first)" % (self.active.name, self.active.state)
         if self._takeoff is not None:
             return False, "takeoff in progress"
+        if self.supervisor == "MISSION":
+            return False, "busy: AUTO mission in progress (HOLD first)"
         if self.supervisor == "FAULT":
             return False, "FAULT (%s): re-engage required" % self.fault_reason
         return self.safety.can_start(self.state, now)
@@ -496,17 +669,493 @@ class Orchestrator:
         s = self.state
         if self.safety.yielded:
             return {"ok": False, "message": "YIELDED_TO_PILOT: the pilot has control"}
+        if self.supervisor == "MISSION":
+            # The companion put the vehicle in AUTO, so it may take it back out.
+            # While the start is not confirmed the vehicle may still report
+            # GUIDED and switch to AUTO a moment later, so the abort is the
+            # same in both cases and the hold waits for the start to settle.
+            confirmed = bool((self._mission or {}).get("started"))
+            self._abort_active("HOLD", now, "operator ABORT")
+            self.supervisor = "HOLD"
+            self.fault_reason = "operator ABORT of the AUTO mission"
+            self._hold_wait_guided = True
+            self._hold_wait_min_t = now if confirmed else now + MISSION_ABORT_SETTLE_S
+            self._hold_target = None
+            self._guided_request_t = now
+            self._mode_grace = (frozenset({s.mode, "AUTO"}), now + MODE_CHANGE_GRACE_S)
+            self.client.set_mode("GUIDED")
+            self.recorder.event(
+                now, "MISSION_ABORT", "operator aborted the AUTO mission, GUIDED requested", {"mode": s.mode}
+            )
+            return {"ok": True, "message": "mission aborted, holding position in GUIDED"}
         if s.mode != "GUIDED":
             return {"ok": False, "message": "flight mode is %s, HOLD needs GUIDED" % s.mode}
         self._abort_active("HOLD", now, "operator HOLD")
         self._enter_hold(now, "operator HOLD")
         return {"ok": True, "message": "holding position"}
 
+    def _step_hold_wait(self, now: float) -> None:
+        """After a mission abort: start the position hold once GUIDED is reported."""
+        if not self._hold_wait_guided:
+            return
+        if self.supervisor != "HOLD":
+            self._hold_wait_guided = False
+            return
+        if self.state.mode == "GUIDED":
+            if now >= self._hold_wait_min_t:
+                self._hold_wait_guided = False
+                self._enter_hold(now, self.fault_reason)
+        elif now - self._guided_request_t >= 1.0 and now < self._mode_grace[1]:
+            self._guided_request_t = now
+            self.client.set_mode("GUIDED")
+
+    # Ground station commands --------------------------------------------
+
+    def _home_point(self) -> HomePoint | None:
+        s = self.state
+        if not s.home_known:
+            return None
+        return HomePoint(s.home_lat, s.home_lon, s.home_alt_m)
+
+    def _cmd_goto(
+        self,
+        now: float,
+        lat: float | None = None,
+        lon: float | None = None,
+        alt_m: float | None = None,
+        speed_ms: float | None = None,
+        yaw_deg: float | None = None,
+    ) -> dict[str, Any]:
+        cfg = self.config
+        if lat is None or lon is None:
+            return {"ok": False, "code": "INVALID_COORDINATE", "message": "goto needs lat and lon", "rejected": True}
+        alt = float(cfg.goto.default_alt_m if alt_m is None else alt_m)
+        # 1. The envelope: refuse the target before anything touches the link.
+        check = self.safety.check_target(float(lat), float(lon), alt, self.state)
+        if not check.ok:
+            self.recorder.event(
+                now, "GOTO_REJECTED", check.message, {"code": check.code, "lat": lat, "lon": lon, "alt_m": alt}
+            )
+            return {**check.to_dict(), "rejected": True}
+        speed = cfg.safety.max_horizontal_speed_ms if speed_ms is None else float(speed_ms)
+        if not (0.2 <= speed <= cfg.safety.max_horizontal_speed_ms):
+            message = "speed must be between 0.2 and %.1f m/s" % cfg.safety.max_horizontal_speed_ms
+            return {"ok": False, "code": "SPEED_LIMIT", "message": message, "rejected": True}
+        if yaw_deg is not None and not (-360.0 <= float(yaw_deg) <= 360.0):
+            message = "yaw must be between -360 and 360 degrees"
+            return {"ok": False, "code": "INVALID_YAW", "message": message, "rejected": True}
+        # 2. Authority: the pilot latch, the link, GUIDED and the armed state.
+        if self.safety.yielded:
+            return {"ok": False, "code": "YIELDED_TO_PILOT", "message": "YIELDED_TO_PILOT: the pilot has control"}
+        if self.active is self.goto and self.goto.active:
+            # A new tap replaces the current GoTo target.
+            self._abort_active("IDLE", now, "new GoTo target")
+        ok, why = self._can_start(now)
+        if not ok:
+            return {"ok": False, "code": "REFUSED", "message": why}
+        yaw = None if yaw_deg is None else math.radians(float(yaw_deg))
+        self.goto.start(self._context(now, 0.0, None), float(lat), float(lon), alt, speed, yaw)
+        self._activate(self.goto)
+        return {
+            "ok": True,
+            "code": "OK",
+            "message": "GoTo started: %.1f m from home at %.1f m" % (check.distance_home_m, alt),
+            "target": {"lat": round(float(lat), 7), "lon": round(float(lon), 7), "alt_m": round(alt, 2)},
+            "distance_home_m": round(check.distance_home_m, 2),
+            "speed_ms": round(speed, 2),
+        }
+
+    def _cmd_arm(self, now: float) -> dict[str, Any]:
+        s = self.state
+        if self.safety.yielded:
+            return {"ok": False, "message": "YIELDED_TO_PILOT: the pilot has control"}
+        if s.heartbeat_age(now) > self.config.safety.heartbeat_timeout_s:
+            return {"ok": False, "message": "no autopilot heartbeat"}
+        if s.armed:
+            return {"ok": False, "message": "already armed"}
+        if s.mode != "GUIDED":
+            return {"ok": False, "message": "flight mode is %s, arming from the console needs GUIDED" % s.mode}
+        self.client.arm(True)
+        return {"ok": True, "message": "arm requested (the autopilot runs its own arming checks)"}
+
+    def _cmd_disarm(self, now: float) -> dict[str, Any]:
+        s = self.state
+        if not s.armed:
+            return {"ok": False, "message": "already disarmed"}
+        if s.alt_rel_home_m > 0.5 or s.ground_speed_ms > 0.5:
+            return {"ok": False, "message": "vehicle is airborne, disarm is only allowed on the ground"}
+        self._abort_active("IDLE", now, "operator disarm")
+        self.client.arm(False)
+        return {"ok": True, "message": "disarm requested"}
+
+    def _cmd_guided_takeoff(self, now: float, alt_m: float | None = None) -> dict[str, Any]:
+        s = self.state
+        cfg = self.config.safety
+        alt = float(self.config.takeoff_alt_m if alt_m is None else alt_m)
+        if not (cfg.alt_floor_m <= alt <= cfg.alt_ceiling_m):
+            message = "takeoff altitude must be between %.1f and %.1f m" % (cfg.alt_floor_m, cfg.alt_ceiling_m)
+            return {"ok": False, "message": message}
+        if self.safety.yielded:
+            return {"ok": False, "message": "YIELDED_TO_PILOT: the pilot has control"}
+        if self.active is not None and self.active.active:
+            return {"ok": False, "message": "busy: %s is %s (HOLD first)" % (self.active.name, self.active.state)}
+        if s.heartbeat_age(now) > cfg.heartbeat_timeout_s:
+            return {"ok": False, "message": "no autopilot heartbeat"}
+        if s.mode != "GUIDED":
+            return {"ok": False, "message": "flight mode is %s, takeoff needs GUIDED" % s.mode}
+        if not s.armed:
+            return {"ok": False, "message": "vehicle is disarmed, arm first"}
+        if s.alt_rel_home_m > 1.0:
+            return {"ok": False, "message": "already airborne"}
+        self.client.takeoff(alt)
+        return {"ok": True, "message": "takeoff to %.1f m requested" % alt}
+
+    def _cmd_set_mode(self, now: float, mode: str | None = None) -> dict[str, Any]:
+        name = str(mode or "").upper()
+        if name not in OPERATOR_MODES:
+            return {"ok": False, "message": "mode must be one of %s" % ", ".join(sorted(OPERATOR_MODES))}
+        if self.state.heartbeat_age(now) > self.config.safety.heartbeat_timeout_s:
+            return {"ok": False, "message": "no autopilot heartbeat"}
+        if name != "GUIDED":
+            # Leaving GUIDED from the console ends any manoeuvre, like the transmitter switch.
+            self._abort_active("IDLE", now, "operator selected %s" % name)
+            if not self.safety.yielded and self.supervisor != "FAULT":
+                self.supervisor = "RTL" if name == "RTL" else "IDLE"
+                self.fault_reason = "operator selected %s" % name if name == "RTL" else ""
+        self._request_mode(name, now)
+        return {"ok": True, "message": "%s requested" % name}
+
+    def _cmd_set_battery_profile(self, now: float, profile: str | None = None) -> dict[str, Any]:
+        try:
+            chosen = get_profile(profile)
+        except KeyError as exc:
+            return {"ok": False, "message": str(exc.args[0])}
+        if self.state.armed:
+            return {"ok": False, "message": "battery profile is locked while the vehicle is ARMED"}
+        safety = replace(self.config.safety, batt_low_v=chosen.low_v, batt_critical_v=chosen.critical_v)
+        self.config = replace(self.config, safety=safety)
+        self.safety.config = safety
+        self.fusion.safety = safety
+        self.battery_profile = chosen
+        return {"ok": True, "message": "battery profile: %s" % chosen.label, "profile": chosen.name}
+
+    def _cmd_mission_start(self, now: float) -> dict[str, Any]:
+        s = self.state
+        items = self.vehicle_mission
+        if not items:
+            message = "no mission known on the vehicle: upload or download one first"
+            return {"ok": False, "code": "NO_MISSION", "message": message}
+        validation = validate_mission(items, self._home_point(), self.config.safety)
+        if not validation.ok:
+            first = validation.errors[0]
+            return {
+                "ok": False,
+                "code": first["code"],
+                "message": "mission is not valid: %s" % first["message"],
+                "validation": validation.to_dict(),
+            }
+        # MISSION_CURRENT.total leaves out the home slot, so it equals the item count.
+        if s.mission_t >= 0.0 and s.mission_total >= 0 and s.mission_total != len(items):
+            message = "the vehicle reports %d mission items, expected %d: download the mission first" % (
+                s.mission_total,
+                len(items),
+            )
+            return {"ok": False, "code": "MISSION_CHANGED", "message": message}
+        ok, why = self._can_start(now)
+        if not ok:
+            return {"ok": False, "code": "YIELDED_TO_PILOT" if self.safety.yielded else "REFUSED", "message": why}
+        if s.alt_rel_home_m < 1.0 and items[0].command != "TAKEOFF":
+            message = "the vehicle is on the ground and the mission does not start with TAKEOFF"
+            return {"ok": False, "code": "NO_TAKEOFF", "message": message}
+        self._mission = {
+            "t0": now,
+            "last_request": -1e9,
+            "requests": 0,
+            "started": False,
+            "auto_t": now,
+            "seq": -1,
+            "reached": s.mission_reached_count,
+        }
+        self.supervisor = "MISSION"
+        self.fault_reason = ""
+        self._hold_until = -1.0
+        self._mode_grace = (frozenset({"GUIDED", s.mode}), now + MISSION_START_GRACE_S)
+        self.recorder.event(now, "MISSION_START", "AUTO mission start requested", {"items": len(items)})
+        return {
+            "ok": True,
+            "code": "OK",
+            "message": "mission start requested (%d items)" % len(items),
+            "items": len(items),
+        }
+
+    def _step_mission(self, now: float) -> None:
+        """Supervise an AUTO mission the companion started."""
+        run = self._mission
+        if run is None:
+            return
+        s = self.state
+        if "late_until" in run:
+            # The start was given up. A mission that still starts must not fly unsupervised.
+            idle = self.supervisor == "IDLE" and not self.safety.yielded
+            if now > run["late_until"] or not idle or (self.active is not None and self.active.active):
+                self._mission = None
+            elif s.mode == "AUTO" and s.armed:
+                del run["late_until"]
+                run["started"] = True
+                run["auto_t"] = now
+                self.supervisor = "MISSION"
+                self.fault_reason = ""
+                self.recorder.event(
+                    now,
+                    "MISSION_ACTIVE",
+                    "vehicle entered AUTO late, mission supervision resumed",
+                    {"latency_s": round(now - run["t0"], 2)},
+                )
+            return
+        if self.supervisor != "MISSION":
+            self._mission = None
+            return
+        if not run["started"]:
+            if s.mode == "AUTO":
+                run["started"] = True
+                run["auto_t"] = now
+                self.recorder.event(
+                    now, "MISSION_ACTIVE", "vehicle is in AUTO", {"latency_s": round(now - run["t0"], 2)}
+                )
+            elif now - run["t0"] > MISSION_START_GRACE_S - 0.5:
+                run["late_until"] = now + MISSION_LATE_START_S
+                self.supervisor = "IDLE"
+                self.fault_reason = "mission start was not accepted by the autopilot"
+                self.recorder.event(now, "MISSION_REJECTED", self.fault_reason, {"mode": s.mode})
+            elif now - run["last_request"] >= 1.0:
+                run["last_request"] = now
+                run["requests"] += 1
+                if run["requests"] <= 2:
+                    self.client.mission_start()
+                else:
+                    # Some firmware only starts a mission from a mode change.
+                    self.client.set_mode("AUTO")
+            return
+        # Sequence 0 is the home slot: the autopilot reports it until the first item is loaded.
+        if s.mission_seq != run["seq"] and s.mission_seq >= 1:
+            run["seq"] = s.mission_seq
+            self.recorder.event(
+                now,
+                "MISSION_ITEM",
+                "mission item %d active" % s.mission_seq,
+                {"seq": s.mission_seq, "total": s.mission_total},
+            )
+        fresh = s.mission_reached_count - run["reached"]
+        if fresh > 0:
+            # Several items can be reported between two ticks: log each one.
+            run["reached"] = s.mission_reached_count
+            for seq in list(s.mission_reached_log)[-fresh:]:
+                self.recorder.event(now, "MISSION_ITEM_REACHED", "mission item %d reached" % seq, {"seq": seq})
+        if not s.armed:
+            self._finish_mission(now, "landed and disarmed")
+        elif s.mission_state == "COMPLETE" and now - run["auto_t"] > 2.0:
+            self._finish_mission(now, "mission complete")
+
+    def _finish_mission(self, now: float, reason: str) -> None:
+        run = self._mission or {}
+        self._mission = None
+        self.supervisor = "IDLE"
+        self.fault_reason = ""
+        self._save_pending = True
+        self.recorder.event(
+            now,
+            "MISSION_COMPLETE",
+            "AUTO mission finished: %s" % reason,
+            {
+                "duration_s": round(now - run.get("t0", now), 1),
+                "last_seq": run.get("seq"),
+                "dist_home_m": round(self.state.dist_home_m, 2),
+            },
+        )
+
+    # Blocking ground station operations (API threads) -------------------
+
+    def _note(self, kind: str, message: str, data: dict[str, Any] | None = None) -> None:
+        with self._lock:
+            self.recorder.event(self.clock(), kind, message, data)
+
+    def mission_validate(self, items: list[MissionItem]) -> dict[str, Any]:
+        """Validation and planning metrics for a mission against the current home."""
+        with self._lock:
+            home = self._home_point()
+            safety = self.config.safety
+        validation = validate_mission(items, home, safety)
+        return {
+            "validation": validation.to_dict(),
+            "metrics": mission_metrics(items, home, safety),
+            "home": home.to_dict() if home else None,
+        }
+
+    def mission_upload(self, items: list[MissionItem], verify: bool = True) -> dict[str, Any]:
+        """Validate, upload and read back a mission. Raises LinkOpError on a link failure."""
+        report = self.mission_validate(items)
+        validation = report["validation"]
+        if not validation["ok"]:
+            first = validation["errors"][0]
+            self._note(
+                "MISSION_REJECTED",
+                "mission failed validation: %s" % first["message"],
+                {"errors": len(validation["errors"]), "code": first["code"]},
+            )
+            return {"ok": False, "code": "VALIDATION", "message": "mission failed validation", **report}
+        with self._lock:
+            home = self._home_point()
+            if self.supervisor == "MISSION":
+                return {"ok": False, "code": "BUSY", "message": "an AUTO mission is running: HOLD first", **report}
+        if home is None:
+            return {"ok": False, "code": "HOME_UNKNOWN", "message": "home position is not known", **report}
+        wire = to_wire(items, home)
+        result = self.mission.upload(wire)
+        upload_op = dict(self.mission.last_op)
+        differences: list[str] = []
+        if verify:
+            fallbacks = self.mission.stats["legacy_fallbacks"]
+            _, readback = from_wire(self.mission.download())
+            # A readback through the legacy float items carries float32 degrees (about 1.5 m).
+            legacy = self.mission.stats["legacy_fallbacks"] > fallbacks
+            differences = items_match(items, readback, LEGACY_READBACK_TOLERANCE_DEG if legacy else 0.0)
+        ok = not differences
+        with self._lock:
+            self.vehicle_mission = list(items)
+            self.vehicle_mission_home = home
+            self.vehicle_mission_source = "upload"
+            self.vehicle_mission_verified = verify and ok
+            self.mission_revision += 1
+            # The item count in the last MISSION_CURRENT is from before the upload.
+            # Forget it until the autopilot reports again, so a start right after
+            # an upload is not refused as MISSION_CHANGED.
+            self.state.mission_t = -1.0
+        suffix = ", readback verified" if verify and ok else ("" if ok else ", readback differs")
+        self._note(
+            "MISSION_UPLOAD",
+            "mission uploaded: %d items%s" % (len(items), suffix),
+            {"items": len(items), "verified": verify and ok, "differences": differences[:5]},
+        )
+        return {
+            "ok": ok,
+            "code": "OK" if ok else "READBACK_MISMATCH",
+            "message": "uploaded %d items%s" % (len(items), suffix),
+            "count": len(items),
+            "wire_count": result["count"],
+            "verified": verify and ok,
+            "differences": differences,
+            "protocol": upload_op,
+            **report,
+        }
+
+    def mission_download(self) -> dict[str, Any]:
+        """Read the mission stored on the vehicle. Raises LinkOpError on a link failure."""
+        wire = self.mission.download()
+        home, items = from_wire(wire)
+        with self._lock:
+            self.vehicle_mission = items
+            self.vehicle_mission_home = home
+            self.vehicle_mission_source = "download"
+            self.vehicle_mission_verified = True
+            self.mission_revision += 1
+        report = self.mission_validate(items)
+        self._note("MISSION_DOWNLOAD", "mission downloaded: %d items" % len(items), {"items": len(items)})
+        return {
+            "ok": True,
+            "code": "OK",
+            "message": "downloaded %d items" % len(items),
+            "count": len(items),
+            "items": [item.to_dict(seq) for seq, item in enumerate(items, start=1)],
+            "vehicle_home": home.to_dict() if home else None,
+            "protocol": dict(self.mission.last_op),
+            **report,
+        }
+
+    def mission_clear(self) -> dict[str, Any]:
+        with self._lock:
+            if self.supervisor == "MISSION":
+                return {"ok": False, "code": "BUSY", "message": "an AUTO mission is running: HOLD first"}
+        self.mission.clear()
+        with self._lock:
+            self.vehicle_mission = []
+            self.vehicle_mission_source = "clear"
+            self.vehicle_mission_verified = True
+            self.mission_revision += 1
+        self._note("MISSION_CLEAR", "mission cleared on the vehicle")
+        return {"ok": True, "code": "OK", "message": "mission cleared", "protocol": dict(self.mission.last_op)}
+
+    def mission_set_current(self, seq: int) -> dict[str, Any]:
+        with self._lock:
+            count = len(self.vehicle_mission or [])
+        if seq < 1 or (count and seq > count):
+            limit = "%d" % count if count else "the mission length"
+            return {"ok": False, "code": "INVALID_SEQUENCE", "message": "sequence must be between 1 and %s" % limit}
+        result = self.mission.set_current(seq)
+        self._note("MISSION_SET_CURRENT", "current mission item set to %d" % seq, {"seq": seq})
+        return {"ok": True, "code": "OK", "message": "current mission item is %d" % seq, "result": result}
+
+    def mission_status(self) -> dict[str, Any]:
+        """The mission the companion believes is on the vehicle, with its checks."""
+        with self._lock:
+            items = list(self.vehicle_mission) if self.vehicle_mission is not None else None
+            home = self._home_point() or self.vehicle_mission_home
+            s = self.state
+            base: dict[str, Any] = {
+                "known": items is not None,
+                "source": self.vehicle_mission_source,
+                "verified": self.vehicle_mission_verified,
+                "revision": self.mission_revision,
+                "current_seq": s.mission_seq,
+                "vehicle_count": s.mission_total,
+                "state": s.mission_state,
+                "active": self.supervisor == "MISSION",
+                "busy": self.mission.busy,
+                "home": home.to_dict() if home else None,
+                "last_op": dict(self.mission.last_op),
+            }
+        items = items or []
+        base["count"] = len(items)
+        base["items"] = [item.to_dict(seq) for seq, item in enumerate(items, start=1)]
+        if items:
+            report = self.mission_validate(items)
+            base["validation"] = report["validation"]
+            base["metrics"] = report["metrics"]
+        else:
+            base["validation"] = None
+            base["metrics"] = None
+        return base
+
+    def params_refresh(self) -> dict[str, Any]:
+        """Read the whole parameter table. Raises LinkOpError on a link failure."""
+        result = self.params.refresh()
+        self._note("PARAMS_READ", "read %d parameters from the vehicle" % result["count"], result)
+        return result
+
+    def param_write(self, name: str, value: Any) -> dict[str, Any]:
+        """Guarded parameter write. Raises ParamWriteRejected when it is refused."""
+        try:
+            result = self.params.write(name, value, armed_check=lambda: self.state.armed)
+        except LinkOpError as exc:
+            self._note("PARAM_REJECTED", "%s: %s" % (name, exc.message), {"name": name, "code": exc.code})
+            raise
+        previous = "unknown" if result["previous"] is None else "%g" % result["previous"]
+        self._note("PARAM_SET", "%s set to %g (was %s)" % (name, result["value"], previous), result)
+        return {"ok": True, "code": "OK", "message": "%s = %g, readback verified" % (name, result["value"]), **result}
+
+    def param_table(
+        self, profile: str | None = None, query: str | None = None, diff_only: bool = False
+    ) -> dict[str, Any]:
+        """The parameter inspector view. Raises KeyError for an unknown profile."""
+        chosen = profile or self.battery_profile.name
+        table = self.params.table(chosen, query, diff_only, armed=self.state.armed)
+        table["active_profile"] = self.battery_profile.name
+        return table
+
     def _cmd_rtl(self, now: float) -> dict[str, Any]:
         if self.state.heartbeat_age(now) > self.config.safety.heartbeat_timeout_s:
             return {"ok": False, "message": "no autopilot heartbeat"}
         self._abort_active("RTL", now, "operator RTL")
-        self.client.set_mode("RTL")
+        self._request_mode("RTL", now)
         if not self.safety.yielded:
             self.supervisor = "RTL"
             self.fault_reason = "operator RTL"
@@ -670,6 +1319,27 @@ class Orchestrator:
                 overlay["orbit_target"] = project(plan.target_north, plan.target_east, 0.6)
 
         verdict = self.last_verdict
+        rc = decode_rc(s.rc_channels, self.client.params, self.rc_config, valid=s.rc_t >= 0.0 and s.rc_chancount > 0)
+        profile = self.battery_profile
+        preflight = preflight_report(
+            s,
+            now,
+            self.config.safety,
+            profile,
+            yielded=self.safety.yielded,
+            yield_mode=self.safety.yield_mode,
+            link_lost_latched=self.safety.link_lost,
+            rc=rc,
+            gps_denied=self.config.gps_denied,
+        )
+        mission_items = self.vehicle_mission or []
+        goto_target = None
+        if controller is self.goto and self.goto.target is not None:
+            goto_target = {"lat": self.goto.target[0], "lon": self.goto.target[1], "alt_m": self.goto.target[2]}
+        trail = list(s.trail)
+        if len(trail) > SNAPSHOT_TRAIL_POINTS:
+            stride = len(trail) / float(SNAPSHOT_TRAIL_POINTS)
+            trail = [trail[int(i * stride)] for i in range(SNAPSHOT_TRAIL_POINTS - 1)] + [trail[-1]]
         self._snapshot = {
             "t": round(now, 3),
             "tick": self.tick_count,
@@ -714,6 +1384,50 @@ class Orchestrator:
             "overlay": overlay,
             "radar": radar,
             "events": list(self.recorder.events)[-40:],
+            "trail": [list(point) for point in trail],
+            "statustext": list(self.console_log)[-SNAPSHOT_LOG_LINES:],
+            "rc": rc,
+            "preflight": preflight,
+            "battery_profile": {
+                "name": profile.name,
+                "label": profile.label,
+                "chemistry": profile.chemistry,
+                "cells": profile.cells,
+                "full_v": profile.full_v,
+                "low_v": profile.low_v,
+                "critical_v": profile.critical_v,
+                "profiles": sorted(PROFILES),
+            },
+            "mission": {
+                "known": self.vehicle_mission is not None,
+                "revision": self.mission_revision,
+                "source": self.vehicle_mission_source,
+                "verified": self.vehicle_mission_verified,
+                "active": self.supervisor == "MISSION",
+                "busy": self.mission.busy,
+                "mission_current_seq": s.mission_seq,
+                "mission_count": len(mission_items) if self.vehicle_mission is not None else max(s.mission_total, 0),
+                "vehicle_count": s.mission_total,
+                "mission_state": s.mission_state,
+                "reached_seq": s.mission_reached_seq,
+                "mission_items": [
+                    [seq, item.command, round(item.lat, 7), round(item.lon, 7), round(item.alt_m, 1)]
+                    for seq, item in enumerate(mission_items[:SNAPSHOT_MISSION_ITEMS], start=1)
+                ],
+                "truncated": len(mission_items) > SNAPSHOT_MISSION_ITEMS,
+            },
+            "goto": goto_target,
+            "params": self.params.summary(),
+            "limits": {
+                "alt_floor_m": self.config.safety.alt_floor_m,
+                "alt_ceiling_m": self.config.safety.alt_ceiling_m,
+                "geofence_radius_m": self.config.safety.geofence_radius_m,
+                "geofence_limit_m": self.safety.fence_limit_m(),
+                "max_speed_ms": self.config.safety.max_horizontal_speed_ms,
+                "goto_default_alt_m": self.config.goto.default_alt_m,
+                "takeoff_alt_m": self.config.takeoff_alt_m,
+                "operator_modes": sorted(OPERATOR_MODES),
+            },
             "sim": {
                 "commands": self.config.sim_commands,
                 "world": self.world is not None,
@@ -731,14 +1445,17 @@ class Orchestrator:
         self._run_thread.start()
 
     def _run(self) -> None:
-        period = 1.0 / self.config.loop_rate_hz
+        normal = 1.0 / self.config.loop_rate_hz
+        fast = 1.0 / max(self.config.transfer_rate_hz, self.config.loop_rate_hz)
         next_t = time.monotonic()
         while not self._stop.is_set():
             try:
                 self.tick()
             except Exception as exc:  # never let the loop die silently
                 self.recorder.event(self.clock(), "LOOP_ERROR", "control loop error: %s" % exc)
-            next_t += period
+            # A mission or parameter transfer is a chain of request and response
+            # pairs. Run the loop faster while one is in progress.
+            next_t += fast if self.link_busy else normal
             delay = next_t - time.monotonic()
             if delay > 0:
                 self._stop.wait(delay)

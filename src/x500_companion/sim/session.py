@@ -53,6 +53,10 @@ class SimStack:
         )
         if realtime:
             self.orch.pre_tick_hooks.append(self.sim.advance_to)
+        else:
+            # Blocking link operations (mission and parameter transfers) step the
+            # bench vehicle and the loop themselves while they wait.
+            self.orch.idle_pump = lambda: self.run(0.05)
 
     def clock(self) -> float:
         if self.realtime:
