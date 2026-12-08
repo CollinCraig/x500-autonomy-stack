@@ -12,10 +12,49 @@ network with no internet uplink.
     GET  /api/state             latest telemetry and overlay snapshot
     GET  /api/summary           post-flight summary card
     GET  /api/events?after=T    event timeline
+    GET  /api/commands          operator commands and their parameters
     POST /api/command/{name}    operator command, JSON body with parameters
+    POST /api/command/goto      tap-to-GoTo (HTTP 400 when the target is refused)
     GET  /api/frame.jpg         latest camera frame
     GET  /video.mjpg            MJPEG camera stream
     WS   /ws                    snapshot push at 10 Hz, commands with acks
+
+Mission planner:
+
+    GET  /api/mission           mission known on the vehicle, validation, metrics
+    POST /api/mission/validate  check a mission and compute its metrics
+    POST /api/mission/upload    validate, upload and read back
+    POST /api/mission/download  read the mission from the vehicle
+    POST /api/mission/clear     clear the mission on the vehicle
+    POST /api/mission/current   set the current mission item
+    POST /api/mission/start     start the mission in AUTO
+    POST /api/mission/survey    survey grid generator
+    POST /api/mission/import    parse a QGC WPL 110 .waypoints file
+    POST /api/mission/export    write a QGC WPL 110 .waypoints file
+
+Parameters:
+
+    GET  /api/params            inspector table (q, profile, diff_only, refresh)
+    POST /api/params/refresh    read the whole table from the vehicle
+    POST /api/params/set        guarded PARAM_SET with readback
+    PUT  /api/params/{name}     same, with the name in the path
+    GET  /api/battery/profiles  battery profiles and the active one
+
+Offline map tiles (tile_routes.py) and flight logs (log_routes.py):
+
+    GET  /api/tiles/{z}/{x}/{y}     cached tile, or a generated tactical tile
+    POST /api/tiles/prefetch        fill the tile cache for a bounding box
+    GET  /api/tiles/status          cache size
+    GET  /api/logs                  recorded sessions and DataFlash logs
+    GET  /api/logs/{log_id}         health report, track and time series
+    POST /api/logs/demo             write a synthetic demo session
+
+    GET  /api/openapi.json      OpenAPI 3.1 description of the routes above
+
+HTTP status codes: a refused operator command is a normal operational answer
+(HTTP 200 with ok false). A request that fails validation (a GoTo target or a
+mission outside the envelope, a malformed body, a blocked parameter) is an
+HTTP 4xx with a structured body: ok, code, message and the details.
 """
 
 from __future__ import annotations
@@ -23,16 +62,46 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import re
 from pathlib import Path
 from typing import Any, AsyncIterator
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 
 from .. import __version__
+from ..battery_profiles import PROFILES
+from ..linkops import LinkOpError
+from ..mission import (
+    SUPPORTED_COMMANDS,
+    HomePoint,
+    MissionItem,
+    SurveyError,
+    WplError,
+    default_test_box,
+    mission_from_wpl,
+    mission_to_wpl,
+    survey_grid,
+    survey_mission,
+)
 from ..orchestrator import Orchestrator
+from . import log_routes, tile_routes
+from .models import (
+    GotoRequest,
+    MissionCurrentRequest,
+    MissionExportRequest,
+    MissionImportRequest,
+    MissionItemModel,
+    MissionRequest,
+    MissionUploadRequest,
+    ParamSetRequest,
+    ParamValueRequest,
+    SurveyRequest,
+)
+from .options import ConsoleOptions
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 BOUNDARY = "x500frame"
@@ -50,9 +119,20 @@ COMMANDS: dict[str, frozenset[str]] = {
     "clear_hazards": frozenset(),
     "takeoff": frozenset({"alt_m"}),
     "land_now": frozenset(),
+    "goto": frozenset({"lat", "lon", "alt_m", "speed_ms", "yaw_deg"}),
+    "mission_start": frozenset(),
+    "arm": frozenset(),
+    "disarm": frozenset(),
+    "guided_takeoff": frozenset({"alt_m"}),
+    "set_mode": frozenset({"mode"}),
+    "set_battery_profile": frozenset({"profile"}),
 }
 BOOL_PARAMS = frozenset({"simulate"})
+STRING_PARAMS = frozenset({"mode", "profile"})
 NO_CACHE = {"Cache-Control": "no-cache, no-store, must-revalidate"}
+_NAME_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,31}")
+# HTTP status for link operation failures that carry no status of their own.
+_LINK_STATUS = {"BUSY": 409, "TIMEOUT": 504}
 
 
 class CommandError(ValueError):
@@ -79,16 +159,61 @@ def validate_command(name: str, params: Any) -> dict[str, Any]:
                 raise CommandError("%s must be true or false" % key)
             clean[key] = value
             continue
+        if key in STRING_PARAMS:
+            if not isinstance(value, str) or not _NAME_RE.fullmatch(value):
+                raise CommandError("%s must be a short name" % key)
+            clean[key] = value
+            continue
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
             raise CommandError("%s must be a finite number" % key)
         clean[key] = float(value)
     return clean
 
 
-def create_app(orch: Orchestrator, snapshot_hz: float = 10.0) -> FastAPI:
-    app = FastAPI(title="X500 Field Console", version=__version__, docs_url=None, redoc_url=None, openapi_url=None)
+def _mission_items(models: list[MissionItemModel]) -> list[MissionItem]:
+    return [MissionItem.from_dict(model.model_dump()) for model in models]
+
+
+def _json(content: Any, status_code: int = 200) -> JSONResponse:
+    return JSONResponse(content, status_code=status_code, headers=NO_CACHE)
+
+
+def _rejection(code: str, message: str, status_code: int = 400, **extra: Any) -> JSONResponse:
+    body = {"ok": False, "code": code, "message": message}
+    body.update(extra)
+    return _json(body, status_code)
+
+
+def _link_error(exc: LinkOpError) -> JSONResponse:
+    status = getattr(exc, "status", None) or _LINK_STATUS.get(exc.code, 502)
+    return _json(exc.to_dict(), int(status))
+
+
+def create_app(orch: Orchestrator, snapshot_hz: float = 10.0, options: ConsoleOptions | None = None) -> FastAPI:
+    options = options or ConsoleOptions()
+    # The OpenAPI document is served, the interactive viewers are not: they
+    # load their scripts from a CDN and the console must work offline.
+    app = FastAPI(
+        title="X500 Field Console",
+        version=__version__,
+        description="Ground control station API of the X500 V2 companion computer.",
+        docs_url=None,
+        redoc_url=None,
+        openapi_url="/api/openapi.json",
+    )
     app.state.orchestrator = orch
+    app.state.options = options
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+    @app.exception_handler(RequestValidationError)
+    async def invalid_request(request: Request, exc: RequestValidationError) -> JSONResponse:
+        errors = [
+            {"field": ".".join(str(part) for part in error.get("loc", ())[1:]), "message": str(error.get("msg", ""))}
+            for error in exc.errors()
+        ]
+        first = errors[0] if errors else {"field": "", "message": "invalid request"}
+        message = "%s: %s" % (first["field"], first["message"]) if first["field"] else first["message"]
+        return _rejection("INVALID_REQUEST", message, 400, errors=errors)
 
     def state_payload() -> dict[str, Any]:
         snap = orch.snapshot()
@@ -100,50 +225,63 @@ def create_app(orch: Orchestrator, snapshot_hz: float = 10.0) -> FastAPI:
 
     # Pages and PWA files ------------------------------------------------
 
-    @app.get("/")
+    @app.get("/", include_in_schema=False)
     async def index() -> FileResponse:
         return FileResponse(STATIC_DIR / "index.html", media_type="text/html", headers=NO_CACHE)
 
-    @app.get("/manifest.webmanifest")
+    @app.get("/manifest.webmanifest", include_in_schema=False)
     async def manifest() -> FileResponse:
         return FileResponse(STATIC_DIR / "manifest.webmanifest", media_type="application/manifest+json")
 
-    @app.get("/sw.js")
+    @app.get("/sw.js", include_in_schema=False)
     async def service_worker() -> FileResponse:
         headers = dict(NO_CACHE)
         headers["Service-Worker-Allowed"] = "/"
         return FileResponse(STATIC_DIR / "sw.js", media_type="text/javascript", headers=headers)
 
-    @app.get("/apple-touch-icon.png")
+    @app.get("/apple-touch-icon.png", include_in_schema=False)
     async def touch_icon() -> FileResponse:
         return FileResponse(STATIC_DIR / "icons" / "icon-180.png", media_type="image/png")
 
     # REST ---------------------------------------------------------------
 
-    @app.get("/api/health")
+    @app.get("/api/health", tags=["status"], summary="Liveness and version")
     async def health() -> dict[str, Any]:
         snap = orch.snapshot()
         return {"ok": True, "version": __version__, "tick": snap.get("tick", 0), "sim": orch.config.sim_commands}
 
-    @app.get("/api/state")
+    @app.get("/api/state", tags=["status"], summary="Latest telemetry snapshot (same object as the WebSocket state)")
     async def state() -> JSONResponse:
         return JSONResponse(state_payload(), headers=NO_CACHE)
 
-    @app.get("/api/summary")
+    @app.get("/api/summary", tags=["status"], summary="Post-flight summary card")
     async def summary() -> JSONResponse:
         return JSONResponse(await run_in_threadpool(orch.summary), headers=NO_CACHE)
 
-    @app.get("/api/events")
+    @app.get("/api/events", tags=["status"], summary="Event timeline")
     async def events(after: float = -1.0, limit: int = 200) -> JSONResponse:
         limit = max(1, min(int(limit), 2000))
         items = [e for e in list(orch.recorder.events) if e["t"] > after]
         return JSONResponse({"events": items[-limit:], "count": len(items)}, headers=NO_CACHE)
 
-    @app.get("/api/commands")
+    @app.get("/api/commands", tags=["commands"], summary="Operator commands and their parameters")
     async def commands() -> dict[str, Any]:
         return {"commands": {name: sorted(params) for name, params in COMMANDS.items()}}
 
-    @app.post("/api/command/{name}")
+    @app.post(
+        "/api/command/goto",
+        tags=["commands"],
+        summary="Tap-to-GoTo: fly to a point in GUIDED",
+        responses={400: {"description": "Target refused: outside the geofence or the altitude limits"}},
+    )
+    async def goto(body: GotoRequest) -> JSONResponse:
+        params = {key: value for key, value in body.model_dump().items() if value is not None}
+        result = await run_in_threadpool(orch.submit, "goto", **params)
+        # A target outside the envelope is a rejected request. A refusal for an
+        # operational reason (pilot has control, not GUIDED) stays HTTP 200.
+        return _json(result, 400 if result.get("rejected") else 200)
+
+    @app.post("/api/command/{name}", tags=["commands"], summary="Operator command")
     async def command(name: str, request: Request) -> JSONResponse:
         body = await request.body()
         params: Any = None
@@ -161,9 +299,196 @@ def create_app(orch: Orchestrator, snapshot_hz: float = 10.0) -> FastAPI:
         # A refused command is a normal operational answer, not an HTTP error.
         return JSONResponse(result, headers=NO_CACHE)
 
+    # Mission planner ----------------------------------------------------
+
+    def planned(items: list[MissionItem], **extra: Any) -> dict[str, Any]:
+        """Items with their validation and metrics, as the planner shows them."""
+        report = orch.mission_validate(items)
+        body = {"ok": True, "items": [item.to_dict(seq) for seq, item in enumerate(items, start=1)]}
+        body.update(report)
+        body.update(extra)
+        return body
+
+    @app.get("/api/mission", tags=["mission"], summary="Mission known on the vehicle")
+    async def mission_status() -> JSONResponse:
+        status = await run_in_threadpool(orch.mission_status)
+        status["commands"] = list(SUPPORTED_COMMANDS)
+        return _json(status)
+
+    @app.post("/api/mission/validate", tags=["mission"], summary="Validate a mission and compute its metrics")
+    async def mission_validate(body: MissionRequest) -> JSONResponse:
+        return _json(await run_in_threadpool(planned, _mission_items(body.items)))
+
+    @app.post(
+        "/api/mission/upload",
+        tags=["mission"],
+        summary="Validate, upload and read back a mission",
+        responses={
+            400: {"description": "Mission refused by the validator, nothing was sent"},
+            409: {"description": "Another transfer or an AUTO mission is running"},
+            502: {"description": "The vehicle refused the mission"},
+            504: {"description": "The transfer timed out"},
+        },
+    )
+    async def mission_upload(body: MissionUploadRequest) -> JSONResponse:
+        items = _mission_items(body.items)
+        try:
+            result = await run_in_threadpool(orch.mission_upload, items, body.verify)
+        except LinkOpError as exc:
+            return _link_error(exc)
+        if result["ok"]:
+            return _json(result)
+        status = {"VALIDATION": 400, "HOME_UNKNOWN": 400, "BUSY": 409}.get(result["code"], 502)
+        return _json(result, status)
+
+    @app.post("/api/mission/download", tags=["mission"], summary="Read the mission from the vehicle")
+    async def mission_download() -> JSONResponse:
+        try:
+            return _json(await run_in_threadpool(orch.mission_download))
+        except LinkOpError as exc:
+            return _link_error(exc)
+
+    @app.post("/api/mission/clear", tags=["mission"], summary="Clear the mission on the vehicle")
+    async def mission_clear() -> JSONResponse:
+        try:
+            result = await run_in_threadpool(orch.mission_clear)
+        except LinkOpError as exc:
+            return _link_error(exc)
+        return _json(result, 200 if result["ok"] else 409)
+
+    @app.post("/api/mission/current", tags=["mission"], summary="Set the current mission item")
+    async def mission_current(body: MissionCurrentRequest) -> JSONResponse:
+        try:
+            result = await run_in_threadpool(orch.mission_set_current, body.seq)
+        except LinkOpError as exc:
+            return _link_error(exc)
+        return _json(result, 200 if result["ok"] else 400)
+
+    @app.post("/api/mission/start", tags=["mission"], summary="Start the mission in AUTO")
+    async def mission_start() -> JSONResponse:
+        return _json(await run_in_threadpool(orch.submit, "mission_start"))
+
+    @app.post(
+        "/api/mission/survey",
+        tags=["mission"],
+        summary="Survey grid generator: lawnmower transects inside a polygon",
+        responses={400: {"description": "The polygon or the settings cannot produce a grid"}},
+    )
+    async def mission_survey(body: SurveyRequest) -> JSONResponse:
+        polygon = [(float(lat), float(lon)) for lat, lon in (body.polygon or [])]
+        if body.use_default_box or not polygon:
+            home = orch.mission_validate([])["home"]
+            if home is None:
+                return _rejection("HOME_UNKNOWN", "home position is not known: the default box is centred on home")
+            polygon = default_test_box(HomePoint(home["lat"], home["lon"], home["alt_m"]), body.box_size_m)
+        try:
+            grid = survey_grid(polygon, body.alt_m, body.spacing_m, body.angle_deg)
+        except SurveyError as exc:
+            return _rejection("SURVEY", str(exc))
+        items = survey_mission(grid, takeoff=body.takeoff, rtl=body.rtl, speed_ms=body.speed_ms)
+        result = await run_in_threadpool(
+            planned, items, grid=grid.to_dict(), polygon=[[round(lat, 7), round(lon, 7)] for lat, lon in polygon]
+        )
+        return _json(result)
+
+    @app.post(
+        "/api/mission/import",
+        tags=["mission"],
+        summary="Parse a QGC WPL 110 .waypoints file",
+        responses={400: {"description": "The file is not a valid QGC WPL 110 file"}},
+    )
+    async def mission_import(body: MissionImportRequest) -> JSONResponse:
+        try:
+            home, items = mission_from_wpl(body.text)
+        except WplError as exc:
+            return _rejection("WPL_PARSE", str(exc), line=exc.line)
+        result = await run_in_threadpool(planned, items, file_home=home.to_dict() if home else None)
+        return _json(result)
+
+    @app.post("/api/mission/export", tags=["mission"], summary="Write a QGC WPL 110 .waypoints file")
+    async def mission_export(body: MissionExportRequest) -> JSONResponse:
+        if body.home is not None:
+            home = HomePoint(body.home.lat, body.home.lon, body.home.alt_m)
+        else:
+            known = orch.mission_validate([])["home"]
+            if known is None:
+                return _rejection("HOME_UNKNOWN", "home position is not known: send a home with the request")
+            home = HomePoint(known["lat"], known["lon"], known["alt_m"])
+        items = _mission_items(body.items)
+        text = mission_to_wpl(items, home)
+        return _json({"ok": True, "filename": "x500-mission.waypoints", "count": len(items), "text": text})
+
+    # Parameters ---------------------------------------------------------
+
+    @app.get(
+        "/api/params",
+        tags=["params"],
+        summary="Parameter inspector: live values against the battery profile and the autonomy overlay",
+    )
+    async def params(
+        q: str | None = None, profile: str | None = None, diff_only: bool = False, refresh: bool = False
+    ) -> JSONResponse:
+        if profile is not None and profile not in PROFILES:
+            return _rejection("UNKNOWN_PROFILE", "profile must be one of %s" % ", ".join(sorted(PROFILES)))
+        if refresh:
+            try:
+                await run_in_threadpool(orch.params_refresh)
+            except LinkOpError as exc:
+                return _link_error(exc)
+        return _json(await run_in_threadpool(orch.param_table, profile, q, diff_only))
+
+    @app.post("/api/params/refresh", tags=["params"], summary="Read the whole parameter table from the vehicle")
+    async def params_refresh() -> JSONResponse:
+        try:
+            result = await run_in_threadpool(orch.params_refresh)
+        except LinkOpError as exc:
+            return _link_error(exc)
+        return _json({"ok": True, **result})
+
+    async def write_param(name: str, value: float) -> JSONResponse:
+        try:
+            return _json(await run_in_threadpool(orch.param_write, name.strip().upper(), value))
+        except LinkOpError as exc:
+            return _link_error(exc)
+
+    param_errors: dict[int | str, dict[str, Any]] = {
+        400: {"description": "Invalid name or value, or the value is out of range"},
+        403: {"description": "The parameter is protected and cannot be written from the console"},
+        404: {"description": "The parameter has not been read from the vehicle"},
+        409: {"description": "The vehicle is ARMED: parameter writes are locked"},
+        502: {"description": "The readback does not match the written value"},
+        504: {"description": "The vehicle did not answer"},
+    }
+
+    @app.post(
+        "/api/params/set", tags=["params"], summary="Guarded PARAM_SET with readback", responses=param_errors
+    )
+    async def params_set(body: ParamSetRequest) -> JSONResponse:
+        return await write_param(body.name, body.value)
+
+    @app.put(
+        "/api/params/{name}", tags=["params"], summary="Guarded PARAM_SET with readback", responses=param_errors
+    )
+    async def params_put(name: str, body: ParamValueRequest) -> JSONResponse:
+        return await write_param(name, body.value)
+
+    @app.get("/api/battery/profiles", tags=["params"], summary="Battery profiles and the active one")
+    async def battery_profiles() -> JSONResponse:
+        return _json(
+            {
+                "active": orch.battery_profile.name,
+                "profiles": [PROFILES[name].to_dict() for name in sorted(PROFILES)],
+            }
+        )
+
+    # Tiles and logs -----------------------------------------------------
+
+    tile_routes.register(app, options)
+    log_routes.register(app, orch, options)
+
     # Video --------------------------------------------------------------
 
-    @app.get("/api/frame.jpg")
+    @app.get("/api/frame.jpg", tags=["video"], summary="Latest camera frame")
     async def frame() -> Response:
         data, seq = orch.latest_jpeg()
         if not data:
@@ -194,7 +519,7 @@ def create_app(orch: Orchestrator, snapshot_hz: float = 10.0) -> FastAPI:
             await asyncio.sleep(period)
             idle += period
 
-    @app.get("/video.mjpg")
+    @app.get("/video.mjpg", tags=["video"], summary="MJPEG camera stream")
     async def video(frames: int = 0, fps: float = 15.0) -> StreamingResponse:
         return StreamingResponse(
             mjpeg(frames, fps),

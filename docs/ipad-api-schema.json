@@ -1,0 +1,2765 @@
+{
+  "components": {
+    "schemas": {
+      "DemoLogRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "duration_s": {
+            "default": 180.0,
+            "maximum": 1800.0,
+            "minimum": 20.0,
+            "title": "Duration S",
+            "type": "number"
+          },
+          "seed": {
+            "default": 1,
+            "maximum": 1000000.0,
+            "minimum": 0.0,
+            "title": "Seed",
+            "type": "integer"
+          }
+        },
+        "title": "DemoLogRequest",
+        "type": "object"
+      },
+      "GotoRequest": {
+        "additionalProperties": false,
+        "description": "Tap-to-GoTo target. Refused with HTTP 400 when it is outside the envelope.",
+        "properties": {
+          "alt_m": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Height above home, m. Default: the GoTo default altitude",
+            "title": "Alt M"
+          },
+          "lat": {
+            "description": "Target latitude, degrees",
+            "title": "Lat",
+            "type": "number"
+          },
+          "lon": {
+            "description": "Target longitude, degrees",
+            "title": "Lon",
+            "type": "number"
+          },
+          "speed_ms": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Ground speed, m/s. Default: the envelope speed limit",
+            "title": "Speed Ms"
+          },
+          "yaw_deg": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Heading to hold, degrees. Default: unchanged",
+            "title": "Yaw Deg"
+          }
+        },
+        "required": [
+          "lat",
+          "lon"
+        ],
+        "title": "GotoRequest",
+        "type": "object"
+      },
+      "HTTPValidationError": {
+        "properties": {
+          "detail": {
+            "items": {
+              "$ref": "#/components/schemas/ValidationError"
+            },
+            "title": "Detail",
+            "type": "array"
+          }
+        },
+        "title": "HTTPValidationError",
+        "type": "object"
+      },
+      "HomeModel": {
+        "additionalProperties": false,
+        "properties": {
+          "alt_m": {
+            "default": 0.0,
+            "title": "Alt M",
+            "type": "number"
+          },
+          "lat": {
+            "title": "Lat",
+            "type": "number"
+          },
+          "lon": {
+            "title": "Lon",
+            "type": "number"
+          }
+        },
+        "required": [
+          "lat",
+          "lon"
+        ],
+        "title": "HomeModel",
+        "type": "object"
+      },
+      "MissionCurrentRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "seq": {
+            "description": "Mission item to make current (1 is the first item)",
+            "maximum": 65535.0,
+            "minimum": 1.0,
+            "title": "Seq",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "seq"
+        ],
+        "title": "MissionCurrentRequest",
+        "type": "object"
+      },
+      "MissionExportRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "home": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/HomeModel"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Home line of the file. Default: the vehicle home"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/MissionItemModel"
+            },
+            "maxItems": 1000,
+            "title": "Items",
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "title": "MissionExportRequest",
+        "type": "object"
+      },
+      "MissionImportRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "text": {
+            "description": "Content of a QGC WPL 110 .waypoints file",
+            "maxLength": 400000,
+            "title": "Text",
+            "type": "string"
+          }
+        },
+        "required": [
+          "text"
+        ],
+        "title": "MissionImportRequest",
+        "type": "object"
+      },
+      "MissionItemModel": {
+        "description": "One mission item. Fields a command does not use stay at zero.",
+        "properties": {
+          "alt_m": {
+            "default": 0.0,
+            "description": "Height above home, m",
+            "title": "Alt M",
+            "type": "number"
+          },
+          "command": {
+            "enum": [
+              "TAKEOFF",
+              "WAYPOINT",
+              "LOITER_TURNS",
+              "LOITER_TIME",
+              "ROI",
+              "DO_CHANGE_SPEED",
+              "RTL",
+              "LAND"
+            ],
+            "title": "Command",
+            "type": "string"
+          },
+          "hold_s": {
+            "default": 0.0,
+            "description": "WAYPOINT: hold time at the point, s",
+            "title": "Hold S",
+            "type": "number"
+          },
+          "lat": {
+            "default": 0.0,
+            "description": "Latitude, degrees",
+            "title": "Lat",
+            "type": "number"
+          },
+          "lon": {
+            "default": 0.0,
+            "description": "Longitude, degrees",
+            "title": "Lon",
+            "type": "number"
+          },
+          "radius_m": {
+            "default": 0.0,
+            "description": "LOITER_TURNS: circle radius, m",
+            "title": "Radius M",
+            "type": "number"
+          },
+          "speed_ms": {
+            "default": 0.0,
+            "description": "DO_CHANGE_SPEED: ground speed, m/s",
+            "title": "Speed Ms",
+            "type": "number"
+          },
+          "time_s": {
+            "default": 0.0,
+            "description": "LOITER_TIME: loiter time, s",
+            "title": "Time S",
+            "type": "number"
+          },
+          "turns": {
+            "default": 0.0,
+            "description": "LOITER_TURNS: number of turns",
+            "title": "Turns",
+            "type": "number"
+          }
+        },
+        "required": [
+          "command"
+        ],
+        "title": "MissionItemModel",
+        "type": "object"
+      },
+      "MissionRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/MissionItemModel"
+            },
+            "maxItems": 1000,
+            "title": "Items",
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "title": "MissionRequest",
+        "type": "object"
+      },
+      "MissionUploadRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/MissionItemModel"
+            },
+            "maxItems": 1000,
+            "title": "Items",
+            "type": "array"
+          },
+          "verify": {
+            "default": true,
+            "description": "Download the mission again and compare it item by item",
+            "title": "Verify",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "title": "MissionUploadRequest",
+        "type": "object"
+      },
+      "ParamSetRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "maxLength": 16,
+            "minLength": 1,
+            "title": "Name",
+            "type": "string"
+          },
+          "value": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "integer"
+              }
+            ],
+            "title": "Value"
+          }
+        },
+        "required": [
+          "name",
+          "value"
+        ],
+        "title": "ParamSetRequest",
+        "type": "object"
+      },
+      "ParamValueRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "value": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "integer"
+              }
+            ],
+            "title": "Value"
+          }
+        },
+        "required": [
+          "value"
+        ],
+        "title": "ParamValueRequest",
+        "type": "object"
+      },
+      "StateSnapshot": {
+        "description": "Telemetry snapshot pushed on the WebSocket and returned by GET /api/state.",
+        "properties": {
+          "autonomy": {
+            "description": "Autonomy state machine",
+            "properties": {
+              "controller": {
+                "description": "Active controller, null when idle",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "detail": {
+                "description": "Controller-specific progress fields",
+                "type": "object"
+              },
+              "engaged": {
+                "type": "boolean"
+              },
+              "fault_reason": {
+                "type": "string"
+              },
+              "state": {
+                "description": "IDLE, HOLD, RTL, MISSION, FAULT, YIELDED_TO_PILOT or a controller state",
+                "type": "string"
+              },
+              "yield_mode": {
+                "description": "Flight mode the pilot selected",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "yielded": {
+                "description": "True while the pilot override latch is set",
+                "type": "boolean"
+              }
+            },
+            "type": "object"
+          },
+          "battery_profile": {
+            "description": "Active battery profile",
+            "properties": {
+              "cells": {
+                "type": "number"
+              },
+              "chemistry": {
+                "type": "string"
+              },
+              "critical_v": {
+                "type": "number"
+              },
+              "full_v": {
+                "type": "number"
+              },
+              "label": {
+                "type": "string"
+              },
+              "low_v": {
+                "type": "number"
+              },
+              "name": {
+                "type": "string"
+              },
+              "profiles": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "type": "object"
+          },
+          "events": {
+            "description": "Last 40 recorder events",
+            "items": {
+              "properties": {
+                "data": {
+                  "type": "object"
+                },
+                "kind": {
+                  "type": "string"
+                },
+                "message": {
+                  "type": "string"
+                },
+                "t": {
+                  "type": "number"
+                },
+                "wall": {
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "frame_seq": {
+            "description": "Sequence number of the latest camera frame",
+            "type": "number"
+          },
+          "goto": {
+            "description": "Active GoTo target, null when no GoTo is running",
+            "properties": {
+              "alt_m": {
+                "type": "number"
+              },
+              "lat": {
+                "type": "number"
+              },
+              "lon": {
+                "type": "number"
+              }
+            },
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "limits": {
+            "description": "Envelope limits the console uses for input checks",
+            "properties": {
+              "alt_ceiling_m": {
+                "type": "number"
+              },
+              "alt_floor_m": {
+                "type": "number"
+              },
+              "geofence_limit_m": {
+                "type": "number"
+              },
+              "geofence_radius_m": {
+                "type": "number"
+              },
+              "goto_default_alt_m": {
+                "type": "number"
+              },
+              "max_speed_ms": {
+                "type": "number"
+              },
+              "operator_modes": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "takeoff_alt_m": {
+                "type": "number"
+              }
+            },
+            "type": "object"
+          },
+          "mission": {
+            "description": "Mission progress",
+            "properties": {
+              "active": {
+                "description": "True while the companion supervises an AUTO mission it started",
+                "type": "boolean"
+              },
+              "busy": {
+                "type": "boolean"
+              },
+              "known": {
+                "type": "boolean"
+              },
+              "mission_count": {
+                "description": "Number of mission items (without the home slot)",
+                "type": "number"
+              },
+              "mission_current_seq": {
+                "description": "Mission item the vehicle is flying",
+                "type": "number"
+              },
+              "mission_items": {
+                "description": "Compact mission items: [seq, command, lat, lon, alt_m]",
+                "items": {
+                  "prefixItems": [
+                    {
+                      "type": "number"
+                    },
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "number"
+                    },
+                    {
+                      "type": "number"
+                    },
+                    {
+                      "type": "number"
+                    }
+                  ],
+                  "type": "array"
+                },
+                "type": "array"
+              },
+              "mission_state": {
+                "description": "UNKNOWN, NO_MISSION, NOT_STARTED, ACTIVE, PAUSED or COMPLETE",
+                "type": "string"
+              },
+              "reached_seq": {
+                "type": "number"
+              },
+              "revision": {
+                "description": "Increases when the mission known on the vehicle changes: fetch GET /api/mission",
+                "type": "number"
+              },
+              "source": {
+                "type": "string"
+              },
+              "truncated": {
+                "type": "boolean"
+              },
+              "vehicle_count": {
+                "type": "number"
+              },
+              "verified": {
+                "type": "boolean"
+              }
+            },
+            "type": "object"
+          },
+          "overlay": {
+            "description": "Camera overlay in normalised image coordinates",
+            "properties": {
+              "candidates": {
+                "description": "Landing zone candidates: [u, v, w, h, score], normalised",
+                "items": {
+                  "items": {
+                    "type": "number"
+                  },
+                  "type": "array"
+                },
+                "type": "array"
+              },
+              "hazards": {
+                "description": "Hazard boxes: [x, y, w, h], normalised",
+                "items": {
+                  "items": {
+                    "type": "number"
+                  },
+                  "type": "array"
+                },
+                "type": "array"
+              },
+              "home_lock": {
+                "description": "Home pad lock in the image, null when not locked",
+                "properties": {
+                  "r": {
+                    "type": "number"
+                  },
+                  "score": {
+                    "type": "number"
+                  },
+                  "u": {
+                    "type": "number"
+                  },
+                  "v": {
+                    "type": "number"
+                  }
+                },
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
+              "orbit_target": {
+                "description": "Normalised image position (u, v) and radius r, null when there is none",
+                "properties": {
+                  "r": {
+                    "type": "number"
+                  },
+                  "u": {
+                    "type": "number"
+                  },
+                  "v": {
+                    "type": "number"
+                  }
+                },
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
+              "target": {
+                "description": "Normalised image position (u, v) and radius r, null when there is none",
+                "properties": {
+                  "r": {
+                    "type": "number"
+                  },
+                  "u": {
+                    "type": "number"
+                  },
+                  "v": {
+                    "type": "number"
+                  }
+                },
+                "type": [
+                  "object",
+                  "null"
+                ]
+              }
+            },
+            "type": "object"
+          },
+          "params": {
+            "description": "Parameter cache status",
+            "properties": {
+              "busy": {
+                "type": "boolean"
+              },
+              "complete": {
+                "type": "boolean"
+              },
+              "count": {
+                "type": "number"
+              },
+              "expected_count": {
+                "type": "number"
+              }
+            },
+            "type": "object"
+          },
+          "perception": {
+            "description": "Hazard detector and landing zone status",
+            "properties": {
+              "backend": {
+                "type": "string"
+              },
+              "candidate_count": {
+                "type": "number"
+              },
+              "detector_note": {
+                "type": "string"
+              },
+              "flat_ok": {
+                "type": "boolean"
+              },
+              "hazard_count": {
+                "type": "number"
+              },
+              "height_m": {
+                "type": "number"
+              },
+              "home_lock": {
+                "type": "boolean"
+              },
+              "home_lock_score": {
+                "type": "number"
+              },
+              "latency_ms": {
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "range_agl_m": {
+                "type": "number"
+              },
+              "range_variance_limit_m2": {
+                "type": "number"
+              },
+              "range_variance_m2": {
+                "type": "number"
+              }
+            },
+            "type": "object"
+          },
+          "preflight": {
+            "description": "Preflight checklist",
+            "properties": {
+              "battery_profile": {
+                "type": "string"
+              },
+              "items": {
+                "description": "One entry per subsystem: id, label, status (ok, warn, bad, idle) and detail",
+                "items": {
+                  "properties": {
+                    "detail": {
+                      "type": "string"
+                    },
+                    "id": {
+                      "type": "string"
+                    },
+                    "label": {
+                      "type": "string"
+                    },
+                    "status": {
+                      "type": "string"
+                    }
+                  },
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "ready": {
+                "type": "boolean"
+              },
+              "status": {
+                "type": "string"
+              },
+              "summary": {
+                "type": "string"
+              }
+            },
+            "type": "object"
+          },
+          "radar": {
+            "description": "Top-down situation display in metres from home",
+            "properties": {
+              "aborted_pad": {
+                "description": "[north_m, east_m] from home, or null",
+                "items": {
+                  "type": "number"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "fence_radius_m": {
+                "type": "number"
+              },
+              "hazards": {
+                "description": "[north_m, east_m, radius_m] from home",
+                "items": {
+                  "items": {
+                    "type": "number"
+                  },
+                  "type": "array"
+                },
+                "type": "array"
+              },
+              "orbit": {
+                "properties": {
+                  "progress_deg": {
+                    "type": "number"
+                  },
+                  "radius_m": {
+                    "type": "number"
+                  },
+                  "target": {
+                    "items": {
+                      "type": "number"
+                    },
+                    "type": "array"
+                  }
+                },
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
+              "pad": {
+                "description": "[north_m, east_m] from home, or null",
+                "items": {
+                  "type": "number"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "vehicle": {
+                "items": {
+                  "type": "number"
+                },
+                "type": "array"
+              },
+              "yaw": {
+                "type": "number"
+              }
+            },
+            "type": "object"
+          },
+          "rc": {
+            "description": "RC input decoded for the RadioMaster Pocket",
+            "properties": {
+              "channels": {
+                "description": "Eight channels with label, PWM, percent and role",
+                "items": {
+                  "properties": {
+                    "ch": {
+                      "type": "number"
+                    },
+                    "label": {
+                      "type": "string"
+                    },
+                    "pct": {
+                      "type": "number"
+                    },
+                    "pwm": {
+                      "type": "number"
+                    },
+                    "role": {
+                      "type": "string"
+                    }
+                  },
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "kill_switch": {
+                "description": "Motor Emergency Stop switch: channel, PWM, active and SAFE, KILL ACTIVE or NO SIGNAL",
+                "properties": {
+                  "active": {
+                    "type": "boolean"
+                  },
+                  "channel": {
+                    "type": "number"
+                  },
+                  "pwm": {
+                    "type": "number"
+                  },
+                  "state": {
+                    "type": "string"
+                  }
+                },
+                "type": "object"
+              },
+              "mapping_source": {
+                "type": "string"
+              },
+              "mode_switch": {
+                "description": "Flight mode switch: channel, PWM, position 1 to 6 and the mode it selects",
+                "properties": {
+                  "channel": {
+                    "type": "number"
+                  },
+                  "mode": {
+                    "description": "Flight mode of the switch position, null until FLTMODEn has been read",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "position": {
+                    "type": "number"
+                  },
+                  "positions": {
+                    "type": "number"
+                  },
+                  "pwm": {
+                    "type": "number"
+                  }
+                },
+                "type": "object"
+              },
+              "valid": {
+                "type": "boolean"
+              }
+            },
+            "type": "object"
+          },
+          "safety": {
+            "description": "Safety envelope status",
+            "properties": {
+              "alt_ceiling_m": {
+                "type": "number"
+              },
+              "batt_critical_v": {
+                "type": "number"
+              },
+              "batt_low_v": {
+                "type": "number"
+              },
+              "battery_critical": {
+                "type": "boolean"
+              },
+              "battery_low": {
+                "type": "boolean"
+              },
+              "clamps": {
+                "type": "number"
+              },
+              "geofence_breach": {
+                "type": "boolean"
+              },
+              "geofence_radius_m": {
+                "type": "number"
+              },
+              "link_lost": {
+                "type": "boolean"
+              },
+              "reasons": {
+                "description": "Active safety envelope reasons",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "setpoints_sent": {
+                "type": "number"
+              }
+            },
+            "type": "object"
+          },
+          "sim": {
+            "description": "Simulation switches",
+            "properties": {
+              "commands": {
+                "type": "boolean"
+              },
+              "injected_hazards": {
+                "type": "number"
+              },
+              "world": {
+                "type": "boolean"
+              }
+            },
+            "type": "object"
+          },
+          "statustext": {
+            "description": "Autopilot STATUSTEXT and companion events, oldest first (last 80)",
+            "items": {
+              "properties": {
+                "seq": {
+                  "description": "Line number, increases by one per line",
+                  "type": "number"
+                },
+                "severity": {
+                  "description": "MAV_SEVERITY: 0 emergency to 7 debug",
+                  "type": "number"
+                },
+                "source": {
+                  "enum": [
+                    "autopilot",
+                    "companion"
+                  ],
+                  "type": "string"
+                },
+                "t": {
+                  "description": "Session time, s",
+                  "type": "number"
+                },
+                "text": {
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "t": {
+            "description": "Companion clock, s",
+            "type": "number"
+          },
+          "tick": {
+            "description": "Control loop tick counter",
+            "type": "number"
+          },
+          "trail": {
+            "description": "Breadcrumb trail, oldest first: [lat, lon, alt_m, t]. At most 300 points",
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "type": "array"
+            },
+            "type": "array"
+          },
+          "vehicle": {
+            "description": "Vehicle telemetry",
+            "properties": {
+              "agl_m": {
+                "type": "number"
+              },
+              "airspeed_ms": {
+                "description": "Airspeed from VFR_HUD, m/s",
+                "type": "number"
+              },
+              "alt_msl_m": {
+                "description": "Altitude above mean sea level, m",
+                "type": "number"
+              },
+              "alt_rel_home_m": {
+                "type": "number"
+              },
+              "alt_rel_m": {
+                "description": "Height above home, m",
+                "type": "number"
+              },
+              "armed": {
+                "type": "boolean"
+              },
+              "attitude": {
+                "properties": {
+                  "pitch": {
+                    "type": "number"
+                  },
+                  "roll": {
+                    "type": "number"
+                  },
+                  "yaw": {
+                    "type": "number"
+                  }
+                },
+                "type": "object"
+              },
+              "battery": {
+                "properties": {
+                  "consumed_mah": {
+                    "type": "number"
+                  },
+                  "current": {
+                    "type": "number"
+                  },
+                  "max_sag": {
+                    "type": "number"
+                  },
+                  "min_voltage": {
+                    "type": "number"
+                  },
+                  "remaining_pct": {
+                    "type": "number"
+                  },
+                  "sag": {
+                    "type": "number"
+                  },
+                  "voltage": {
+                    "type": "number"
+                  }
+                },
+                "type": "object"
+              },
+              "climb_rate_ms": {
+                "description": "Climb rate, m/s, positive up",
+                "type": "number"
+              },
+              "connected": {
+                "type": "boolean"
+              },
+              "ekf": {
+                "properties": {
+                  "compass_var": {
+                    "type": "number"
+                  },
+                  "flags": {
+                    "type": "number"
+                  },
+                  "healthy": {
+                    "type": "boolean"
+                  },
+                  "nav_source": {
+                    "type": "string"
+                  },
+                  "pos_abs": {
+                    "type": "boolean"
+                  },
+                  "pos_horiz_var": {
+                    "type": "number"
+                  },
+                  "pos_rel": {
+                    "type": "boolean"
+                  },
+                  "pos_vert_var": {
+                    "type": "number"
+                  },
+                  "source_confirmed": {
+                    "type": "boolean"
+                  },
+                  "source_set": {
+                    "type": "number"
+                  },
+                  "terrain_var": {
+                    "type": "number"
+                  },
+                  "vel_var": {
+                    "type": "number"
+                  }
+                },
+                "type": "object"
+              },
+              "flow": {
+                "properties": {
+                  "comp_x_ms": {
+                    "type": "number"
+                  },
+                  "comp_y_ms": {
+                    "type": "number"
+                  },
+                  "quality": {
+                    "type": "number"
+                  },
+                  "rate_x": {
+                    "type": "number"
+                  },
+                  "rate_y": {
+                    "type": "number"
+                  }
+                },
+                "type": "object"
+              },
+              "gps": {
+                "properties": {
+                  "fix_type": {
+                    "type": "number"
+                  },
+                  "hdop": {
+                    "type": "number"
+                  },
+                  "sats": {
+                    "type": "number"
+                  }
+                },
+                "type": "object"
+              },
+              "gps_fix_type": {
+                "description": "GPS_FIX_TYPE: 0 none, 2 2D, 3 3D, 4 DGPS, 5 RTK float, 6 RTK fixed",
+                "type": "number"
+              },
+              "gps_hdop": {
+                "description": "Horizontal dilution of precision",
+                "type": "number"
+              },
+              "gps_sats": {
+                "description": "Satellites in view",
+                "type": "number"
+              },
+              "groundspeed_ms": {
+                "description": "Ground speed, m/s",
+                "type": "number"
+              },
+              "heading_deg": {
+                "description": "Compass heading, 0 to 360 degrees",
+                "type": "number"
+              },
+              "heartbeat_age_s": {
+                "type": "number"
+              },
+              "home": {
+                "properties": {
+                  "alt_m": {
+                    "type": "number"
+                  },
+                  "dist_m": {
+                    "type": "number"
+                  },
+                  "east": {
+                    "type": "number"
+                  },
+                  "known": {
+                    "type": "boolean"
+                  },
+                  "lat": {
+                    "type": "number"
+                  },
+                  "lon": {
+                    "type": "number"
+                  },
+                  "north": {
+                    "type": "number"
+                  }
+                },
+                "type": "object"
+              },
+              "home_alt_m": {
+                "description": "Home altitude above mean sea level, m",
+                "type": "number"
+              },
+              "home_lat": {
+                "description": "Home latitude, degrees",
+                "type": "number"
+              },
+              "home_lon": {
+                "description": "Home longitude, degrees",
+                "type": "number"
+              },
+              "lat": {
+                "description": "Latitude, degrees",
+                "type": "number"
+              },
+              "local": {
+                "properties": {
+                  "down": {
+                    "type": "number"
+                  },
+                  "east": {
+                    "type": "number"
+                  },
+                  "north": {
+                    "type": "number"
+                  },
+                  "vd": {
+                    "type": "number"
+                  },
+                  "ve": {
+                    "type": "number"
+                  },
+                  "vn": {
+                    "type": "number"
+                  }
+                },
+                "type": "object"
+              },
+              "lon": {
+                "description": "Longitude, degrees",
+                "type": "number"
+              },
+              "mission_count": {
+                "description": "MISSION_CURRENT total as the autopilot reports it, -1 until reported",
+                "type": "number"
+              },
+              "mission_current_seq": {
+                "description": "MISSION_CURRENT sequence number, -1 until reported",
+                "type": "number"
+              },
+              "mission_state": {
+                "description": "UNKNOWN, NO_MISSION, NOT_STARTED, ACTIVE, PAUSED or COMPLETE",
+                "type": "string"
+              },
+              "mode": {
+                "type": "string"
+              },
+              "pitch_deg": {
+                "description": "Pitch, degrees",
+                "type": "number"
+              },
+              "position_known": {
+                "type": "boolean"
+              },
+              "rangefinder": {
+                "properties": {
+                  "max_m": {
+                    "type": "number"
+                  },
+                  "quality": {
+                    "description": "Signal quality, null when not reported",
+                    "type": [
+                      "number",
+                      "null"
+                    ]
+                  },
+                  "range_m": {
+                    "type": "number"
+                  },
+                  "valid": {
+                    "type": "boolean"
+                  }
+                },
+                "type": "object"
+              },
+              "rc_channels": {
+                "description": "RC input PWM, channels 1 to 8",
+                "items": {
+                  "type": "number"
+                },
+                "type": "array"
+              },
+              "rc_rssi": {
+                "type": "number"
+              },
+              "rc_valid": {
+                "type": "boolean"
+              },
+              "roll_deg": {
+                "description": "Roll, degrees",
+                "type": "number"
+              },
+              "throttle_pct": {
+                "type": "number"
+              },
+              "truth": {
+                "properties": {
+                  "alt_m": {
+                    "type": "number"
+                  },
+                  "east": {
+                    "type": "number"
+                  },
+                  "north": {
+                    "type": "number"
+                  }
+                },
+                "type": "object"
+              },
+              "vibration": {
+                "description": "VIBRATION levels, m/s^2, and accelerometer clipping counts",
+                "properties": {
+                  "clipping": {
+                    "type": "number"
+                  },
+                  "rms": {
+                    "type": "number"
+                  },
+                  "x": {
+                    "type": "number"
+                  },
+                  "y": {
+                    "type": "number"
+                  },
+                  "z": {
+                    "type": "number"
+                  }
+                },
+                "type": "object"
+              },
+              "yaw_deg": {
+                "description": "Yaw, degrees",
+                "type": "number"
+              }
+            },
+            "type": "object"
+          }
+        },
+        "title": "StateSnapshot",
+        "type": "object"
+      },
+      "SurveyRequest": {
+        "additionalProperties": false,
+        "description": "Survey grid: a polygon, or the default test box around home.",
+        "properties": {
+          "alt_m": {
+            "default": 10.0,
+            "description": "Survey height above home, m",
+            "title": "Alt M",
+            "type": "number"
+          },
+          "angle_deg": {
+            "default": 0.0,
+            "description": "Compass direction of the transects, degrees",
+            "title": "Angle Deg",
+            "type": "number"
+          },
+          "box_size_m": {
+            "default": 40.0,
+            "description": "Side of the default box, m",
+            "exclusiveMinimum": 0.0,
+            "maximum": 500.0,
+            "title": "Box Size M",
+            "type": "number"
+          },
+          "polygon": {
+            "anyOf": [
+              {
+                "items": {
+                  "maxItems": 2,
+                  "minItems": 2,
+                  "prefixItems": [
+                    {
+                      "type": "number"
+                    },
+                    {
+                      "type": "number"
+                    }
+                  ],
+                  "type": "array"
+                },
+                "maxItems": 64,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Corners as [lat, lon] pairs, in order",
+            "title": "Polygon"
+          },
+          "rtl": {
+            "default": true,
+            "title": "Rtl",
+            "type": "boolean"
+          },
+          "spacing_m": {
+            "default": 8.0,
+            "description": "Distance between transects, m",
+            "exclusiveMinimum": 0.0,
+            "title": "Spacing M",
+            "type": "number"
+          },
+          "speed_ms": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Adds a DO_CHANGE_SPEED item when set",
+            "title": "Speed Ms"
+          },
+          "takeoff": {
+            "default": true,
+            "title": "Takeoff",
+            "type": "boolean"
+          },
+          "use_default_box": {
+            "default": false,
+            "description": "Use a square box centred on home",
+            "title": "Use Default Box",
+            "type": "boolean"
+          }
+        },
+        "title": "SurveyRequest",
+        "type": "object"
+      },
+      "TilePrefetchRequest": {
+        "additionalProperties": false,
+        "description": "Fill the offline tile cache for a bounding box.",
+        "properties": {
+          "east": {
+            "maximum": 180.0,
+            "minimum": -180.0,
+            "title": "East",
+            "type": "number"
+          },
+          "max_tiles": {
+            "default": 4000,
+            "maximum": 20000.0,
+            "minimum": 1.0,
+            "title": "Max Tiles",
+            "type": "integer"
+          },
+          "north": {
+            "maximum": 85.0511,
+            "minimum": -85.0511,
+            "title": "North",
+            "type": "number"
+          },
+          "south": {
+            "maximum": 85.0511,
+            "minimum": -85.0511,
+            "title": "South",
+            "type": "number"
+          },
+          "upstream": {
+            "anyOf": [
+              {
+                "maxLength": 300,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Tile URL template with {z}, {x} and {y}. Without it tiles are generated offline",
+            "title": "Upstream"
+          },
+          "west": {
+            "maximum": 180.0,
+            "minimum": -180.0,
+            "title": "West",
+            "type": "number"
+          },
+          "z_max": {
+            "default": 18,
+            "maximum": 22.0,
+            "minimum": 0.0,
+            "title": "Z Max",
+            "type": "integer"
+          },
+          "z_min": {
+            "default": 14,
+            "maximum": 22.0,
+            "minimum": 0.0,
+            "title": "Z Min",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "south",
+          "west",
+          "north",
+          "east"
+        ],
+        "title": "TilePrefetchRequest",
+        "type": "object"
+      },
+      "ValidationError": {
+        "properties": {
+          "ctx": {
+            "title": "Context",
+            "type": "object"
+          },
+          "input": {
+            "title": "Input"
+          },
+          "loc": {
+            "items": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "integer"
+                }
+              ]
+            },
+            "title": "Location",
+            "type": "array"
+          },
+          "msg": {
+            "title": "Message",
+            "type": "string"
+          },
+          "type": {
+            "title": "Error Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "loc",
+          "msg",
+          "type"
+        ],
+        "title": "ValidationError",
+        "type": "object"
+      }
+    }
+  },
+  "info": {
+    "description": "Ground control station API of the X500 V2 companion computer.",
+    "title": "X500 Field Console",
+    "version": "2.0.0"
+  },
+  "openapi": "3.1.0",
+  "paths": {
+    "/api/battery/profiles": {
+      "get": {
+        "operationId": "battery_profiles_api_battery_profiles_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Battery profiles and the active one",
+        "tags": [
+          "params"
+        ]
+      }
+    },
+    "/api/command/goto": {
+      "post": {
+        "operationId": "goto_api_command_goto_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GotoRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "description": "Target refused: outside the geofence or the altitude limits"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Tap-to-GoTo: fly to a point in GUIDED",
+        "tags": [
+          "commands"
+        ]
+      }
+    },
+    "/api/command/{name}": {
+      "post": {
+        "operationId": "command_api_command__name__post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "title": "Name",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Operator command",
+        "tags": [
+          "commands"
+        ]
+      }
+    },
+    "/api/commands": {
+      "get": {
+        "operationId": "commands_api_commands_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Commands Api Commands Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Operator commands and their parameters",
+        "tags": [
+          "commands"
+        ]
+      }
+    },
+    "/api/events": {
+      "get": {
+        "operationId": "events_api_events_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "after",
+            "required": false,
+            "schema": {
+              "default": -1.0,
+              "title": "After",
+              "type": "number"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 200,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Event timeline",
+        "tags": [
+          "status"
+        ]
+      }
+    },
+    "/api/frame.jpg": {
+      "get": {
+        "operationId": "frame_api_frame_jpg_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Latest camera frame",
+        "tags": [
+          "video"
+        ]
+      }
+    },
+    "/api/health": {
+      "get": {
+        "operationId": "health_api_health_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Health Api Health Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Liveness and version",
+        "tags": [
+          "status"
+        ]
+      }
+    },
+    "/api/logs": {
+      "get": {
+        "operationId": "logs_api_logs_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Recorded sessions and DataFlash logs, newest first",
+        "tags": [
+          "logs"
+        ]
+      }
+    },
+    "/api/logs/demo": {
+      "post": {
+        "operationId": "logs_demo_api_logs_demo_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/DemoLogRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Write a synthetic demo flight session",
+        "tags": [
+          "logs"
+        ]
+      }
+    },
+    "/api/logs/{log_id}": {
+      "get": {
+        "operationId": "log_report_api_logs__log_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "log_id",
+            "required": true,
+            "schema": {
+              "title": "Log Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "404": {
+            "description": "No such log"
+          },
+          "413": {
+            "description": "The log is too large for the built-in reader"
+          },
+          "422": {
+            "description": "The file is not a readable log"
+          }
+        },
+        "summary": "Health report, replay track and time series of one log",
+        "tags": [
+          "logs"
+        ]
+      }
+    },
+    "/api/mission": {
+      "get": {
+        "operationId": "mission_status_api_mission_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Mission known on the vehicle",
+        "tags": [
+          "mission"
+        ]
+      }
+    },
+    "/api/mission/clear": {
+      "post": {
+        "operationId": "mission_clear_api_mission_clear_post",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Clear the mission on the vehicle",
+        "tags": [
+          "mission"
+        ]
+      }
+    },
+    "/api/mission/current": {
+      "post": {
+        "operationId": "mission_current_api_mission_current_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MissionCurrentRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Set the current mission item",
+        "tags": [
+          "mission"
+        ]
+      }
+    },
+    "/api/mission/download": {
+      "post": {
+        "operationId": "mission_download_api_mission_download_post",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Read the mission from the vehicle",
+        "tags": [
+          "mission"
+        ]
+      }
+    },
+    "/api/mission/export": {
+      "post": {
+        "operationId": "mission_export_api_mission_export_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MissionExportRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Write a QGC WPL 110 .waypoints file",
+        "tags": [
+          "mission"
+        ]
+      }
+    },
+    "/api/mission/import": {
+      "post": {
+        "operationId": "mission_import_api_mission_import_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MissionImportRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "description": "The file is not a valid QGC WPL 110 file"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Parse a QGC WPL 110 .waypoints file",
+        "tags": [
+          "mission"
+        ]
+      }
+    },
+    "/api/mission/start": {
+      "post": {
+        "operationId": "mission_start_api_mission_start_post",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Start the mission in AUTO",
+        "tags": [
+          "mission"
+        ]
+      }
+    },
+    "/api/mission/survey": {
+      "post": {
+        "operationId": "mission_survey_api_mission_survey_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SurveyRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "description": "The polygon or the settings cannot produce a grid"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Survey grid generator: lawnmower transects inside a polygon",
+        "tags": [
+          "mission"
+        ]
+      }
+    },
+    "/api/mission/upload": {
+      "post": {
+        "operationId": "mission_upload_api_mission_upload_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MissionUploadRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "description": "Mission refused by the validator, nothing was sent"
+          },
+          "409": {
+            "description": "Another transfer or an AUTO mission is running"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          },
+          "502": {
+            "description": "The vehicle refused the mission"
+          },
+          "504": {
+            "description": "The transfer timed out"
+          }
+        },
+        "summary": "Validate, upload and read back a mission",
+        "tags": [
+          "mission"
+        ]
+      }
+    },
+    "/api/mission/validate": {
+      "post": {
+        "operationId": "mission_validate_api_mission_validate_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MissionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Validate a mission and compute its metrics",
+        "tags": [
+          "mission"
+        ]
+      }
+    },
+    "/api/params": {
+      "get": {
+        "operationId": "params_api_params_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "q",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Q"
+            }
+          },
+          {
+            "in": "query",
+            "name": "profile",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Profile"
+            }
+          },
+          {
+            "in": "query",
+            "name": "diff_only",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Diff Only",
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "refresh",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Refresh",
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Parameter inspector: live values against the battery profile and the autonomy overlay",
+        "tags": [
+          "params"
+        ]
+      }
+    },
+    "/api/params/refresh": {
+      "post": {
+        "operationId": "params_refresh_api_params_refresh_post",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Read the whole parameter table from the vehicle",
+        "tags": [
+          "params"
+        ]
+      }
+    },
+    "/api/params/set": {
+      "post": {
+        "operationId": "params_set_api_params_set_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ParamSetRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "description": "Invalid name or value, or the value is out of range"
+          },
+          "403": {
+            "description": "The parameter is protected and cannot be written from the console"
+          },
+          "404": {
+            "description": "The parameter has not been read from the vehicle"
+          },
+          "409": {
+            "description": "The vehicle is ARMED: parameter writes are locked"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          },
+          "502": {
+            "description": "The readback does not match the written value"
+          },
+          "504": {
+            "description": "The vehicle did not answer"
+          }
+        },
+        "summary": "Guarded PARAM_SET with readback",
+        "tags": [
+          "params"
+        ]
+      }
+    },
+    "/api/params/{name}": {
+      "put": {
+        "operationId": "params_put_api_params__name__put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "title": "Name",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ParamValueRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "description": "Invalid name or value, or the value is out of range"
+          },
+          "403": {
+            "description": "The parameter is protected and cannot be written from the console"
+          },
+          "404": {
+            "description": "The parameter has not been read from the vehicle"
+          },
+          "409": {
+            "description": "The vehicle is ARMED: parameter writes are locked"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          },
+          "502": {
+            "description": "The readback does not match the written value"
+          },
+          "504": {
+            "description": "The vehicle did not answer"
+          }
+        },
+        "summary": "Guarded PARAM_SET with readback",
+        "tags": [
+          "params"
+        ]
+      }
+    },
+    "/api/state": {
+      "get": {
+        "operationId": "state_api_state_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StateSnapshot"
+                }
+              }
+            },
+            "description": "Latest snapshot"
+          }
+        },
+        "summary": "Latest telemetry snapshot (same object as the WebSocket state)",
+        "tags": [
+          "status"
+        ]
+      }
+    },
+    "/api/summary": {
+      "get": {
+        "operationId": "summary_api_summary_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Post-flight summary card",
+        "tags": [
+          "status"
+        ]
+      }
+    },
+    "/api/tiles/prefetch": {
+      "post": {
+        "operationId": "tile_prefetch_api_tiles_prefetch_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TilePrefetchRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "description": "Invalid box, zoom range or upstream template, or too many tiles"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Fill the offline tile cache for a bounding box",
+        "tags": [
+          "tiles"
+        ]
+      }
+    },
+    "/api/tiles/status": {
+      "get": {
+        "operationId": "tile_status_api_tiles_status_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Offline tile cache size",
+        "tags": [
+          "tiles"
+        ]
+      }
+    },
+    "/api/tiles/{z}/{x}/{y}": {
+      "get": {
+        "operationId": "tile_api_tiles__z___x___y__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "z",
+            "required": true,
+            "schema": {
+              "title": "Z",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "path",
+            "name": "x",
+            "required": true,
+            "schema": {
+              "title": "X",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "path",
+            "name": "y",
+            "required": true,
+            "schema": {
+              "title": "Y",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "image/jpeg": {},
+              "image/png": {},
+              "image/svg+xml": {},
+              "image/webp": {}
+            },
+            "description": "A 256 px tile. X-Tile-Source says cache or generated"
+          },
+          "400": {
+            "description": "Malformed tile address"
+          },
+          "404": {
+            "description": "The tile does not exist, or .png was asked and no raster tile is cached"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Map tile: cached raster, else a generated tactical tile (y may end in .svg or .png)",
+        "tags": [
+          "tiles"
+        ]
+      }
+    },
+    "/video.mjpg": {
+      "get": {
+        "operationId": "video_video_mjpg_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "frames",
+            "required": false,
+            "schema": {
+              "default": 0,
+              "title": "Frames",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "fps",
+            "required": false,
+            "schema": {
+              "default": 15.0,
+              "title": "Fps",
+              "type": "number"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "MJPEG camera stream",
+        "tags": [
+          "video"
+        ]
+      }
+    }
+  },
+  "x-websocket": {
+    "client_to_server": {
+      "command": {
+        "properties": {
+          "cmd": {
+            "description": "A command name from GET /api/commands",
+            "type": "string"
+          },
+          "id": {
+            "description": "Any JSON value, echoed in the ack"
+          },
+          "params": {
+            "description": "Command parameters",
+            "type": "object"
+          }
+        },
+        "required": [
+          "cmd"
+        ],
+        "type": "object"
+      },
+      "ping": {
+        "properties": {
+          "id": {},
+          "type": {
+            "const": "ping"
+          }
+        },
+        "required": [
+          "type"
+        ],
+        "type": "object"
+      }
+    },
+    "description": "One socket per console. The server pushes a state message at up to 10 Hz, only when the control loop has produced a new snapshot. The client sends commands and pings and gets one ack or pong per message, matched by id.",
+    "path": "/ws",
+    "server_to_client": {
+      "ack": {
+        "properties": {
+          "cmd": {
+            "type": "string"
+          },
+          "id": {
+            "description": "The id of the command message, null when it had none"
+          },
+          "result": {
+            "additionalProperties": true,
+            "description": "Command result. Refusals carry ok false and a message, some also a code",
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              },
+              "ok": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "ok",
+              "message"
+            ],
+            "type": "object"
+          },
+          "type": {
+            "const": "ack"
+          }
+        },
+        "required": [
+          "type",
+          "id",
+          "result"
+        ],
+        "type": "object"
+      },
+      "pong": {
+        "properties": {
+          "id": {},
+          "type": {
+            "const": "pong"
+          }
+        },
+        "required": [
+          "type",
+          "id"
+        ],
+        "type": "object"
+      },
+      "state": {
+        "properties": {
+          "data": {
+            "$ref": "#/components/schemas/StateSnapshot"
+          },
+          "type": {
+            "const": "state"
+          }
+        },
+        "required": [
+          "type",
+          "data"
+        ],
+        "type": "object"
+      }
+    }
+  }
+}

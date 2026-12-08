@@ -10,6 +10,11 @@
     x500-console --connect tcp:127.0.0.1:5760 --sitl
         ArduCopter SITL. Renders the synthetic camera from the simulator
         ground truth and enables the simulation-only commands.
+
+Ground station options: --battery picks the battery profile, --tile-cache and
+--tile-upstream configure the offline map, --sessions-root, --logs-dir and
+--binlog configure the LOGS tab, and --demo-log writes a synthetic flight
+session so the LOGS tab has something to show on the bench.
 """
 
 from __future__ import annotations
@@ -22,7 +27,9 @@ from pathlib import Path
 from typing import Callable, Sequence
 
 from . import __version__
-from .config import SafetyConfig, StackConfig
+from .battery_profiles import ALIASES, PROFILES, get_profile
+from .config import StackConfig
+from .console.options import ConsoleOptions
 from .mavlink_client import LinkError, MavlinkClient
 from .orchestrator import Orchestrator
 from .perception.camera import (
@@ -51,8 +58,19 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--detector", choices=("auto", "opencv", "hailo"), default="auto")
     parser.add_argument("--hef", metavar="PATH", help="Hailo HEF model for the hazard detector")
     parser.add_argument("--hef-format", choices=("nms", "mask"), default="nms", help="HEF output layout")
-    parser.add_argument("--battery", choices=("lipo", "liion"), default="lipo", help="4S pack chemistry for the voltage thresholds")
+    parser.add_argument(
+        "--battery",
+        choices=tuple(sorted(ALIASES)) + tuple(sorted(PROFILES)),
+        default="lipo",
+        help="4S battery profile for the voltage thresholds and the mission time estimates",
+    )
     parser.add_argument("--session-dir", metavar="DIR", help="where to write events, summaries and orbit frames")
+    parser.add_argument("--sessions-root", metavar="DIR", help="folder of recorded sessions shown in the LOGS tab (default: next to the session)")
+    parser.add_argument("--logs-dir", metavar="DIR", action="append", default=[], help="folder with DataFlash .bin logs for the LOGS tab (repeatable)")
+    parser.add_argument("--binlog", metavar="PATH", help="binlog-rs command line tool for DataFlash logs (default: X500_BINLOG_RS, then PATH)")
+    parser.add_argument("--demo-log", action="store_true", help="write a synthetic flight session into the sessions folder at startup")
+    parser.add_argument("--tile-cache", metavar="DIR", help="offline map tile cache (default: X500_TILE_CACHE, then the user cache folder)")
+    parser.add_argument("--tile-upstream", metavar="TEMPLATE", help="tile URL template with {z}/{x}/{y} for prefetching; without it no tile is ever fetched")
     parser.add_argument("--connect-timeout", type=float, default=30.0, help="seconds to wait for the autopilot heartbeat")
     parser.add_argument("--no-auto-takeoff", action="store_true", help="demo only: leave the bench vehicle on the ground")
     parser.add_argument("--tls-cert", metavar="PEM", help="serve HTTPS with this certificate (enables the service worker on an iPad)")
@@ -67,7 +85,7 @@ def default_session_dir() -> Path:
 
 
 def stack_config(args: argparse.Namespace) -> StackConfig:
-    safety = SafetyConfig.liion_4s() if args.battery == "liion" else SafetyConfig()
+    safety = get_profile(args.battery).safety_config()
     simulated = bool(args.demo_sim or args.sitl)
     return StackConfig(
         safety=safety,
@@ -75,6 +93,16 @@ def stack_config(args: argparse.Namespace) -> StackConfig:
         # In SITL the autopilot's simulated rangefinder cannot see obstacles
         # that only exist in the companion-side scene.
         range_profile_overlay=bool(args.sitl and not args.demo_sim),
+    )
+
+
+def console_options(args: argparse.Namespace) -> ConsoleOptions:
+    return ConsoleOptions(
+        tile_cache_dir=Path(args.tile_cache) if args.tile_cache else None,
+        tile_upstream=args.tile_upstream or None,
+        sessions_root=Path(args.sessions_root) if args.sessions_root else None,
+        logs_dirs=tuple(Path(folder) for folder in args.logs_dir),
+        binlog_path=args.binlog or None,
     )
 
 
@@ -150,6 +178,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     from .console.server import create_app
 
     orch, cleanup, note = build_stack(args)
+    options = console_options(args)
+    if args.demo_log:
+        from .flightlog import write_demo_session
+
+        demo = write_demo_session(options.resolved_sessions_root(orch.session_dir))
+        print("demo flight log: %s" % demo)
     orch.start()
     if args.demo_sim and not args.no_auto_takeoff:
         orch.submit("takeoff")
@@ -160,7 +194,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     sys.stdout.flush()
     try:
         uvicorn.run(
-            create_app(orch),
+            create_app(orch, options=options),
             host=args.host,
             port=args.port,
             log_level=args.log_level,
