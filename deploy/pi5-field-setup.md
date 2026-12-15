@@ -212,3 +212,59 @@ area, with the pilot holding the transmitter:
 
 The pilot's mode switch always wins. The companion never changes the flight
 mode back to GUIDED by itself.
+
+## 10. Latency bench with mavguard-rs
+
+`x500-latency --mode bench` times the path from an OV9281 frame through the
+Hailo-8 and mavguard-rs to the Pixhawk 6C and back. It has not been run on
+this hardware yet. The first run on the airframe produces the first measured
+numbers.
+
+Conditions: vehicle on the bench, **disarmed, propellers off**, autopilot
+powered. The harness refuses to start when the autopilot reports armed and
+stops if it becomes armed.
+
+mavguard-rs has to own the TELEM2 UART for this run, so the router and the
+autonomy service are stopped first. The service also holds the camera.
+
+```
+sudo systemctl stop x500-autonomy mavlink-router
+
+# mavguard-rs with its shipped configuration: /dev/ttyAMA0 at 921600 on the
+# autopilot side, tcp-listen on 127.0.0.1 port 5770 for companions
+mavguard --config config/x500_v2.toml --check
+sudo mavguard --config config/x500_v2.toml &
+
+cd /opt/x500-autonomy-stack
+.venv/bin/x500-latency selftest
+.venv/bin/x500-latency --mode bench --hef /path/to/model.hef --frames 1000 --json --out bench-latency.json
+```
+
+Any HEF with an NMS output works for timing (`--hef-format mask` for a
+segmentation network). No hazard model has been trained for this stack, so
+the detections of a stock model mean nothing here. Only the stage times do.
+
+Read the result before trusting it:
+
+- `provenance.measured_on_hardware` must be `true`, and `provenance.host.board`
+  should name the Raspberry Pi 5.
+- `decisions.guard_states` shows the mavguard-rs supervisor state during the
+  run. Disarmed on the bench it is expected to be `YIELDED_TO_PILOT` or
+  `AWAITING_VEHICLE`, in which the guard holds setpoints back and still
+  forwards the read-only probe that `t_mavguard_rtt` is measured with.
+- `dropped_frames` and the exit status: 3 means a device is missing, 4 means
+  the guard or the autopilot did not answer, 5 means the autopilot was armed.
+
+To check one stage at a time, replace the others with stand-ins. The report
+then says "Partial bench run" and never claims a hardware measurement:
+
+```
+.venv/bin/x500-latency --mode bench --camera synthetic --detector opencv --frames 200   # guard link only
+```
+
+Afterwards stop mavguard-rs and start the services again:
+
+```
+sudo pkill mavguard
+sudo systemctl start mavlink-router x500-autonomy
+```

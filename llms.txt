@@ -15,6 +15,10 @@ License: [MIT](LICENSE)
 - Vehicle connection: `x500-console --connect udpin:127.0.0.1:14551 --camera auto --detector auto`
 - Unit and API: `pytest`
 - Bench server smoke tests: `pytest tests/smoke -m smoke`
+- Latency harness, deterministic offline run: `x500-latency --mode offline --json`
+- Latency harness self test: `x500-latency selftest --json`
+- Latency harness on the Raspberry Pi 5 (disarmed, propellers off, mavguard-rs running):
+  `x500-latency --mode bench --hef /path/to/model.hef --frames 1000 --json --out bench-latency.json`
 
 ## Console contract
 
@@ -34,6 +38,8 @@ Under [`src/x500_companion/`](src/x500_companion/):
 - `orchestrator.py`, `recorder.py`: control loop and session recording.
 - `tiles.py`, `flightlog.py`: offline tiles and flight log reports.
 - `console/`, `sim/`, `cli.py`: web server and offline UI, bench simulation and CLI.
+- `pipeline/`: `x500-latency`, the camera to detector to policy to mavguard-rs loop with
+  per-stage latency histograms (p50, p95, p99, max), dropped-frame counts and semantic exit codes.
 
 - [params/](params/): airframe, SITL and battery parameter overlays.
 - [deploy/](deploy/): companion setup and service configuration.
@@ -45,7 +51,11 @@ Under [`src/x500_companion/`](src/x500_companion/):
 
 - 10/10 live ArduCopter V4.8.0-dev SITL tests passed in the recorded run.
   See [SITL verification summary](docs/sitl-verification-summary.json).
-- 1,253 unit and smoke tests passed, with one skip for the optional binlog-rs tool.
+- 1,381 unit and smoke tests passed, with one skip for the optional binlog-rs tool.
+- Latency harness: offline mode is deterministic and its latencies come from a seeded
+  model, not from hardware. Bench mode was checked for protocol agreement against a real
+  mavguard-rs process on a development PC with a stand-in autopilot. It has not run on the
+  Raspberry Pi 5, and no hardware latency has been measured.
 - Physical verification is pending for flight on the X500 V2, the Raspberry
   Pi 5 with OV9281 and Hailo-8, and a field run on a physical iPad. The four
   console screenshots were rendered at iPad landscape size in Chromium.

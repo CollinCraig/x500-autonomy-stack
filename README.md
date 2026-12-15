@@ -60,6 +60,8 @@ on an iPad.*
 | `PiCameraOV9281Source` (picamera2) | Hardware adapter, not yet run on the Pi 5 |
 | `HailoDetectorAdapter` (HailoRT) | Decoders unit tested on synthetic tensors, device path not yet run on a Hailo-8 |
 | Parameter overlay, mavlink-router and systemd files, Pi 5 setup guide | Written for the airframe, not yet executed on it |
+| Latency harness `x500-latency --mode offline` | Verified by the unit suite and CI. Deterministic on a virtual clock: its latencies come from a seeded model and are not measurements |
+| Latency harness `x500-latency --mode bench` (OV9281, Hailo-8, mavguard-rs, Pixhawk 6C) | Protocol checked against a real mavguard-rs process on a development PC with a stand-in autopilot. Not yet run on the Pi 5. No hardware latency has been measured |
 | Flight on the X500 V2 | Not flown |
 
 Nothing in this repository has flown on the real airframe yet. See
@@ -323,6 +325,150 @@ a service worker in a secure context, so the offline shell cache needs HTTPS
 (`--tls-cert`, `--tls-key`). Over plain HTTP the console still runs full
 screen and loads everything from the Pi.
 
+## Vision-to-safety latency harness
+
+`x500-latency` runs the path from a camera frame to a guarded MAVLink decision
+as one loop and times every stage of it:
+
+```
+frame source  ->  detector  ->  target policy  ->  guard boundary  ->  decision
+ t_capture        t_infer       t_policy           t_mavguard_rtt
+                  |------------------ t_process ----------------|
+|------------------------------ t_total ------------------------|
+```
+
+| Stage | Bench mode on the Pi 5 | Offline mode |
+| --- | --- | --- |
+| Frame source | `PiCameraOV9281Source` (picamera2) | Seeded synthetic frames, or a replay of recorded frames (`--replay`) |
+| Detector | `HailoDetectorAdapter` (HailoRT) | Threshold detector for the synthetic frames, recorded detections (`--detections`) or the OpenCV detector |
+| Target policy | Best clear patch to a body-frame velocity setpoint, or a hold | The same code |
+| Guard boundary | [mavguard-rs](https://github.com/CollinCraig/mavguard-rs) on `tcp:127.0.0.1:5770` with the Pixhawk 6C behind it | An in-process model with the same speed limits. It is not the Rust policy |
+| Clock | Monotonic clock of the Pi | Virtual clock driven by a seeded latency model |
+
+**The offline numbers are not measurements.** Offline mode exists so that CI
+can check the pipeline logic and the instrumentation arithmetic bit for bit.
+Its stage latencies are draws from a placeholder model in
+[`pipeline/clock.py`](src/x500_companion/pipeline/clock.py). They say nothing
+about the Raspberry Pi 5, the Hailo-8, mavguard-rs or the Pixhawk 6C. Bench
+mode has not been run on the hardware yet, so this repository contains no
+hardware latency figure. Every report carries a `provenance` block, and its
+`measured_on_hardware` field is true only when the host is a Raspberry Pi, the
+frame source was the OV9281 through picamera2, the detector was the Hailo-8
+through HailoRT and the guard link saw a mavguard-rs heartbeat with an
+autopilot behind it.
+
+### Commands
+
+```
+x500-latency selftest                 # known-answer checks of the harness, no hardware
+x500-latency --mode offline           # deterministic run, the same numbers on every machine
+x500-latency --mode offline --json    # the same report as one JSON document
+```
+
+Live run on the Raspberry Pi 5, vehicle on the bench, disarmed, propellers off:
+
+```
+x500-latency --mode bench --hef /path/to/model.hef --frames 1000 --json --out bench-latency.json
+```
+
+Before that command: mavguard-rs must be running and own the TELEM2 UART
+(stop `mavlink-router` and the `x500-autonomy` service first, see
+[`deploy/pi5-field-setup.md`](deploy/pi5-field-setup.md) section 10). Bench
+mode never falls back to a stand-in by itself. A missing camera, HailoRT,
+HEF, guard or autopilot ends the run with its own exit status.
+
+| Exit status | Meaning |
+| --- | --- |
+| 0 | Run complete, every check passed |
+| 1 | A check failed: a `--budget STAGE=MS` p99 limit, `--max-dropped N`, or a selftest check |
+| 2 | Usage error |
+| 3 | Hardware unavailable: camera, HailoRT, Hailo device or HEF |
+| 4 | Guard unavailable: no link, no autopilot heartbeat, or no mavguard heartbeat |
+| 5 | Safety refusal: the autopilot reports armed |
+| 6 | Run incomplete: the source stalled, the run was interrupted, or no frame was processed |
+
+Useful options: `--fps`, `--frames`, `--duration`, `--seed`, `--histograms`
+(text histograms per stage), `--budget total=50 --budget mavguard_rtt=5` and
+`--max-dropped 0` to turn the run into a pass or fail gate, `--probe-only` to
+send no setpoints in bench mode, and `--camera synthetic --detector opencv`
+for a partial bench that exercises only the guard link. A partial bench is
+labelled as one and never sets `measured_on_hardware`.
+
+### What is measured
+
+- **Per stage:** count, minimum, mean, p50, p95, p99 and maximum in
+  milliseconds, plus a histogram with fixed bucket edges from 0.05 ms to 1 s.
+  Percentiles use the nearest-rank method on the stored samples, so a
+  reported p99 is a latency that was observed.
+- **`t_capture`** includes waiting for the next sensor frame, so at a steady
+  frame rate `t_total` approaches a multiple of the frame period.
+  **`t_process`** is the work after the frame is in hand.
+- **`t_mavguard_rtt`** in bench mode is a real round trip. After each
+  setpoint the harness sends a read-only probe, `MAV_CMD_REQUEST_MESSAGE`,
+  which mavguard-rs forwards to the autopilot in every supervisor state, and
+  stops the clock on the `COMMAND_ACK`: companion, guard, serial link,
+  autopilot and back.
+- **Dropped frames** in four separate counts: frames the camera produced
+  while the pipeline was busy (from sequence numbers offline, estimated from
+  frame timestamps with picamera2), reads that returned no frame, guard round
+  trips that timed out, and cycles whose `t_process` exceeded one frame
+  period.
+
+What the wire cannot show: mavguard-rs does not acknowledge setpoints. Its
+verdict on each setpoint goes to its audit ring, not back to the sender. The
+bench report therefore gives the probe result and the supervisor state from
+the guard's heartbeat (`ACTIVE`, `YIELDED_TO_PILOT` and so on), and does not
+claim a per-setpoint verdict. With the vehicle disarmed on the bench the guard
+is expected to hold the setpoints back, which is the point of running it
+there.
+
+Bench mode refuses to start when the autopilot heartbeat shows the armed flag
+and stops at once if it appears during the run.
+
+### Example offline output
+
+This is the text report of
+`x500-latency --mode offline --fps 90 --guard-timeout-every 50`. The frame
+rate is set high and every 50th guard reply is dropped on purpose so that the
+drop counters and the tail of the histograms have something to show. The
+numbers come from the seeded model and are the same on every machine.
+
+```
+x500-latency 2.0.0  mode=offline  clock=virtual
+
+SYNTHETIC LATENCY MODEL, NOT A HARDWARE MEASUREMENT
+Offline run on a virtual clock. Every latency is a draw from a seeded synthetic model. Not a measurement of the Raspberry Pi 5, the Hailo-8, mavguard-rs or the Pixhawk 6C.
+
+  frame_source  synthetic  stand-in
+  detector      mock       stand-in
+  guard         model      stand-in
+
+frames   processed 300 of 300 (frame_count_reached)
+dropped  total 246: capture gaps 240 (sequence), empty reads 0, guard timeouts 6
+         deadline misses 42 (t_process longer than one frame period)
+actions  hold 34, track 266
+verdicts allow 294, timeout 6
+guard    ACTIVE 300
+
+latency in milliseconds
+stage               count        min       mean        p50        p95        p99        max
+-------------------------------------------------------------------------------------------
+t_capture             300      0.467      5.209      1.591     11.535     11.621     11.668
+t_infer               300      8.015      9.252      9.033      9.936     21.211     21.964
+t_policy              300      0.150      0.174      0.175      0.196      0.199      0.200
+t_mavguard_rtt        294      0.903      1.262      1.177      1.483      7.072      7.329
+t_process             300      9.179     15.663     10.428     11.375    271.384    272.122
+t_total               300      9.795     20.872     12.297     22.536    272.843    282.713
+
+status ok (exit 0)
+```
+
+The JSON report (`--json`, schema `x500.pipeline.latency/1`) holds the same
+statistics with the histogram buckets, the `provenance` block, the run
+configuration, the decision counts, the checks, the first five frames with
+their stage times in nanoseconds, and two SHA-256 digests (decisions and, on
+the virtual clock, timing) that make two runs comparable at a glance.
+
 ## Quickstart
 
 Requires Python 3.10 or later.
@@ -363,6 +509,8 @@ Options of the ground station:
 ```
 pytest                                     # unit and API suite
 pytest tests/smoke -m smoke                # starts the real console server process
+x500-latency selftest                      # known-answer checks of the latency harness
+x500-latency --mode offline                # deterministic pipeline run, synthetic latencies
 python scripts/audit_repo.py               # publication audit
 python scripts/export_api_schema.py --check    # docs/ipad-api-schema.json matches the code
 python scripts/make_battery_params.py --check  # params/battery_*.param match the profiles
@@ -659,9 +807,9 @@ What these SITL results do not show:
   a local TCP link with no retries needed. Retries, timeouts and a mission
   start that the autopilot accepts late are covered by unit tests only.
 
-### Unit and API suite: 1239 tests passed, 1 skipped
+### Unit and API suite: 1367 tests passed, 1 skipped
 
-`pytest` runs 1240 tests. 1239 passed. The one skipped test compares the
+`pytest` runs 1368 tests. 1367 passed. The one skipped test compares the
 binlog-rs adapter with the built-in DataFlash reader and needs the real
 binlog-rs tool, which was not installed on the test host. The suite covers
 the first release (geometry, telemetry parsing, the MAVLink client against an
@@ -674,7 +822,9 @@ time and battery estimates, GoTo, the parameter inspector and its write
 guard, battery profiles, RC decoding, the preflight checklist, map tiles and
 the tile cache, flight log reports, every new API route with its error codes,
 the API schema file, and the structure of the console pages (every asset
-local, no external address, element ids that the scripts use).
+local, no external address, element ids that the scripts use). 128 of the
+tests cover the latency harness, described under
+[Latency harness](#latency-harness) below.
 
 Scenarios run on the kinematic bench vehicle with a stepped clock. They test
 the logic. They are not evidence of flight behaviour.
@@ -687,13 +837,48 @@ and takeoff, the parameter lock while armed, a GoTo inside the fence and a
 rejection outside it, a mission started and aborted with HOLD, the WebSocket
 state, and the session files staying in the session folder.
 
-Unit and smoke suites together: 1253 passed, 1 skipped, in 544 s.
+Unit and smoke suites together: 1381 passed, 1 skipped, in 437 s.
 
 The four screenshots in this file come from one run of
 `scripts/capture_screenshots.cjs` against the bench vehicle. That run drove
 the pages through their script hooks (survey grid, validation, upload,
 mission start, parameter table, log report) with no script error, and the
 images were inspected by eye.
+
+### Latency harness
+
+What has been checked, and on what:
+
+- **Unit suite (128 tests, included in the count above).** The clocks and the
+  seeded latency model, nearest-rank percentiles and histogram bucket edges
+  against hand-worked values, the synthetic and replay frame sources, the
+  stand-in detectors, the target policy geometry, the guard model, the
+  pipeline loop (sample accounting, the four drop counters, stop reasons),
+  the report and its provenance rules, the command line with every exit
+  status, and the selftest. A known-answer test pins the SHA-256 digests of a
+  120 frame reference run. The pinned values were reproduced on Linux with
+  Python 3.10 and on Windows with Python 3.12.
+- **Guard link against a protocol double.** 17 of those tests exercise the
+  guard link and bench mode, nearly all of them over a real TCP socket
+  against a small server that speaks MAVLink 2 like mavguard-rs with an
+  autopilot behind it: heartbeats, the probe and its `COMMAND_ACK`, lost and
+  late replies, the armed refusal and a dropped connection. One of them
+  drives picamera2 and HailoRT stub modules to check the call sequence and
+  the report labels. The double and the stubs are not devices.
+- **Guard link against real mavguard-rs, on a development PC.**
+  `tests/integration` holds one opt-in test (`MAVGUARD_BIN=/path/to/mavguard
+  pytest tests/integration -m mavguard`). It starts a real mavguard-rs
+  process whose flight controller endpoint is the autopilot double, and runs
+  `x500-latency --mode bench` through it with the stand-in camera and
+  detector. It passed against mavguard-rs commit `69b74f6` built on the
+  development PC: 100 of 100 probes forwarded and acknowledged, the guard
+  heartbeat decoded as `YIELDED_TO_PILOT`, and none of the 100 setpoints
+  reached the autopilot double. This confirms that the harness and the guard
+  agree on the protocol. It is not a latency measurement and its timings are
+  not recorded here: the host was a PC and the autopilot was a double.
+- **Not run:** bench mode on the Raspberry Pi 5 with the OV9281, the Hailo-8
+  and the Pixhawk 6C. No latency in this repository was measured on that
+  hardware.
 
 ### Not yet verified
 
@@ -703,6 +888,9 @@ images were inspected by eye.
   model has been trained or compiled for this stack.
 - The OpenCV detector on real downward imagery, and the 110 degree lens
   calibration that the ground projection needs.
+- `x500-latency --mode bench` on the Pi 5. Every stage latency of the real
+  pipeline (capture, Hailo-8 inference, policy, mavguard-rs round trip) is
+  still unmeasured.
 - `deploy/` files and the Pi 5 setup guide on the companion computer.
 - `params/x500_autonomy_ek3_src2.param` and the two battery overlays on the
   Pixhawk 6C.
@@ -750,11 +938,14 @@ src/x500_companion/
     tiles.py, flightlog.py             offline map tiles, session and DataFlash log reports
     console/                           FastAPI server, API models and schema, the offline PWA
     sim/                               synthetic world, MAVLink loopback, bench vehicle
+    pipeline/                          x500-latency: frame source, detector, policy, guard link,
+                                       per-stage latency histograms, offline and bench modes
     cli.py                             x500-console, python -m x500_companion
 params/                                ArduCopter overlay for the airframe, its SITL mirror, battery overlays
 deploy/                                mavlink-router, systemd unit, Pi 5 setup guide
 tests/unit/                            unit and API suite
 tests/smoke/                           real server process on the bench vehicle
+tests/integration/                     opt-in: latency harness through a real mavguard-rs binary
 tests/sitl/                            live ArduCopter SITL end-to-end suite
 docs/                                  SITL verification summary, API schema, console screenshots
 llms.txt                               project summary, quickstart, API and verification links

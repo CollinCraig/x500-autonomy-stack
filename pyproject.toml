@@ -24,6 +24,7 @@ dev = ["pytest>=8", "httpx>=0.27"]
 
 [project.scripts]
 x500-console = "x500_companion.cli:main"
+x500-latency = "x500_companion.pipeline.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
@@ -42,4 +43,5 @@ filterwarnings = [
 markers = [
     "sitl: live ArduCopter SITL integration test (needs ARDUPILOT_HOME)",
     "smoke: launches the real console server process",
+    "mavguard: runs the latency harness through a real mavguard-rs binary (needs MAVGUARD_BIN)",
 ]

@@ -33,6 +33,10 @@ jobs:
         run: pytest
       - name: Bench server smoke tests
         run: pytest tests/smoke -m smoke
+      - name: Latency harness self test and offline run
+        run: |
+          x500-latency selftest --json
+          x500-latency --mode offline --json
       - name: Check OpenAPI export
         run: python scripts/export_api_schema.py --check
       - name: Check battery overlays
