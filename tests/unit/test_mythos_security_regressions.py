@@ -19,6 +19,17 @@ fallback, operator mode requests retried against the pilot, a recorder fault
 that blocked the LAND fallback, stale positions trusted after rejected NaN
 updates, and an Origin check that ignored the scheme. Each one fails on
 8c34c58 and passes with the fix.
+
+The tests named test_astra2_* reproduce the five P1 findings of the second
+blind review (of e526afa): a camera that returns no frame (None, NullCamera)
+let the GPS-denied visual landing descend blind; a console GUIDED or LOITER
+cancelled a safety RTL or LAND; a delayed RTL report after an escalation to
+LAND was taken for a pilot override and dropped the LAND; the loop failsafe
+recorded LOOP_ERROR before it sent its mode command; and a guided takeoff
+ignored a safety RTL or LAND and an invalid or stale position. The
+reproductions fail on e526afa and pass with the fix; the positive controls
+(the pilot's transmitter still wins, the flow return leg still flies without
+the camera, the demo takeoff still waits for its position) pass on both.
 """
 
 from __future__ import annotations
@@ -34,6 +45,7 @@ import pytest
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
+from gcs_helpers import WireTap, armed_on_ground, ground_ready, latlon
 from helpers import events_of, make_state, new_stack
 from x500_companion import cli
 from x500_companion.cli import build_parser
@@ -43,6 +55,7 @@ from x500_companion.console.security import ConsoleSecurity
 from x500_companion.console.server import STATIC_DIR, create_app
 from x500_companion.orchestrator import MODE_CHANGE_GRACE_S, SAFETY_MODE_RESEND_S
 from x500_companion.param_inspector import ParamWriteRejected, check_write
+from x500_companion.perception.camera import NullCamera
 from x500_companion.safety import SafetyAction, SafetyEnvelope, Setpoint
 from x500_companion.sim.loopback import mavlink2
 from x500_companion.telemetry import MODE_NUMBERS, TelemetryStore
@@ -1017,3 +1030,457 @@ def test_astra_x5_1_server_trusts_no_forwarded_scheme_unless_configured():
     assert defaults["proxy_headers"] is False
     proxied = cli.uvicorn_options(build_parser().parse_args(["--demo-sim", "--forwarded-allow-ips", "127.0.0.1"]))
     assert proxied["proxy_headers"] is True and proxied["forwarded_allow_ips"] == "127.0.0.1"
+
+
+# Second Astra review (of e526afa) ------------------------------------------------
+
+
+def no_frames(monkeypatch, stack, source):
+    """The camera stops returning frames: no camera at all, or an unplugged CSI cable."""
+    if source == "null_camera":
+        monkeypatch.setattr(stack.orch, "camera", NullCamera(stack.config.camera))
+    else:
+        monkeypatch.setattr(stack.camera, "read", lambda: None)
+
+
+def safety_request(stack):
+    """The safety mode request the companion is following up, as the console shows it."""
+    return stack.orch.snapshot()["safety"]["mode_request"]
+
+
+def delayed_rtl(stack):
+    """The autopilot holds every RTL request back until release() (a slow or queued
+    link) and drops LAND requests while ctl["drop_land"] is set."""
+    held = []
+    ctl = {"drop_land": True, "hold_rtl": True}
+    real = stack.sim._rx_command_long
+
+    def rx(msg):
+        if int(msg.command) == mavlink2.MAV_CMD_DO_SET_MODE:
+            number = int(msg.param2)
+            if number == MODE_NUMBERS["RTL"] and ctl["hold_rtl"]:
+                held.append(msg)
+                return
+            if number == MODE_NUMBERS["LAND"] and ctl["drop_land"]:
+                return
+        real(msg)
+
+    def release():
+        ctl["hold_rtl"] = False
+        for msg in held:
+            real(msg)
+        held.clear()
+
+    stack.sim._rx_command_long = rx
+    return ctl, release
+
+
+def stop_position_stream(monkeypatch, stack, fault):
+    """LOCAL_POSITION_NED stops ("missing") or turns to NaN ("nonfinite"); the heartbeat goes on.
+
+    Returns a function that undoes it.
+    """
+    store = stack.client.telemetry
+    real_handle = store.handle
+
+    def corrupt(msg, now):
+        if msg.get_type() == "LOCAL_POSITION_NED":
+            if fault == "missing":
+                return msg.get_type()
+            msg.x, msg.y = NAN, NAN
+        return real_handle(msg, now)
+
+    monkeypatch.setattr(store, "handle", corrupt)
+    return lambda: monkeypatch.setattr(store, "handle", real_handle)
+
+
+def low_hover_with_safety_mode(stack, mode):
+    """A GUIDED hover at 0.8 m (low enough for a takeoff) with a safety RTL or LAND
+    pending that the autopilot does not act on."""
+    orch, sim = stack.orch, stack.sim
+    stack.airborne(0.0, 0.0, 0.8)
+    assert orch.command("hold")["ok"]
+    stack.run(1.0)
+    mode_filter(stack, ignore=(mode,))
+    if mode == "LAND":
+        sim.battery_voltage_override = 12.0
+    else:
+        sim.place_airborne(80.0, 0.0, 0.8)
+    assert stack.run(6.0, until=lambda: safety_request(stack) == mode)
+    assert sim.mode_name == "GUIDED" and sim.armed and orch.state.alt_rel_home_m <= 1.0
+
+
+# Finding 1 (P1, X5-2): a missing frame is a camera fault like an exception.
+
+
+@pytest.mark.parametrize("source", ["null_camera", "unplugged"])
+@pytest.mark.parametrize("phase", ["ACQUIRE_PAD", "CENTER", "DESCEND"])
+def test_astra2_x5_2_missing_frames_stop_the_gps_denied_visual_landing(stack, monkeypatch, phase, source):
+    gps_denied_until(stack, phase)
+    orch, sim = stack.orch, stack.sim
+    descents = len(events_of(stack, "NO_VISUAL_LOCK")) + len(events_of(stack, "TOUCHDOWN_HANDOFF"))
+    no_frames(monkeypatch, stack, source)
+    errors = run_like_control_loop(stack, 40.0, dt=0.1)
+    assert errors == []
+    # Stopped with HOLD after three missing frames, never flown on to a blind touchdown.
+    assert orch.active is None and orch.supervisor == "HOLD" and orch.fault_reason == "PERCEPTION_FAULT"
+    assert orch.gps_denied.state == "HOLD"
+    assert len(events_of(stack, "NO_VISUAL_LOCK")) + len(events_of(stack, "TOUCHDOWN_HANDOFF")) == descents
+    assert sim.armed and sim.mode_name == "GUIDED" and sim.altitude_m > 0.5
+    assert orch.missing_frames >= 3
+
+
+def test_astra2_x5_2_missing_frames_stop_the_slz_landing(stack, monkeypatch):
+    hovering(stack)
+    assert stack.orch.command("safe_land")["ok"]
+    stack.run(1.0)
+    assert stack.orch.active is not None and stack.orch.active.name == "slz_landing"
+    no_frames(monkeypatch, stack, "unplugged")
+    assert run_like_control_loop(stack, 2.0) == []
+    assert stack.orch.active is None and stack.orch.supervisor == "HOLD"
+    assert stack.orch.fault_reason == "PERCEPTION_FAULT"
+
+
+@pytest.mark.parametrize("source", ["null_camera", "unplugged"])
+def test_astra2_x5_2_missing_frames_do_not_stop_the_flow_return_leg(stack, monkeypatch, source):
+    # Positive control: the optical-flow return leg needs no camera.
+    gps_denied_until(stack, "RETURN")
+    no_frames(monkeypatch, stack, source)
+    assert run_like_control_loop(stack, 2.0, dt=0.1) == []
+    assert stack.orch.active is stack.orch.gps_denied and stack.orch.gps_denied.state == "RETURN"
+
+
+# Finding 2 (P1, X5-3): no console mode change cancels a safety RTL or LAND.
+
+
+@pytest.mark.parametrize("mode", ["GUIDED", "LOITER", "ALT_HOLD", "POSHOLD", "BRAKE"])
+def test_astra2_x5_3_console_mode_change_cannot_cancel_a_pending_safety_rtl(stack, mode):
+    hold_outside_fence(stack)
+    orch, sim = stack.orch, stack.sim
+    mode_filter(stack, ignore=("RTL",))  # the autopilot never acts on RTL
+    stack.run(0.5)
+    assert safety_request(stack) == "RTL"
+    result = orch.command("set_mode", mode=mode)
+    assert result["ok"] is False and "safety RTL" in result["message"]
+    stack.run(0.2)
+    assert safety_request(stack) == "RTL" and sim.mode_name == "GUIDED"
+    # The geofence RTL keeps its LAND fallback.
+    assert stack.run(8.0, until=lambda: sim.mode_name == "LAND")
+    assert events_of(stack, "SAFETY_MODE_FALLBACK")
+
+
+def test_astra2_x5_3_console_loiter_over_http_cannot_cancel_a_pending_safety_rtl(stack, tmp_path):
+    hold_outside_fence(stack)
+    sim = stack.sim
+    mode_filter(stack, ignore=("RTL",))
+    stack.run(0.5)
+    assert safety_request(stack) == "RTL"
+    with authed_client(console_app(stack, tmp_path)) as client:
+        response = client.post("/api/command/set_mode", json={"mode": "LOITER"}, headers={"Origin": LOCAL})
+    assert response.status_code == 200 and response.json()["ok"] is False
+    assert stack.run(8.0, until=lambda: sim.mode_name == "LAND")
+    assert sim.mode_name == "LAND" and events_of(stack, "SAFETY_MODE_FALLBACK")
+
+
+@pytest.mark.parametrize("mode", ["GUIDED", "LOITER"])
+def test_astra2_x5_3_console_mode_change_cannot_cancel_a_pending_safety_land(stack, mode):
+    hovering(stack)
+    orch, sim = stack.orch, stack.sim
+    assert orch.command("hold")["ok"]
+    switches = mode_filter(stack, ignore=("LAND",))  # LAND frames lost for now
+    sim.battery_voltage_override = 12.0
+    assert stack.run(5.0, until=lambda: safety_request(stack) == "LAND")
+    result = orch.command("set_mode", mode=mode)
+    assert result["ok"] is False and "safety LAND" in result["message"]
+    stack.run(1.0)
+    assert safety_request(stack) == "LAND" and sim.mode_name == "GUIDED"
+    switches["ignore"].clear()
+    assert stack.run(3.0, until=lambda: sim.mode_name == "LAND")
+
+
+@pytest.mark.parametrize("mode", ["GUIDED", "LOITER"])
+def test_astra2_x5_3_console_mode_change_cannot_end_a_confirmed_safety_rtl(stack, mode):
+    hold_outside_fence(stack)
+    orch, sim = stack.orch, stack.sim
+    assert stack.run(3.0, until=lambda: sim.mode_name == "RTL")
+    stack.run(1.5)
+    assert safety_request(stack) == ""  # reported: the follow-up ended, the RTL stays in force
+    result = orch.command("set_mode", mode=mode)
+    assert result["ok"] is False and "safety RTL" in result["message"]
+    stack.run(2.0)
+    assert sim.mode_name in ("RTL", "LAND")
+
+
+def test_astra2_x5_3_the_transmitter_switch_still_cancels_a_safety_rtl(stack):
+    # Positive control: the pilot outranks the envelope. A mode the vehicle
+    # reports without a companion request is the pilot's, and it wins.
+    hold_outside_fence(stack)
+    orch, sim = stack.orch, stack.sim
+    mode_filter(stack, ignore=("RTL",))
+    stack.run(0.5)
+    assert safety_request(stack) == "RTL"
+    sim.set_mode_name("LOITER")
+    stack.run(5.0)
+    assert sim.mode_name == "LOITER" and orch.autonomy_state == "YIELDED_TO_PILOT"
+    assert safety_request(stack) == "" and events_of(stack, "SAFETY_MODE_OVERRIDDEN")
+    assert not events_of(stack, "SAFETY_MODE_FALLBACK")
+
+
+# Finding 3 (P1, X5-3): a delayed RTL report never cancels the LAND that replaced it.
+
+
+@pytest.mark.parametrize("escalation", ["operator_land", "rtl_fallback"])
+def test_astra2_x5_3_delayed_rtl_report_keeps_the_escalated_land(stack, escalation):
+    hold_outside_fence(stack)
+    orch, sim = stack.orch, stack.sim
+    ctl, release = delayed_rtl(stack)
+    stack.run(0.5)
+    assert safety_request(stack) == "RTL"
+    if escalation == "operator_land":
+        assert orch.command("set_mode", mode="LAND")["ok"]
+        stack.run(0.3)
+    else:
+        assert stack.run(5.0, until=lambda: safety_request(stack) == "LAND")
+        assert events_of(stack, "SAFETY_MODE_FALLBACK")
+    assert safety_request(stack) == "LAND" and sim.mode_name == "GUIDED"
+    # The RTL sent before LAND reaches the autopilot only now.
+    release()
+    assert stack.run(2.0, until=lambda: orch.state.mode == "RTL")
+    stack.run(1.5)
+    assert sim.mode_name == "RTL"
+    assert not events_of(stack, "SAFETY_MODE_OVERRIDDEN"), "the late RTL was taken for the pilot"
+    assert safety_request(stack) == "LAND", "the LAND retries stopped"
+    ctl["drop_land"] = False
+    assert stack.run(3.0, until=lambda: sim.mode_name == "LAND")
+    stack.run(1.5)
+    assert sim.mode_name == "LAND" and safety_request(stack) == ""
+
+
+def test_astra2_x5_3_delayed_rtl_after_the_land_was_confirmed_is_not_the_pilot(stack):
+    hold_outside_fence(stack)
+    orch, sim = stack.orch, stack.sim
+    ctl, release = delayed_rtl(stack)
+    ctl["drop_land"] = False
+    stack.run(0.5)
+    assert safety_request(stack) == "RTL"
+    assert orch.command("set_mode", mode="LAND")["ok"]
+    assert stack.run(2.0, until=lambda: orch.state.mode == "LAND")
+    stack.run(0.1)
+    assert safety_request(stack) == ""  # LAND confirmed and latched
+    # A reordered link delivers the RTL after the LAND.
+    release()
+    assert stack.run(2.0, until=lambda: orch.state.mode == "RTL")
+    assert stack.run(3.0, until=lambda: sim.mode_name == "LAND"), "the late RTL ended the safety LAND"
+    assert not events_of(stack, "SAFETY_MODE_OVERRIDDEN")
+
+
+def test_astra2_x5_3_the_transmitter_still_cancels_an_escalated_land(stack):
+    # Positive control: tolerating the earlier RTL is not a blanket. LOITER
+    # was never requested by the companion, so it is the pilot's.
+    hold_outside_fence(stack)
+    orch, sim = stack.orch, stack.sim
+    delayed_rtl(stack)
+    stack.run(0.5)
+    assert orch.command("set_mode", mode="LAND")["ok"]
+    stack.run(0.3)
+    assert safety_request(stack) == "LAND"
+    sim.set_mode_name("LOITER")
+    stack.run(3.0)
+    assert sim.mode_name == "LOITER" and safety_request(stack) == ""
+    assert events_of(stack, "SAFETY_MODE_OVERRIDDEN")
+
+
+def test_astra2_x5_3_a_late_rtl_long_after_its_request_is_the_pilots(stack):
+    # Positive control: a delayed command is bounded by the mode change grace.
+    # An RTL reported long after the companion last sent one, while LAND is
+    # in force, is the pilot's choice and ends the safety LAND.
+    hold_outside_fence(stack)
+    orch, sim = stack.orch, stack.sim
+    ctl, _ = delayed_rtl(stack)
+    ctl["drop_land"] = False
+    stack.run(0.5)
+    assert orch.command("set_mode", mode="LAND")["ok"]
+    assert stack.run(2.0, until=lambda: orch.state.mode == "LAND")
+    stack.run(MODE_CHANGE_GRACE_S + 1.0)
+    sim.set_mode_name("RTL")
+    stack.run(3.0)
+    assert sim.mode_name == "RTL" and safety_request(stack) == ""
+
+
+# Finding 4 (P1, X5-3): the loop failsafe commands before it records anything.
+
+
+def test_astra2_x5_3_loop_failsafe_sends_its_mode_before_recording(stack, monkeypatch):
+    hovering(stack)
+    orch, sim = stack.orch, stack.sim
+    assert orch.command("hold")["ok"]
+    stack.run(0.5)
+    mode_filter(stack, deny=("RTL",))  # the failsafe RTL is refused: LAND follows on a later failed tick
+    journal = []
+    real_set_mode = stack.client.set_mode
+    real_event = orch.recorder.event
+
+    def set_mode(name):
+        journal.append(("mode", name))
+        real_set_mode(name)
+
+    def event(now, kind, message, data=None):
+        journal.append(("record", kind))
+        return real_event(now, kind, message, data)
+
+    def broken_evaluate(*args, **kwargs):
+        journal.append(("tick failed",))
+        raise RuntimeError("envelope bug")
+
+    monkeypatch.setattr(stack.client, "set_mode", set_mode)
+    monkeypatch.setattr(orch.recorder, "event", event)
+    monkeypatch.setattr(orch.safety, "evaluate", broken_evaluate)
+    orch.pre_tick_hooks.append(lambda now: journal.append(("tick",)))
+    errors = run_like_real_loop(stack, 8.0)
+    assert errors and sim.mode_name == "LAND" and orch.supervisor == "FAULT"
+    # What the loop did between each failed tick and the next tick: _on_loop_error.
+    handlers, current = [], None
+    for entry in journal:
+        if entry == ("tick failed",):
+            current = []
+            handlers.append(current)
+        elif entry == ("tick",):
+            current = None
+        elif current is not None:
+            current.append(entry)
+    commanded = [h for h in handlers if any(kind == "mode" for kind, *_ in h)]
+    assert [name for h in commanded for kind, name in h if kind == "mode"][:2] == ["RTL", "LAND"]
+    for handler in commanded:
+        first_mode = next(i for i, (kind, *_) in enumerate(handler) if kind == "mode")
+        assert not any(kind == "record" for kind, *_ in handler[:first_mode]), handler
+
+
+def test_astra2_x5_3_stalled_recorder_cannot_delay_the_loop_failsafe(tmp_path, monkeypatch):
+    stack = new_stack(tmp_path)
+    hovering(stack)
+    orch = stack.orch
+    assert orch.command("hold")["ok"]
+    stack.run(0.5)
+    calls = recorded_set_mode(monkeypatch, stack)
+    stall = threading.Event()
+    real_event = orch.recorder.event
+
+    def stalled_event(now, kind, message, data=None):
+        if kind == "LOOP_ERROR" and (data or {}).get("consecutive", 0) >= 5:
+            stall.wait(10.0)  # the SD card write hangs when the failsafe is due
+        return real_event(now, kind, message, data)
+
+    def advance(now):
+        stack.t += 0.05
+        stack.sim.advance_to(stack.t)
+
+    def broken_evaluate(*args, **kwargs):
+        raise RuntimeError("envelope bug")
+
+    orch.pre_tick_hooks.append(advance)
+    monkeypatch.setattr(orch.recorder, "event", stalled_event)
+    monkeypatch.setattr(orch.safety, "evaluate", broken_evaluate)
+    orch.start()
+    try:
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not {"RTL", "LAND"} & set(calls):
+            time.sleep(0.02)
+        sent_while_stalled = list(calls)
+    finally:
+        stall.set()
+        orch.stop()
+    assert {"RTL", "LAND"} & set(sent_while_stalled), "the stalled recorder held up the failsafe mode command"
+
+
+# Finding 5 (P1, X5-4 and X5-3): takeoff and every other console command respect
+# a safety RTL or LAND and an invalid or stale position.
+
+
+@pytest.mark.parametrize("mode", ["RTL", "LAND"])
+def test_astra2_x5_3_guided_takeoff_is_refused_during_a_safety_mode(stack, mode):
+    low_hover_with_safety_mode(stack, mode)
+    orch, sim = stack.orch, stack.sim
+    tap = WireTap(stack)
+    result = orch.command("guided_takeoff", alt_m=8.0)
+    assert result["ok"] is False and ("safety %s" % mode) in result["message"]
+    highest = []
+    stack.run(2.0, until=lambda: highest.append(sim.altitude_m) is not None)
+    assert tap.command_longs(mavlink2.MAV_CMD_NAV_TAKEOFF) == []
+    assert max(highest) < 1.2, "the vehicle climbed away from the safety %s" % mode
+
+
+@pytest.mark.parametrize("fault", ["missing", "nonfinite"])
+def test_astra2_x5_4_guided_takeoff_is_refused_without_a_valid_position(stack, monkeypatch, fault):
+    armed_on_ground(stack)
+    orch, sim = stack.orch, stack.sim
+    stop_position_stream(monkeypatch, stack, fault)
+    stack.run(3.0)  # past the 2 s position timeout, the heartbeat goes on
+    assert orch.state.heartbeat_age(stack.t) < 1.5 and orch.state.armed
+    tap = WireTap(stack)
+    result = orch.command("guided_takeoff", alt_m=8.0)
+    assert result["ok"] is False and "POSITION_INVALID" in result["message"]
+    stack.run(3.0)
+    assert tap.command_longs(mavlink2.MAV_CMD_NAV_TAKEOFF) == []
+    assert sim.altitude_m < 0.2
+
+
+def test_astra2_x5_3_no_console_command_bypasses_a_pending_safety_rtl(stack):
+    hold_outside_fence(stack)
+    orch, sim = stack.orch, stack.sim
+    mode_filter(stack, ignore=("RTL",))
+    stack.run(0.5)
+    assert safety_request(stack) == "RTL"
+    lat, lon = latlon(stack, 5.0, 5.0)
+    commands = [
+        ("goto", {"lat": lat, "lon": lon, "alt_m": 8.0}),
+        ("orbit", {}),
+        ("safe_land", {}),
+        ("gps_kill", {}),
+        ("gps_restore", {}),
+        ("mission_start", {}),
+        ("guided_takeoff", {"alt_m": 8.0}),
+        ("takeoff", {}),
+        ("arm", {}),
+        ("hold", {}),
+        ("engage", {}),
+    ] + [("set_mode", {"mode": mode}) for mode in ("GUIDED", "LOITER", "ALT_HOLD", "POSHOLD", "BRAKE")]
+    tap = WireTap(stack)
+    accepted = []
+    for name, params in commands:
+        mark = tap.mark()
+        result = orch.command(name, **params)
+        if result.get("ok") or tap.commands(mark):
+            accepted.append((name, params, result.get("message")))
+    assert accepted == [], "accepted during a safety RTL: %s" % accepted
+    assert orch.active is None
+    stack.run(0.2)
+    assert safety_request(stack) == "RTL"
+    assert stack.run(8.0, until=lambda: sim.mode_name == "LAND")
+
+
+def test_astra2_x5_4_no_console_command_arms_or_flies_without_a_valid_position(stack, monkeypatch):
+    orch, sim = stack.orch, stack.sim
+    ground_ready(stack)
+    restore = stop_position_stream(monkeypatch, stack, "missing")
+    stack.run(3.0)
+    tap = WireTap(stack)
+    # Disarmed on the ground: ARM is refused.
+    result = orch.command("arm")
+    assert result["ok"] is False and "POSITION_INVALID" in result["message"]
+    stack.run(1.0)
+    assert not sim.armed and tap.command_longs(mavlink2.MAV_CMD_COMPONENT_ARM_DISARM) == []
+    # Armed by hand (the transmitter): no manoeuvre starts on the stale position.
+    sim.armed = True
+    stack.run(1.0)
+    lat, lon = latlon(stack, 5.0, 5.0)
+    for name, params in [("goto", {"lat": lat, "lon": lon, "alt_m": 6.0}), ("orbit", {}), ("safe_land", {}), ("gps_kill", {})]:
+        result = orch.command(name, **params)
+        assert result["ok"] is False and "position" in result["message"], (name, result)
+    assert orch.active is None
+    # The simulation takeoff waits for a valid position before it climbs.
+    assert orch.command("takeoff", alt_m=5.0)["ok"]
+    stack.run(5.0)
+    assert sim.altitude_m < 0.2 and tap.command_longs(mavlink2.MAV_CMD_NAV_TAKEOFF) == []
+    # Positive control: once the position is back, the waiting takeoff goes on.
+    restore()
+    assert stack.run(30.0, dt=0.1, until=lambda: sim.altitude_m > 4.5)

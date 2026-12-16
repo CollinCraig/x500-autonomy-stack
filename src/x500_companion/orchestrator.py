@@ -24,10 +24,20 @@ instead of raising it.
 
 Safety precedence: the pilot outranks the safety envelope, and the envelope
 outranks the console operator. A safety RTL or LAND (envelope, RTL fallback,
-loop failsafe) is never replaced or downgraded by an operator RTL, LAND, HOLD
-or re-engage; only an operator LAND may replace a safety RTL, and it is then
-followed up as a safety request. A mode the operator requests while the pilot
-has control is retried within MODE_CHANGE_GRACE_S and then dropped.
+loop failsafe) is never replaced or downgraded from the console: an operator
+RTL or LAND of the same mode is a no-op, and every other console mode change
+(GUIDED, LOITER, ALT_HOLD, POSHOLD, BRAKE), HOLD, re-engage, takeoff, arm or
+new manoeuvre is refused while it is pending or in force. Only an operator
+LAND may replace a safety RTL, and it is then followed up as a safety request.
+Only the pilot's transmitter cancels a safety RTL or LAND: a flight mode the
+vehicle reports that the companion did not request. A late report of a mode
+the companion requested earlier in the same safety episode (an RTL that LAND
+has since replaced) is the companion's own command, not the pilot's. A mode
+the operator requests while the pilot has control is retried within
+MODE_CHANGE_GRACE_S and then dropped.
+
+No console command starts a manoeuvre, arms or takes off on a position the
+envelope would call POSITION_INVALID (rejected, non-finite or stale).
 
 Controllers never reach the link directly. Operator commands are queued and
 executed inside the tick, so the loop stays single-threaded and repeatable.
@@ -83,7 +93,7 @@ from .perception.slz_fusion import SLZFusionEngine, SLZSolution
 from .preflight import preflight_report
 from .rc import RcConfig, decode_rc
 from .recorder import FlightRecorder
-from .safety import SafetyAction, SafetyEnvelope, SafetyVerdict, Setpoint
+from .safety import SafetyAction, SafetyEnvelope, SafetyVerdict, Setpoint, position_valid
 from .telemetry import VehicleState
 
 HOLD_SETPOINT_S = 1.5
@@ -237,6 +247,9 @@ class Orchestrator:
         self.stage_errors: dict[str, int] = {}
         self._stage_error_t: dict[str, float] = {}
         self.perception_faults = 0
+        # Due frames the camera did not return (camera.read() gave None).
+        self.missing_frames = 0
+        # Camera faults in a row: exceptions and missing frames alike.
         self._perception_fault_run = 0
         self._loop_errors = 0
         self._loop_failsafe_active = False
@@ -248,6 +261,10 @@ class Orchestrator:
         # request (which ends when the mode is reported) until the vehicle
         # lands or leaves that mode on the pilot's command.
         self._safety_latch = ""
+        self._latch_reason = ""
+        # The modes the companion requested in the latched safety episode,
+        # with the last time each was sent (see _step_safety_latch).
+        self._latch_sent: dict[str, float] = {}
         # Recorder faults that _event absorbed, and when one was last shown.
         self.recorder_errors = 0
         self._recorder_error_t = -1e9
@@ -432,38 +449,54 @@ class Orchestrator:
     def _perceive_guarded(self, state: VehicleState, now: float) -> CameraFrame | None:
         """Perception with fault isolation. A fault returns no frame.
 
-        PERCEPTION_FAULT_ABORT faults in a row stop any manoeuvre that needs
-        the camera in its current state (Controller.vision_dependent), the
-        visual home landing of the GPS-denied return included, with HOLD.
+        A camera fault is an exception anywhere in perception, or a frame that
+        is due and does not come (camera.read() returns None: no camera
+        attached, an unplugged CSI cable, a stalled driver). Both count
+        towards the same run: PERCEPTION_FAULT_ABORT faults in a row stop any
+        manoeuvre that needs the camera in its current state
+        (Controller.vision_dependent), the visual home landing of the
+        GPS-denied return included, with HOLD. A missing frame never lets a
+        visual landing descend blind on NO_VISUAL_LOCK.
         """
+        period = 1.0 / max(self.config.camera.fps, 0.1)
+        if now - self._last_frame_t < period - 1e-3:
+            return None  # not due yet: no fault
         try:
             frame = self._perceive(state, now)
         except Exception as exc:  # camera, detector, fusion or encoder fault
-            # Try again at the camera rate, not at the loop rate.
-            self._last_frame_t = now
             self.perception_faults += 1
-            self._perception_fault_run += 1
-            active = self.active
-            stop = (
-                self._perception_fault_run >= PERCEPTION_FAULT_ABORT
-                and active is not None
-                and active.active
-                and active.vision_dependent()
-            )
-            reason = "PERCEPTION_FAULT"
-            if stop:
-                # Stop first, log after: logging can never hold up the HOLD.
-                self._abort_active("HOLD", now, reason)
-                self._enter_hold(now, reason)
-            self._stage_error("perception", now, exc)
-            if stop:
-                self._event(
-                    now, "SAFETY_HOLD", "camera or detector failing, vision manoeuvre stopped", {"reasons": [reason]}
-                )
+            self._perception_fault(now, exc)
             return None
-        if frame is not None:
-            self._perception_fault_run = 0
+        if frame is None:
+            self.missing_frames += 1
+            self._perception_fault(now, None)
+            return None
+        self._perception_fault_run = 0
         return frame
+
+    def _perception_fault(self, now: float, exc: BaseException | None) -> None:
+        """Count one camera fault (exc None: the camera returned no frame) and
+        stop a vision-dependent manoeuvre after PERCEPTION_FAULT_ABORT in a row."""
+        # Try again at the camera rate, not at the loop rate.
+        self._last_frame_t = now
+        self._perception_fault_run += 1
+        active = self.active
+        vision = active is not None and active.active and active.vision_dependent()
+        stop = vision and self._perception_fault_run >= PERCEPTION_FAULT_ABORT
+        reason = "PERCEPTION_FAULT"
+        if stop:
+            # Stop first, log after: logging can never hold up the HOLD.
+            self._abort_active("HOLD", now, reason)
+            self._enter_hold(now, reason)
+        if exc is not None:
+            self._stage_error("perception", now, exc)
+        elif vision:
+            # Without a camera at all (NullCamera) every frame is missing: that
+            # is only reported while a manoeuvre needs the camera.
+            self._stage_error("perception", now, RuntimeError("camera returned no frame"))
+        if stop:
+            what = "camera or detector failing" if exc is not None else "camera returned no frame"
+            self._event(now, "SAFETY_HOLD", "%s, vision manoeuvre stopped" % what, {"reasons": [reason]})
 
     def _housekeeping(self, now: float) -> None:
         if now - self._last_heartbeat_t >= 1.0:
@@ -485,9 +518,8 @@ class Orchestrator:
         self.height_m = self.fusion.update_range(state, now, agl_override)
 
     def _perceive(self, state: VehicleState, now: float) -> CameraFrame | None:
-        period = 1.0 / max(self.config.camera.fps, 0.1)
-        if now - self._last_frame_t < period - 1e-3:
-            return None
+        """Read and process one frame. Called when a frame is due; None means
+        the camera returned no frame (see _perceive_guarded)."""
         frame = self.camera.read()
         if frame is None:
             return None
@@ -623,14 +655,35 @@ class Orchestrator:
         before. One made while the pilot has control is retried only within
         MODE_CHANGE_GRACE_S.
 
+        A request that replaces one the vehicle has not reported yet (an RTL
+        escalated to LAND, by the RTL fallback or by an operator LAND) carries
+        the earlier request's modes along: that command may still be in
+        flight, and a late report of it is the companion's own request, never
+        a pilot override (see _step_safety_mode).
+
         Nothing is logged here. The request is stored in memory first, so a
         send that raises is still resent by _step_safety_mode, and the mode
         command goes out before the caller does anything else.
         """
         mode = self.state.mode
+        prior = self._safety_mode
+        # Every mode the companion has requested in this safety episode, with
+        # the last time it was sent, and the modes a report of which is not a
+        # pilot override while this request is pending.
+        sent: dict[str, float] = {}
+        tolerated = {mode}
+        if prior is not None:
+            sent.update(prior["sent"])
+            tolerated |= prior["tolerated"]
+        elif self._safety_latch:
+            sent.update(self._latch_sent)
+        sent[name] = now
+        tolerated |= set(sent)
         self._safety_mode = {
             "mode": name,
             "from_mode": mode,
+            "tolerated": tolerated,
+            "sent": sent,
             "reason": reason,
             "first_t": now,
             "t_sent": now,
@@ -642,7 +695,8 @@ class Orchestrator:
         self.safety_mode_alarm = ""
         if not operator:
             self._safety_latch = name
-        self._mode_grace = (frozenset({mode}), now + MODE_CHANGE_GRACE_S)
+            self._latch_reason = reason
+        self._mode_grace = (frozenset(tolerated), now + MODE_CHANGE_GRACE_S)
         self.client.set_mode(name)
 
     def _clear_safety_mode(self, release_latch: bool = True) -> None:
@@ -652,6 +706,7 @@ class Orchestrator:
         self.safety_mode_alarm = ""
         if release_latch:
             self._safety_latch = ""
+            self._latch_sent = {}
 
     def _safety_mode_in_force(self) -> str:
         """The safety RTL or LAND in force, or "".
@@ -705,6 +760,16 @@ class Orchestrator:
             % (in_force, self._safety_reason(), what),
         }
 
+    def _refuse_without_position(self, what: str, now: float) -> dict[str, Any] | None:
+        """A refusal while the local position is invalid or stale, else None.
+
+        The same test as the envelope's POSITION_INVALID: a rejected
+        non-finite report, or no accepted report for position_timeout_s.
+        """
+        if position_valid(self.state, now, self.config.safety.position_timeout_s):
+            return None
+        return {"ok": False, "message": "POSITION_INVALID: position is not valid or stale, %s refused" % what}
+
     def _mode_refused_since(self, t: float) -> bool:
         """True when the autopilot refused a DO_SET_MODE sent at or after t."""
         return any(
@@ -722,12 +787,14 @@ class Orchestrator:
         request = self._safety_mode
         s = self.state
         if request is None:
-            self._step_safety_latch()
+            self._step_safety_latch(now)
             return
         name = request["mode"]
         attempts = request["attempts"]
         if s.mode in SAFETY_MODE_CONFIRMS[name]:
             # Reported: the follow-up ends, a safety mode stays in force.
+            if not request["operator"]:
+                self._latch_sent = dict(request["sent"])
             self._clear_safety_mode(release_latch=False)
             if attempts > 1 or request["alarm"]:
                 self._event(
@@ -741,9 +808,13 @@ class Orchestrator:
             # Disarmed: there is nothing left to return or land.
             self._clear_safety_mode()
             return
-        if s.mode != request["from_mode"]:
+        if s.mode not in request["tolerated"]:
             # The vehicle went to a mode the companion did not ask for: the
             # pilot has taken over, and the companion never fights the pilot.
+            # The vehicle still in the mode it was in, or in a mode the
+            # companion requested earlier in this episode (a delayed RTL
+            # that LAND has replaced), is not an override: the request is
+            # resent until the vehicle reports it.
             self._clear_safety_mode()
             self._event(
                 now, "SAFETY_MODE_OVERRIDDEN", "%s request dropped, pilot selected %s" % (name, s.mode), {"mode": s.mode}
@@ -785,8 +856,9 @@ class Orchestrator:
         if due:
             request["t_sent"] = now
             request["attempts"] = attempts + 1
+            request["sent"][name] = now
             if not operator:
-                self._mode_grace = (frozenset({request["from_mode"]}), now + MODE_CHANGE_GRACE_S)
+                self._mode_grace = (frozenset(request["tolerated"]), now + MODE_CHANGE_GRACE_S)
             self.client.set_mode(name)
         if refused and not request["alarm"]:
             self._raise_mode_alarm(request, now, "refused by the autopilot")
@@ -797,20 +869,39 @@ class Orchestrator:
                 now, "SAFETY_MODE_RETRY", "%s not reported yet, request %d" % (name, request["attempts"]), {"mode": s.mode}
             )
 
-    def _step_safety_latch(self) -> None:
+    def _step_safety_latch(self, now: float) -> None:
         """End a confirmed safety mode once the vehicle has landed or left it.
 
         With no request pending, a vehicle outside the latched mode was put
-        there by the pilot (or by an explicit console mode choice), which
-        outranks the safety envelope.
+        there by the pilot with the transmitter, which outranks the safety
+        envelope. The console cannot do it: every console mode change other
+        than a LAND escalation is refused while a safety mode is in force.
+
+        One exception: a mode the companion itself requested earlier in this
+        episode, reported within MODE_CHANGE_GRACE_S of its last send (an RTL
+        that LAND replaced, arriving after LAND was confirmed), is that late
+        command and not the pilot. The latched mode is then requested again.
         """
         latch = self._safety_latch
         if not latch:
             return
         s = self.state
         landed = s.last_heartbeat_t >= 0.0 and not s.armed
-        if landed or s.mode not in SAFETY_MODE_CONFIRMS[latch]:
-            self._safety_latch = ""
+        if not landed and s.mode in SAFETY_MODE_CONFIRMS[latch]:
+            return
+        sent_t = self._latch_sent.get(s.mode)
+        if not landed and sent_t is not None and now - sent_t <= MODE_CHANGE_GRACE_S:
+            # The request goes out first. Nothing below can hold it up.
+            self._request_safety_mode(latch, now, self._latch_reason)
+            self._event(
+                now,
+                "SAFETY_MODE_RETRY",
+                "late %s report after %s was confirmed, %s requested again" % (s.mode, latch, latch),
+                {"mode": s.mode},
+            )
+            return
+        self._safety_latch = ""
+        self._latch_sent = {}
 
     def _raise_mode_alarm(self, request: dict[str, Any], now: float, why: str) -> None:
         request["alarm"] = True
@@ -991,6 +1082,11 @@ class Orchestrator:
         return {"ok": True, "message": label}
 
     def _cmd_gps_restore(self, now: float) -> dict[str, Any]:
+        # The restore supervisor expects GUIDED only: started during a safety
+        # RTL or LAND it would make the safety mode look like a pilot override.
+        refused = self._refuse_during_safety_mode("GPS restore")
+        if refused is not None:
+            return refused
         if self.active is not None and self.active.active:
             return {"ok": False, "message": "busy: %s is %s (HOLD first)" % (self.active.name, self.active.state)}
         self.gps_denied.start_restore(self._context(now, 0.0, None), simulate=self.config.sim_commands)
@@ -1148,12 +1244,18 @@ class Orchestrator:
         s = self.state
         if self.safety.yielded:
             return {"ok": False, "message": "YIELDED_TO_PILOT: the pilot has control"}
+        refused = self._refuse_during_safety_mode("arm")
+        if refused is not None:
+            return refused
         if s.heartbeat_age(now) > self.config.safety.heartbeat_timeout_s:
             return {"ok": False, "message": "no autopilot heartbeat"}
         if s.armed:
             return {"ok": False, "message": "already armed"}
         if s.mode != "GUIDED":
             return {"ok": False, "message": "flight mode is %s, arming from the console needs GUIDED" % s.mode}
+        refused = self._refuse_without_position("arm", now)
+        if refused is not None:
+            return refused
         self.client.arm(True)
         return {"ok": True, "message": "arm requested (the autopilot runs its own arming checks)"}
 
@@ -1176,6 +1278,10 @@ class Orchestrator:
             return {"ok": False, "message": message}
         if self.safety.yielded:
             return {"ok": False, "message": "YIELDED_TO_PILOT: the pilot has control"}
+        # A takeoff would climb away from a safety RTL or LAND in progress.
+        refused = self._refuse_during_safety_mode("takeoff")
+        if refused is not None:
+            return refused
         if self.active is not None and self.active.active:
             return {"ok": False, "message": "busy: %s is %s (HOLD first)" % (self.active.name, self.active.state)}
         if s.heartbeat_age(now) > cfg.heartbeat_timeout_s:
@@ -1186,6 +1292,9 @@ class Orchestrator:
             return {"ok": False, "message": "vehicle is disarmed, arm first"}
         if s.alt_rel_home_m > 1.0:
             return {"ok": False, "message": "already airborne"}
+        refused = self._refuse_without_position("takeoff", now)
+        if refused is not None:
+            return refused
         self.client.takeoff(alt)
         return {"ok": True, "message": "takeoff to %.1f m requested" % alt}
 
@@ -1200,6 +1309,12 @@ class Orchestrator:
             decided = self._operator_safety_mode(name, now)
             if decided is not None:
                 return decided
+        else:
+            # GUIDED, LOITER and the other modes would cancel a safety RTL or
+            # LAND. Only the pilot's transmitter switch may do that.
+            refused = self._refuse_during_safety_mode(name)
+            if refused is not None:
+                return refused
         if name != "GUIDED":
             # Leaving GUIDED from the console ends any manoeuvre, like the transmitter switch.
             self._abort_active("IDLE", now, "operator selected %s" % name)
@@ -1555,12 +1670,10 @@ class Orchestrator:
         return {"ok": True, "message": "RTL commanded"}
 
     def _cmd_engage(self, now: float) -> dict[str, Any]:
-        request = self._safety_mode
-        if request is not None and not request["operator"]:
-            # Re-engaging would cancel a safety RTL or LAND that is not reported yet.
-            refused = self._refuse_during_safety_mode("re-engage")
-            if refused is not None:
-                return refused
+        # Re-engaging would cancel a safety RTL or LAND, pending or reported.
+        refused = self._refuse_during_safety_mode("re-engage")
+        if refused is not None:
+            return refused
         ok, why = self.safety.request_engage(self.state, now)
         if ok:
             self._clear_safety_mode()
@@ -1595,6 +1708,10 @@ class Orchestrator:
         return {"ok": True, "message": "removed %d injected hazards" % self.world.clear_dynamic()}
 
     def _cmd_takeoff(self, now: float, alt_m: float | None = None) -> dict[str, Any]:
+        # The sequence would select GUIDED, arm and climb.
+        refused = self._refuse_during_safety_mode("takeoff")
+        if refused is not None:
+            return refused
         if self.active is not None and self.active.active:
             return {"ok": False, "message": "busy"}
         if self.state.armed and self.state.alt_rel_home_m > 1.0:
@@ -1614,10 +1731,19 @@ class Orchestrator:
         return {"ok": True, "message": "LAND commanded"}
 
     def _step_takeoff(self, now: float) -> None:
+        """The simulation takeoff sequence: GUIDED, arm, take off.
+
+        It never fights a safety RTL or LAND, and it arms and takes off only
+        on a valid, fresh position: until then it waits (the demo starts it
+        before the first telemetry arrives).
+        """
         seq = self._takeoff
         if seq is None:
             return
         s = self.state
+        if self._safety_mode_in_force():
+            self._takeoff = None
+            return
         if now - seq["t0"] > 40.0 or (s.armed and s.alt_rel_home_m >= 0.85 * seq["alt"]):
             self._takeoff = None
             return
@@ -1626,6 +1752,8 @@ class Orchestrator:
         seq["last"] = now
         if s.mode != "GUIDED":
             self.client.set_mode("GUIDED")
+        elif not position_valid(s, now, self.config.safety.position_timeout_s):
+            return
         elif not s.armed:
             self.client.arm(True)
         elif s.alt_rel_home_m < 0.5:
@@ -1873,12 +2001,18 @@ class Orchestrator:
                 next_t = time.monotonic()
 
     def _on_loop_error(self, exc: BaseException) -> None:
-        """Count a failed tick. After LOOP_FAILSAFE_ERRORS in a row, run the loop failsafe."""
+        """Count a failed tick. After LOOP_FAILSAFE_ERRORS in a row, run the loop failsafe.
+
+        From the LOOP_FAILSAFE_ERRORS-th error on, the failsafe (its RTL or
+        LAND request, resends and the LAND fallback) runs before LOOP_ERROR
+        is recorded: a recorder write that blocks on a stalled SD card can
+        never delay the mode command.
+        """
         self._loop_errors += 1
         now = self.clock()
-        self._event(now, "LOOP_ERROR", "control loop error: %s" % exc, {"consecutive": self._loop_errors})
         if self._loop_errors >= LOOP_FAILSAFE_ERRORS:
             self._loop_failsafe(now, exc)
+        self._event(now, "LOOP_ERROR", "control loop error: %s" % exc, {"consecutive": self._loop_errors})
 
     def _loop_failsafe(self, now: float, exc: BaseException) -> None:
         """Minimal failsafe for a control loop that keeps failing.
@@ -1888,17 +2022,20 @@ class Orchestrator:
         GPS) directly, stop every manoeuvre and latch FAULT. The mode request
         goes out before anything else, keeps a safety RTL or LAND that is
         already in force, and is followed up on every failed tick, because
-        tick() cannot do it. Each step is isolated, so neither a broken
-        controller nor a failing recorder can stop the next one.
+        tick() cannot do it. The follow-up (resend, LAND fallback) also runs
+        before anything is recorded. Each step is isolated, so neither a
+        broken controller nor a failing recorder can stop the next one.
         """
         with self._lock:
-            if not self._loop_failsafe_active:
+            first = not self._loop_failsafe_active
+            engaged = True
+            reason = "LOOP_FAULT: %s" % exc
+            if first:
                 self._loop_failsafe_active = True
                 try:
                     engaged = self._engaged()
                 except Exception:
                     engaged = True
-                reason = "LOOP_FAULT: %s" % exc
                 try:
                     if (
                         engaged
@@ -1910,6 +2047,13 @@ class Orchestrator:
                         self._request_safety_mode(self._safety_fallback_mode(), now, reason)
                 except Exception:
                     pass
+            # A safety mode already pending is resent or falls back to LAND
+            # here, still before any recorder call.
+            try:
+                self._step_safety_mode(now)
+            except Exception:
+                pass
+            if first:
                 try:
                     self._abort_active("FAULT", now, "control loop failing")
                 except Exception:
@@ -1919,10 +2063,6 @@ class Orchestrator:
                 self._event(
                     now, "LOOP_FAILSAFE", "control loop failed %d times in a row" % self._loop_errors, {"engaged": engaged}
                 )
-            try:
-                self._step_safety_mode(now)
-            except Exception:
-                pass
 
     def stop(self) -> None:
         self._stop.set()
