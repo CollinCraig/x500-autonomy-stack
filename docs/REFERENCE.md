@@ -74,9 +74,12 @@ flowchart LR
     WEB <-->|"Wi-Fi, no internet needed"| IPAD["iPad field console"]
 ```
 
-One loop tick, in order: drain telemetry, run perception on the newest frame,
-evaluate the safety envelope, step the active controller, send its filtered
-setpoint, record events and publish a snapshot to the console. Controllers
+One loop tick, in order: drain telemetry and step the mission and parameter
+transfers, take operator commands, evaluate the safety envelope and act on it,
+capture and process a camera frame when one is due, step the active
+controller, send its filtered setpoint, then record events and publish a
+snapshot to the console. Camera capture is synchronous, so a capture that
+blocks delays the rest of that tick and every tick after it. Controllers
 never touch the link. They return a setpoint plus requested actions, and the
 envelope decides what reaches the autopilot.
 
@@ -99,13 +102,33 @@ Safety envelope rules, in priority order:
 2. Pilot override: a flight mode the companion did not request latches
    `YIELDED_TO_PILOT`. Setpoints stop and stay stopped until the vehicle is
    back in GUIDED and the operator taps RE-ENGAGE.
-3. Battery (4S): low voltage commands RTL, critical voltage commands a landing.
+3. Battery (4S): low voltage commands RTL, critical voltage commands LAND.
    The two voltages come from the selected battery profile.
-4. Geofence: 50 m radius around home. Leaving it commands RTL. GoTo targets
-   and mission items are refused beyond 48 m, the radius less a 2 m margin,
-   before anything is sent.
-5. Altitude: targets are clamped between a 0.8 m floor and a 30 m ceiling.
-   GoTo targets and mission items outside that band are refused.
+4. Geofence: 50 m radius around home. Leaving it commands RTL.
+5. Altitude: a 0.8 m floor and a 30 m ceiling. Climbing more than 2 m past
+   the ceiling stops the active manoeuvre with a HOLD.
+
+The companion acts on the battery and the fence only while it is engaged:
+flying a manoeuvre, or holding, returning or supervising a mission it started.
+Once the pilot has taken over (`YIELDED_TO_PILOT`), after a link loss, or
+while idle, the envelope commands nothing and the autopilot's own failsafes
+cover the battery and the fence. An RTL needs GPS to navigate home, so when
+the EKF is not on source set 1 or there is no 3D GPS fix, the companion
+commands LAND in its place.
+
+Limits are applied in two layers:
+
+- **Refused.** GoTo targets and mission items beyond 48 m from home (the
+  50 m radius less a 2 m margin; a loiter circle counts its radius, and a
+  LAND item with a position counts that position) or outside the 0.8 to
+  30 m band are refused before anything is sent. They are never moved to a
+  different destination. ROI items are exempt from both checks: the camera
+  may look at a point outside the fence because the vehicle does not fly
+  there.
+- **Clamped.** Every controller setpoint is clamped into the same 48 m
+  radius and 0.8 to 30 m band, and to the speed, climb and descent limits,
+  as a second layer behind the controllers. A velocity setpoint loses any
+  component that would push the vehicle out of the envelope.
 
 The autopilot's own fence and failsafes stay enabled underneath.
 
@@ -199,8 +222,14 @@ drew them: [`docs/console-hazard-abort.png`](console-hazard-abort.png).
   autopilot and reads it back. A mission that does not validate is never
   sent. **Download** reads the vehicle's mission into the editor.
 - **Import and export** of QGC WPL 110 files.
-- **Start mission** is a slide and is refused unless the mission on the
-  vehicle is the one that was uploaded and verified.
+- **Start mission** is a slide. It flies the mission the console last
+  uploaded or downloaded, as cached on the Pi. The server refuses it when
+  there is no cached mission, when that mission does not validate, when the
+  vehicle has since reported a different item count, or when the vehicle is
+  on the ground and the first item is not TAKEOFF. The console also refuses
+  it while the plan in the editor differs from that mission. It does not
+  require the upload readback to have matched: the status line shows
+  VERIFIED or NOT VERIFIED, and checking it is the operator's job.
 
 ### SYSTEM
 
@@ -593,11 +622,22 @@ sudo cp deploy/x500-autonomy.service /etc/systemd/system/
 sudo systemctl enable --now mavlink-router x500-autonomy
 ```
 
-The service runs:
+The systemd service runs:
 
 ```
-x500-console --connect udpin:127.0.0.1:14551 --camera auto --detector auto
+x500-console --connect udpin:127.0.0.1:14551 \
+    --host 0.0.0.0 --port 8080 \
+    --token-file /var/lib/x500/console-token \
+    --camera auto --detector auto \
+    --battery lipo
 ```
+
+`--host 0.0.0.0` binds every interface, so the iPad can reach the console on
+the field network and every client needs the token. `--token-file` creates
+the token on first start in `/var/lib/x500/console-token` (mode 0600) and
+keeps it across restarts; read it once with
+`sudo cat /var/lib/x500/console-token`. `--battery lipo` selects the LiPo
+battery profile.
 
 `--camera auto` uses the OV9281 through picamera2. `--detector auto` uses the
 Hailo-8 when `--hef` names a model and HailoRT can open the device, and the
@@ -862,17 +902,17 @@ tests cover the latency harness, described under
 Scenarios run on the kinematic bench vehicle with a stepped clock. They test
 the logic. They are not evidence of flight behaviour.
 
-`pytest tests/smoke -m smoke` adds 14 tests, all passed, that start the real
-console server process and drive it over real sockets: page and assets,
-MJPEG, WebSocket commands, HOLD and SAFE LAND, and for the ground station a
-parameter read, diff and write, a survey planned, uploaded and verified, arm
-and takeoff, the parameter lock while armed, a GoTo inside the fence and a
+`pytest tests/smoke -m smoke` adds 15 tests, all passed, that start the real
+console server process and drive it over real sockets: page and assets, a
+request without the token refused, MJPEG, WebSocket commands, HOLD and SAFE
+LAND, and for the ground station a parameter read, diff and write, a survey
+planned, uploaded and verified, arm and takeoff, the parameter lock while armed, a GoTo inside the fence and a
 rejection outside it, a mission started and aborted with HOLD, the WebSocket
 state, and the session files staying in the session folder.
 
 Unit and smoke suites together: 1381 passed, 1 skipped, in 437 s, in the run
-before the 2026-12-16 hardening added unit tests. The smoke suite now
-collects 15 tests.
+before the 2026-12-16 hardening added unit tests. The smoke suite was re-run
+on its own after the hardening: 15 passed.
 
 The four screenshots in this file come from one run of
 `scripts/capture_screenshots.cjs` against the bench vehicle. That run drove
@@ -999,13 +1039,22 @@ the vehicle back to GUIDED by itself.
 The companion also guards its own faults:
 
 - Each tick drains operator commands and runs the safety envelope before it
-  reads the camera, so a failing camera or detector cannot delay an RTL,
-  LAND or geofence action. Three camera faults in a row (an exception, or a
-  frame that is due and does not come: no camera, an unplugged cable) stop a
-  vision manoeuvre (safe landing, orbit, and the visual home landing of the
-  GPS-denied return) with a HOLD, so a visual landing never descends blind.
-  Five failed ticks in a row abort to FAULT and, when the companion is in
-  control, request RTL (LAND without GPS).
+  captures a camera frame, so that tick's RTL, LAND or HOLD request goes out
+  before any capture. Capture is synchronous on the loop thread, though: a
+  camera driver that blocks stalls the loop, and the next safety check waits
+  until the capture returns. The autopilot's own failsafes are the backstop
+  for that case. Three camera faults in a row (an exception, or a frame that
+  is due and does not come: no camera, an unplugged cable) stop a vision
+  manoeuvre (safe landing, orbit, and the visual home landing of the
+  GPS-denied return) with a HOLD.
+- A failing camera and a pad that cannot be found are handled differently.
+  With camera frames arriving but no home pad lock within `lock_timeout_s`
+  (20 s by default), the GPS-denied return raises `NO_VISUAL_LOCK` and
+  descends on the optical flow position estimate, so the landing carries the
+  accumulated flow drift. It does not refuse to land without a visual lock.
+- Five failed ticks in a row (a tick that raises) abort to FAULT and, when
+  the companion is in control, request RTL (LAND without GPS). A tick that
+  blocks instead of raising is not counted.
 - An RTL or LAND from the safety envelope is resent every second until the
   vehicle reports it. A refused or unconfirmed RTL falls back to LAND after
   3 s, and a mode that is still not reported after 10 requests raises

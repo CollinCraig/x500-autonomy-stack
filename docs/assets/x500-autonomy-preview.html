@@ -20,7 +20,7 @@
     background: #0b0b0b;
     color: #e8e8e8;
     font-family: "Segoe UI", "Inter", system-ui, sans-serif;
-    padding: 34px 36px 0;
+    padding: 28px 36px 0;
   }
   .mono { font-family: "Cascadia Mono", "Consolas", monospace; }
   .dim { color: #7a7a7a; }
@@ -41,7 +41,7 @@
   .verdict .note { font-size: 12.5px; color: #a3a3a3; white-space: nowrap; }
   .verdict .note b { color: #fbbf24; font-weight: 600; }
 
-  hr { border: 0; border-top: 1px solid #262626; margin: 22px 0 22px; }
+  hr { border: 0; border-top: 1px solid #262626; margin: 18px 0 18px; }
 
   .card {
     background: #171717; border: 1px solid #2c2c2c; border-radius: 12px;
@@ -67,7 +67,7 @@
   .rows { margin-top: 2px; }
   .row {
     display: grid; grid-template-columns: 1fr 112px; align-items: center;
-    padding: 6px 0; border-top: 1px solid #262626; font-size: 13.5px;
+    padding: 5px 0; border-top: 1px solid #262626; font-size: 13.5px;
   }
   .row:first-child { border-top: 0; }
   .pill {
@@ -78,14 +78,14 @@
   .p-amber { color: #fbbf24; border-color: #78350f; background: #1f1709; }
   .p-green { color: #4ade80; border-color: #14532d; background: #0f1d13; }
 
-  .stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 16px; margin-top: 22px; }
+  .stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 16px; margin-top: 18px; }
   .stats .card { padding: 16px 18px 14px; }
   .value { font-size: 30px; font-weight: 700; margin: 6px 0 4px; letter-spacing: -0.3px; }
   .value small { font-size: 15px; font-weight: 600; color: #b5b5b5; letter-spacing: 0; }
   .detail { font-size: 13px; color: #a3a3a3; line-height: 1.45; }
   .detail b { color: #e8e8e8; font-weight: 600; }
 
-  footer { margin-top: 18px; font-size: 12px; line-height: 1.5; color: #8a8a8a; }
+  footer { margin-top: 14px; font-size: 12px; line-height: 1.5; color: #8a8a8a; }
   footer .mono { font-size: 11.5px; color: #a3a3a3; }
 </style>
 </head>
@@ -126,8 +126,9 @@
       <div class="rows">
         <div class="row"><span>MAVLink heartbeat goes silent</span><span class="pill p-red">DISENGAGE</span></div>
         <div class="row"><span>Flight mode change the companion did not ask for</span><span class="pill p-amber">YIELD</span></div>
-        <div class="row"><span>4S battery low or critical <span class="dim">(from the battery profile)</span></span><span class="pill p-red">RTL / LAND</span></div>
-        <div class="row"><span>Target past 48 m or outside 0.8 to 30 m <span class="dim">(fence 50 m)</span></span><span class="pill p-red">REFUSED</span></div>
+        <div class="row"><span>4S battery low or critical, while engaged <span class="dim">(LAND without GPS)</span></span><span class="pill p-red">RTL / LAND</span></div>
+        <div class="row"><span>GoTo target or mission item past 48 m or outside 0.8 to 30 m <span class="dim">(ROI exempt)</span></span><span class="pill p-red">REFUSED</span></div>
+        <div class="row"><span>Controller setpoint past the fence, altitude or speed limits</span><span class="pill p-amber">CLAMPED</span></div>
         <div class="row"><span>In-limit, finite setpoint</span><span class="pill p-green">SENT</span></div>
       </div>
     </div>
@@ -158,7 +159,7 @@
     <div class="card green">
       <div class="label">Unit and API suite</div>
       <div class="value">1,507 <small>passed</small></div>
-      <div class="detail">13 skipped. Console binds <span class="mono">127.0.0.1</span> by default, token on every route.</div>
+      <div class="detail">13 skipped. Console binds <span class="mono">127.0.0.1</span> by default. API, video and WebSocket need the token; the static shell is public.</div>
     </div>
   </section>
 

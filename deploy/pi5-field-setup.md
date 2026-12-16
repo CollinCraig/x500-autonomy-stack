@@ -183,8 +183,13 @@ Props-off acceptance for the companion, with the autopilot powered:
    `sudo nmcli device wifi hotspot ssid X500-FIELD password <choose-a-passphrase>`
 2. Read the console token once on the Pi: `sudo cat /var/lib/x500/console-token`.
    Open Safari at `http://<pi address>:8080/?token=<token>`. The console sets
-   a cookie and drops the token from the address. Every route needs the
-   token; see "Security model" in docs/REFERENCE.md.
+   a cookie and drops the token from the address. The API, the video stream
+   and the WebSocket all need the token, as a bearer header, the
+   `X-X500-Token` header, the `token` query parameter or that cookie; the
+   page itself shows a sign-in form without it. Only the static console
+   shell (CSS, JS, icons, manifest and service worker) is public, and it
+   carries no telemetry or control. See "Security model" in
+   docs/REFERENCE.md.
 3. Share, then **Add to Home Screen**. The console then opens full screen
    with no browser chrome, in landscape or portrait. If the home screen app
    shows the sign-in form, enter the token there once.

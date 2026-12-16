@@ -40,7 +40,9 @@ Three autonomous manoeuvres:
    climbs, replans to an offset pad and lands there.
 2. **GPS-denied return.** Switches the EKF from GPS (source set 1) to optical
    flow and lidar (source set 2), flies home on flow dead reckoning at low
-   altitude, finds the home pad visually and lands on it.
+   altitude, searches for the home pad visually and lands on it. If no pad
+   lock comes within the search timeout, it lands on the flow estimate
+   instead.
 3. **Tap-to-inspect orbit.** Tap a point in the video. The vehicle flies a
    nose-in orbit around it and saves eight tagged frames, one every 45 degrees.
 
@@ -75,9 +77,11 @@ flowchart LR
     ORCH --> WEB["console server :8080"] <-->|"Wi-Fi"| IPAD["iPad"]
 ```
 
-One loop tick, in order: drain telemetry, run perception on the newest frame,
-evaluate the safety envelope, step the active controller, send its filtered
-setpoint, record events and publish a snapshot to the console.
+One loop tick, in order: drain telemetry and step the mission and parameter
+transfers, take operator commands, evaluate the safety envelope and act on it,
+capture and process a camera frame when one is due, step the active
+controller, send its filtered setpoint, then record events and publish a
+snapshot to the console.
 
 Controllers never touch the link. They return a setpoint plus requested
 actions, and the envelope decides what reaches the autopilot. Mission
@@ -98,19 +102,37 @@ The pilot's transmitter always wins. The envelope rules, in priority order:
    `YIELDED_TO_PILOT`. Setpoints stop and stay stopped until the vehicle is
    back in GUIDED and the operator taps RE-ENGAGE. The companion never
    switches back to GUIDED by itself.
-3. **Battery.** Low voltage commands RTL, critical voltage commands a landing.
-4. **Geofence.** 50 m around home. Leaving it commands RTL. GoTo targets and
-   mission items past 48 m are refused before anything is sent.
-5. **Altitude.** Targets are clamped to 0.8 to 30 m. Targets outside that band
-   are refused.
+3. **Battery.** Low voltage commands RTL, critical voltage commands LAND.
+4. **Geofence.** 50 m around home. Leaving it commands RTL.
+5. **Altitude.** 0.8 m floor, 30 m ceiling. Climbing more than 2 m past the
+   ceiling stops the active manoeuvre with a HOLD.
 
-The companion also guards its own faults. Safety checks run before the camera
-is read, so a stuck camera can't delay an RTL. Three camera faults in a row
-stop a visual manoeuvre with a HOLD, so a visual landing never descends blind.
-Safety RTL and LAND are resent until the vehicle reports them, with a LAND
-fallback. NaN and infinity never pass the envelope, and a stale position
-blocks setpoints, arm and takeoff. The autopilot's own fence and failsafes
-stay enabled underneath.
+The companion acts on the battery and the fence only while it is engaged:
+flying a manoeuvre, or holding, returning or supervising a mission it started.
+Once the pilot has taken over, after a link loss, or while idle, it commands
+nothing and the autopilot's own failsafes cover the battery and the fence.
+When the EKF is not on GPS or there is no 3D GPS fix, RTL can't navigate home,
+so the companion commands LAND instead.
+
+Limits work in two layers. GoTo targets and mission items past 48 m (the
+fence less a 2 m margin, loiter radius included) or outside 0.8 to 30 m are
+refused before anything is sent, never moved. ROI items are exempt, since the
+camera may look outside the fence without the vehicle flying there. Every
+controller setpoint is then clamped into the same 48 m radius and 0.8 to 30 m
+band, along with speed and climb rate limits.
+
+The companion also guards its own faults. Each tick runs the safety envelope
+before it captures a camera frame, so that tick's RTL or LAND request goes out
+first. Capture is synchronous, though: a camera driver that blocks stalls the
+loop, and the next safety check waits until it returns. Three camera faults in
+a row (an exception, or a frame that is due and does not come) stop a visual
+manoeuvre with a HOLD. That covers a failing camera, not a pad that can't be
+found: the GPS-denied return searches for the home pad and, with no lock after
+20 s by default, descends on the optical flow estimate, carrying its drift
+into the landing. Safety RTL and LAND are resent until the vehicle reports
+them, with a LAND fallback. NaN and infinity never pass the envelope, and a
+stale position blocks setpoints, arm and takeoff. The autopilot's own fence
+and failsafes stay enabled underneath.
 
 The console is treated as a control interface, not a status page. It binds to
 `127.0.0.1` unless `--host` says otherwise, and every route except the static
@@ -150,20 +172,39 @@ pytest tests/smoke -m smoke                # starts the real console server proc
 python scripts/audit_repo.py               # publication audit
 ```
 
-Fly it in ArduCopter SITL (build SITL from an ArduPilot checkout first):
+Run the live SITL suite (build SITL from an ArduPilot checkout first). Each
+test starts its own simulator and stops it when the test ends:
 
 ```
 export ARDUPILOT_HOME=/path/to/ardupilot
 pytest tests/sitl -m sitl                  # live end-to-end suite
+```
+
+To fly SITL by hand, start a simulator in one terminal and leave it running,
+then connect the console to it from a second terminal:
+
+```
+$ARDUPILOT_HOME/build/sitl/bin/arducopter --model x --speedup 1 -w \
+    --defaults $ARDUPILOT_HOME/Tools/autotest/default_params/copter.parm,params/sitl_x500_autonomy.parm \
+    --home -35.363261,149.165230,584,0
+
 x500-console --connect tcp:127.0.0.1:5760 --sitl
 ```
 
 On the Pi 5, follow [`deploy/pi5-field-setup.md`](deploy/pi5-field-setup.md).
-The service runs:
+The systemd service runs:
 
 ```
-x500-console --connect udpin:127.0.0.1:14551 --camera auto --detector auto
+x500-console --connect udpin:127.0.0.1:14551 \
+    --host 0.0.0.0 --port 8080 \
+    --token-file /var/lib/x500/console-token \
+    --camera auto --detector auto \
+    --battery lipo
 ```
+
+It binds every interface so the iPad can reach it on the field network. The
+token file is created on first start (mode 0600) and kept across restarts.
+Read it once with `sudo cat /var/lib/x500/console-token`.
 
 All console options, the screenshot script, the SITL launch line and the
 latency harness commands are in [docs/REFERENCE.md](docs/REFERENCE.md#quickstart).
