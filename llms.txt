@@ -44,16 +44,17 @@ Under [`src/x500_companion/`](src/x500_companion/):
 - [params/](params/): airframe, SITL and battery parameter overlays.
 - [deploy/](deploy/): companion setup and service configuration.
 - [tests/](tests/): unit, API, bench smoke and live SITL suites.
-- [docs/](docs/): [reference manual](docs/REFERENCE.md), verification summary, API schema and console screenshots.
+- [docs/](docs/): [reference manual](docs/REFERENCE.md), [results](docs/RESULTS.md), verification summary, API schema and console screenshots.
 - [scripts/](scripts/): publication audit, exports and screenshot capture.
 
 ## Verification
 
-- 10/10 live ArduCopter V4.8.0-dev SITL tests passed in the 2026-12-08 recorded run
+- The live ArduCopter V4.8.0-dev SITL tests passed in the 2026-12-08 recorded run
   (not yet re-run after later latency-harness and security-hardening changes).
-  See [SITL verification summary](docs/sitl-verification-summary.json).
-- 1,507 unit and API tests passed (13 skipped on Windows: 12 POSIX shell-wrapper tests
-  and 1 optional binlog-rs test) and 15/15 bench smoke tests passed.
+  See [SITL verification summary](docs/sitl-verification-summary.json) and
+  [results](docs/RESULTS.md).
+- The unit, API and bench smoke suites pass. On Windows a few tests that need a POSIX
+  shell or the real binlog-rs tool are skipped. Counts are in [results](docs/RESULTS.md).
 - Latency harness: offline mode is deterministic and its latencies come from a seeded
   model, not from hardware. Bench mode was checked for protocol agreement against a real
   mavguard-rs process on a development PC with a stand-in autopilot. It has not run on the

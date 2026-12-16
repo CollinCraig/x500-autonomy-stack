@@ -1,8 +1,8 @@
 <!DOCTYPE html>
 <!--
-  Source for docs/assets/x500-autonomy-preview.png. Every SITL number comes
+  Source for docs/assets/x500-autonomy-preview.png. Every SITL claim comes
   from docs/sitl-verification-summary.json (live ArduCopter SITL run of
-  2026-12-08). The unit suite count is the pytest run named in the footer.
+  2026-12-08); the measured numbers are in docs/RESULTS.md.
   Render at 1400x720, 2x scale:
 
     chrome --headless=new --hide-scrollbars --force-device-scale-factor=2 \
@@ -35,7 +35,7 @@
     background: #161616; border: 1px solid #2e2e2e; border-radius: 12px;
     padding: 12px 22px 12px 18px;
   }
-  .verdict .tick { color: #22c55e; font-size: 34px; font-weight: 700; line-height: 1; }
+  .verdict .tick { color: #f59e0b; font-size: 34px; font-weight: 700; line-height: 1; }
   .label { font-size: 11.5px; letter-spacing: 1.4px; text-transform: uppercase; color: #a3a3a3; }
   .verdict .big { font-size: 28px; font-weight: 700; line-height: 1.1; }
   .verdict .note { font-size: 12.5px; color: #a3a3a3; white-space: nowrap; }
@@ -97,11 +97,11 @@
       <div class="cmd mono">$ x500-console --demo-sim --demo-log</div>
     </div>
     <div class="verdict">
-      <div class="tick">&#10003;</div>
+      <div class="tick">!</div>
       <div>
-        <div class="label">Live ArduCopter SITL</div>
-        <div class="big">10 of 10</div>
-        <div class="note">tests passed. <b>Airframe not flown yet.</b></div>
+        <div class="label">Status</div>
+        <div class="big">UNFLOWN</div>
+        <div class="note">SITL and software model only. <b>Airframe not flown yet.</b></div>
       </div>
     </div>
   </header>
@@ -142,31 +142,31 @@
 
   <section class="stats">
     <div class="card red">
-      <div class="label">Hazard on the pad</div>
-      <div class="value">0.16 <small>s to abort</small></div>
-      <div class="detail">0.22 s when only the camera sees it. <b>Replanned and landed 0.02 m</b> from the new pad.</div>
+      <div class="label">SITL: hazard on the pad</div>
+      <div class="value">Abort <small>and replan</small></div>
+      <div class="detail">Hazard injected mid-descent, seen by lidar or camera alone. <b>Climbed, replanned</b> and landed on an offset pad.</div>
     </div>
     <div class="card blue">
-      <div class="label">GPS-denied return</div>
-      <div class="value">0.06 <small>m touchdown error</small></div>
-      <div class="detail">20.76 m home on optical flow and lidar, <b>no GPS fix</b>, visual pad lock. 39.8 s kill to touchdown.</div>
+      <div class="label">SITL: GPS-denied return</div>
+      <div class="value">Flow <small>home</small></div>
+      <div class="detail">GPS killed away from home. Returned on optical flow and lidar, <b>no GPS fix</b>, landed on a visual pad lock.</div>
     </div>
     <div class="card amber">
-      <div class="label">Pilot override</div>
-      <div class="value">0.225 <small>s to yield</small></div>
-      <div class="detail">RC mode switch to <span class="mono">YIELDED_TO_PILOT</span>. <b>0 setpoints</b> in the next 10 s.</div>
+      <div class="label">SITL: pilot override</div>
+      <div class="value">Yields <small>to the pilot</small></div>
+      <div class="detail">RC mode switch mid-orbit latches <span class="mono">YIELDED_TO_PILOT</span>. <b>No setpoint</b> follows.</div>
     </div>
     <div class="card green">
-      <div class="label">Unit and API suite</div>
-      <div class="value">1,507 <small>passed</small></div>
-      <div class="detail">13 skipped. Console binds <span class="mono">127.0.0.1</span> by default. API, video and WebSocket need the token; the static shell is public.</div>
+      <div class="label">Field console</div>
+      <div class="value">Token <small>required</small></div>
+      <div class="detail">Console binds <span class="mono">127.0.0.1</span> by default. API, video and WebSocket need the token; the static shell is public.</div>
     </div>
   </section>
 
   <footer>
     SITL: ArduCopter V4.8.0-dev, stock quad-X frame at real time, synthetic camera rendered from simulator truth, one run on 2026-12-08.
-    Unit suite: <span class="mono">pytest</span> on 2026-12-16, Windows, Python 3.12. Not flight data: the X500 V2 has not flown, and the Pi 5, OV9281 and Hailo-8 paths have not run on hardware.
-    Source: <span class="mono">docs/sitl-verification-summary.json</span>
+    Not flight data: the X500 V2 has not flown, and the Pi 5, OV9281 and Hailo-8 paths have not run on hardware.
+    Measured results: <span class="mono">docs/RESULTS.md</span>, <span class="mono">docs/sitl-verification-summary.json</span>
   </footer>
 </body>
 </html>

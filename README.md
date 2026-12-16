@@ -2,23 +2,25 @@
 
 [![CI](https://github.com/CollinCraig/x500-autonomy-stack/actions/workflows/ci.yml/badge.svg)](https://github.com/CollinCraig/x500-autonomy-stack/actions/workflows/ci.yml)
 
-Companion-computer autonomy for a Holybro X500 V2 quadcopter. A Raspberry Pi 5
-on TELEM2 of a Pixhawk 6C (ArduCopter) watches the ground through a downward
-global shutter camera, plans, and flies the vehicle in GUIDED mode. The same Pi
-serves an offline web console for an iPad: live video, a map with tap-to-fly, a
-mission planner, a parameter inspector and a flight log viewer. No internet
-needed in the field.
+Companion-computer autonomy for a Holybro X500 V2 quadcopter, so far run only
+in simulation. It is written for a Raspberry Pi 5 on TELEM2 of a Pixhawk 6C
+(ArduCopter): the Pi watches the ground through a downward global shutter
+camera, plans, and sends setpoints in GUIDED mode. The same Pi serves an
+offline web console for an iPad: live video, a map with tap-to-fly, a mission
+planner, a parameter inspector and a flight log viewer. No internet needed in
+the field.
 
-![X500 autonomy stack overview: safety envelope and SITL results](docs/assets/x500-autonomy-preview.png)
+![X500 autonomy stack overview: safety envelope and SITL scenarios](docs/assets/x500-autonomy-preview.png)
 
 ## Status
 
-The airframe has not flown yet. The carrier PCBs are in transit and hardware
-bring-up is pending.
+The airframe is unflown. Everything below ran in simulation, on a software
+model or in a browser, not on the X500 V2. The carrier PCBs are not powered on
+yet and hardware bring-up is pending.
 
 | What | Where it has run |
 | --- | --- |
-| Controllers, safety envelope, MAVLink link, EKF source switching | Live ArduCopter SITL, 10 of 10 tests passed |
+| Controllers, safety envelope, MAVLink link, EKF source switching | Live ArduCopter SITL, one recorded run |
 | Missions, GoTo, parameter read and guarded write | Live ArduCopter SITL |
 | Console server and HTTP/WebSocket API | API tests and a real server process on the bench vehicle |
 | Console pages | Headless Chromium at iPad size, driven by script hooks. Not yet on an iPad |
@@ -33,18 +35,19 @@ bring-up is pending.
 
 ## What it does
 
-Three autonomous manoeuvres:
+Three autonomous manoeuvres, so far exercised in SITL only:
 
 1. **Safe landing zone landing.** Picks a clear, flat pad from the camera and
-   the rangefinder and descends. If a hazard shows up on the pad, it aborts,
-   climbs, replans to an offset pad and lands there.
+   the rangefinder and commands the descent. If a hazard shows up on the pad,
+   it aborts, climbs, replans to an offset pad and lands there.
 2. **GPS-denied return.** Switches the EKF from GPS (source set 1) to optical
-   flow and lidar (source set 2), flies home on flow dead reckoning at low
-   altitude, searches for the home pad visually and lands on it. If no pad
-   lock comes within the search timeout, it lands on the flow estimate
+   flow and lidar (source set 2), commands the way home on flow dead reckoning
+   at low altitude, searches for the home pad visually and lands on it. If no
+   pad lock comes within the search timeout, it lands on the flow estimate
    instead.
-3. **Tap-to-inspect orbit.** Tap a point in the video. The vehicle flies a
-   nose-in orbit around it and saves eight tagged frames, one every 45 degrees.
+3. **Tap-to-inspect orbit.** Tap a point in the video. The companion commands
+   a nose-in orbit around it and saves eight tagged frames, one every 45
+   degrees.
 
 And a four-tab ground station for the everyday work around those flights:
 
@@ -215,29 +218,24 @@ latency harness commands are in [docs/REFERENCE.md](docs/REFERENCE.md#quickstart
 
 ## Verification
 
-**Live ArduCopter SITL: 10 of 10 passed.** One run on 2026-12-08, ArduCopter
-V4.8.0-dev, stock quad-X frame at real time speed, synthetic camera. Every
-number was measured on the wire or from simulator truth and written to
+**Live ArduCopter SITL.** One recorded run on 2026-12-08 (ArduCopter
+V4.8.0-dev, stock quad-X frame at real time speed, not a tuned X500 V2 model)
+covered the hazard abort on the landing pad, the GPS-kill flow return, the
+orbit, an RC override mid-orbit, a mission in AUTO, GoTo targets outside the
+fence and guarded parameter writes. All passed. The camera in that run is
+synthetic, rendered from simulator truth, so it says nothing about the
+detector on real imagery. The measured results are in
+[docs/RESULTS.md](docs/RESULTS.md) and
 [`docs/sitl-verification-summary.json`](docs/sitl-verification-summary.json).
-
-| Test | Headline result |
-| --- | --- |
-| Hazard on the landing pad | Abort 0.16 s after injection (0.22 s when only the camera sees it), relanded 0.02 m from the new pad |
-| GPS kill, flow return | 20.76 m home with no GPS fix, 0.06 m touchdown error, 39.8 s kill to touchdown |
-| Tap-to-inspect orbit | 4.00 m commanded, 4.22 m mean, 8 of 8 frames with the target in view |
-| RC override mid-orbit | Yielded 0.225 s after the switch flip, 0 setpoints in the next 10 s |
-| Mission upload and AUTO | 8 items, readback identical, landed 0.01 m from home |
-| GoTo outside the fence | 4 bad targets refused, 0 setpoints sent |
-| Guarded parameter write | Safe write confirmed by readback, protected and armed writes refused with 0 `PARAM_SET` |
 
 That SITL run predates the latency harness (2026-12-14) and the control loop
 and console hardening of 2026-12-16. Those changes are covered by the unit
 suite and have not been re-run in SITL yet.
 
-**Unit and API suite: 1,507 passed, 13 skipped** on 2026-12-16 (Windows,
-Python 3.12). Twelve skips use a shell-script stand-in for binlog-rs that only
-runs on POSIX, and one needs the real binlog-rs tool. Scenarios run on the
-bench vehicle with a stepped clock. They test the logic, not flight behaviour.
+**Unit and API suite.** `pytest` runs the scenarios on the bench vehicle
+with a stepped clock. It tests the logic, not flight behaviour. On Windows a
+few tests are skipped because they need a POSIX shell or the real binlog-rs
+tool. Counts per run are in [docs/RESULTS.md](docs/RESULTS.md).
 
 **Not verified yet:** any flight; the OV9281 and Hailo-8 on the Pi 5; the
 detector on real imagery; the deploy files and parameter overlays on real
@@ -255,6 +253,7 @@ The full list, per-test tables and known limitations are in
 - [Security model](docs/REFERENCE.md#security-model)
 - [Vision-to-safety latency harness](docs/REFERENCE.md#vision-to-safety-latency-harness): stages, exit codes, example output
 - [Verification](docs/REFERENCE.md#verification): every SITL table, what SITL can't show, known limitations
+- [Results](docs/RESULTS.md): headline SITL numbers and test suite counts
 - [Safety and fault handling](docs/REFERENCE.md#safety-and-fault-handling)
 - [Repository layout](docs/REFERENCE.md#repository-layout)
 
