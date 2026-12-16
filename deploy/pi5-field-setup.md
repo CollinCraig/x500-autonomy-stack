@@ -184,7 +184,7 @@ Props-off acceptance for the companion, with the autopilot powered:
 2. Read the console token once on the Pi: `sudo cat /var/lib/x500/console-token`.
    Open Safari at `http://<pi address>:8080/?token=<token>`. The console sets
    a cookie and drops the token from the address. Every route needs the
-   token; see "Security model" in the README.
+   token; see "Security model" in docs/REFERENCE.md.
 3. Share, then **Add to Home Screen**. The console then opens full screen
    with no browser chrome, in landscape or portrait. If the home screen app
    shows the sign-in form, enter the token there once.
