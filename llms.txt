@@ -11,7 +11,7 @@ License: [MIT](LICENSE)
 
 - Install: `python -m pip install -e ".[dev]"`
 - Bench vehicle with a demo flight log: `x500-console --demo-sim --demo-log`
-- ArduCopter simulator: `x500-console --sitl` (see [README](README.md) for setup).
+- ArduCopter simulator (against a running SITL instance): `x500-console --connect tcp:127.0.0.1:5760 --sitl` (see [README](README.md) and [REFERENCE](docs/REFERENCE.md) for setup).
 - Vehicle connection: `x500-console --connect udpin:127.0.0.1:14551 --camera auto --detector auto`
 - Unit and API: `pytest`
 - Bench server smoke tests: `pytest tests/smoke -m smoke`
@@ -44,14 +44,16 @@ Under [`src/x500_companion/`](src/x500_companion/):
 - [params/](params/): airframe, SITL and battery parameter overlays.
 - [deploy/](deploy/): companion setup and service configuration.
 - [tests/](tests/): unit, API, bench smoke and live SITL suites.
-- [docs/](docs/): verification summary, API schema and console screenshots.
+- [docs/](docs/): [reference manual](docs/REFERENCE.md), verification summary, API schema and console screenshots.
 - [scripts/](scripts/): publication audit, exports and screenshot capture.
 
 ## Verification
 
-- 10/10 live ArduCopter V4.8.0-dev SITL tests passed in the recorded run.
+- 10/10 live ArduCopter V4.8.0-dev SITL tests passed in the 2026-12-08 recorded run
+  (not yet re-run after later latency-harness and security-hardening changes).
   See [SITL verification summary](docs/sitl-verification-summary.json).
-- 1,381 unit and smoke tests passed, with one skip for the optional binlog-rs tool.
+- 1,507 unit and API tests passed (13 skipped on Windows: 12 POSIX shell-wrapper tests
+  and 1 optional binlog-rs test) and 15/15 bench smoke tests passed.
 - Latency harness: offline mode is deterministic and its latencies come from a seeded
   model, not from hardware. Bench mode was checked for protocol agreement against a real
   mavguard-rs process on a development PC with a stand-in autopilot. It has not run on the
