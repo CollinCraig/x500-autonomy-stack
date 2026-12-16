@@ -17,6 +17,18 @@ can therefore never keep the console HOLD and RTL buttons or the geofence,
 battery and link checks from running. If the tick itself keeps failing, the
 loop failsafe in _run takes over.
 
+Logging never stands between a decision and the link. Every safety path sends
+its mode request first and records the event afterwards, and every event goes
+through _event, which counts a recorder fault (a full SD card, a closed file)
+instead of raising it.
+
+Safety precedence: the pilot outranks the safety envelope, and the envelope
+outranks the console operator. A safety RTL or LAND (envelope, RTL fallback,
+loop failsafe) is never replaced or downgraded by an operator RTL, LAND, HOLD
+or re-engage; only an operator LAND may replace a safety RTL, and it is then
+followed up as a safety request. A mode the operator requests while the pilot
+has control is retried within MODE_CHANGE_GRACE_S and then dropped.
+
 Controllers never reach the link directly. Operator commands are queued and
 executed inside the tick, so the loop stays single-threaded and repeatable.
 
@@ -86,9 +98,10 @@ MISSION_LATE_START_S = 10.0
 MODE_CHANGE_GRACE_S = 4.0
 # A failing tick stage is logged at most this often.
 STAGE_ERROR_LOG_S = 2.0
-# Consecutive perception faults before a vision-dependent manoeuvre is stopped.
+# Consecutive perception faults before a vision-dependent manoeuvre is stopped
+# (Controller.vision_dependent: the SLZ landing, the orbit and the visual home
+# landing of the GPS-denied return).
 PERCEPTION_FAULT_ABORT = 3
-VISION_CONTROLLERS = frozenset({"slz_landing", "standoff_orbit"})
 # Consecutive control loop exceptions before the loop failsafe takes over.
 LOOP_FAILSAFE_ERRORS = 5
 # Safety mode requests (RTL, LAND): resend period, how long RTL may stay
@@ -118,6 +131,7 @@ _EVENT_SEVERITY = {
     "SAFETY_MODE_UNCONFIRMED": 2,
     "SAFETY_MODE_FALLBACK": 2,
     "STAGE_ERROR": 3,
+    "RECORDER_ERROR": 3,
     "PERCEPTION_FAULT": 3,
     "SAFETY_MODE_RETRY": 4,
     "HAZARD_ABORT": 3,
@@ -230,6 +244,13 @@ class Orchestrator:
         # vehicle was in, the reason, first and last send time, attempts.
         self._safety_mode: dict[str, Any] | None = None
         self.safety_mode_alarm = ""
+        # The RTL or LAND a safety request put in force. It outlives the
+        # request (which ends when the mode is reported) until the vehicle
+        # lands or leaves that mode on the pilot's command.
+        self._safety_latch = ""
+        # Recorder faults that _event absorbed, and when one was last shown.
+        self.recorder_errors = 0
+        self._recorder_error_t = -1e9
 
     # Frames -------------------------------------------------------------
 
@@ -358,15 +379,39 @@ class Orchestrator:
             self._step_safety_mode(now)
             frame = self._perceive_guarded(state, now)
             self._control(verdict, frame, now, dt)
-            reason = self.active.reason if self.active is not None else self.fault_reason
-            name = self.active.name if self.active is not None else None
-            self.recorder.update(now, state, self.autonomy_state, name, reason)
-            self.recorder.sample(now, state, self.autonomy_state)
-            if self._save_pending:
-                # Saved after the recorder has logged the final transition.
-                self._save_pending = False
-                self.recorder.save(state, self.client.setpoints_sent, self.safety.clamp_count)
+            # The recorder comes after every decision of the tick, and a
+            # recorder fault (a full SD card) is logged, never raised.
+            self._guarded("recorder", now, self._record, state, now)
             self._publish(now)
+
+    def _record(self, state: VehicleState, now: float) -> None:
+        reason = self.active.reason if self.active is not None else self.fault_reason
+        name = self.active.name if self.active is not None else None
+        self.recorder.update(now, state, self.autonomy_state, name, reason)
+        self.recorder.sample(now, state, self.autonomy_state)
+        if self._save_pending:
+            # Saved after the recorder has logged the final transition.
+            self._save_pending = False
+            self.recorder.save(state, self.client.setpoints_sent, self.safety.clamp_count)
+
+    def _event(self, now: float, kind: str, message: str, data: dict[str, Any] | None = None) -> None:
+        """Record an event without ever raising.
+
+        The recorder writes to the SD card. A full card or a closed file must
+        never hold up a mode request or a failsafe, so a recorder fault here is
+        counted and shown in the console log (rate limited), and the caller
+        carries on.
+        """
+        try:
+            self.recorder.event(now, kind, message, data)
+        except Exception as exc:  # never let logging block the control path
+            self.recorder_errors += 1
+            if now - self._recorder_error_t >= STAGE_ERROR_LOG_S:
+                self._recorder_error_t = now
+                try:
+                    self._log(3, "RECORDER_ERROR: %s not recorded: %s" % (kind, exc), "companion", self.recorder._rel(now))
+                except Exception:
+                    pass
 
     def _guarded(self, stage: str, now: float, fn: Callable[..., Any], *args: Any) -> Any:
         """Run one tick stage. An exception is logged and the tick goes on."""
@@ -382,10 +427,15 @@ class Orchestrator:
         if now - self._stage_error_t.get(stage, -1e9) >= STAGE_ERROR_LOG_S:
             self._stage_error_t[stage] = now
             kind = "PERCEPTION_FAULT" if stage == "perception" else "STAGE_ERROR"
-            self.recorder.event(now, kind, "%s failed: %s" % (stage, exc), {"stage": stage, "count": count})
+            self._event(now, kind, "%s failed: %s" % (stage, exc), {"stage": stage, "count": count})
 
     def _perceive_guarded(self, state: VehicleState, now: float) -> CameraFrame | None:
-        """Perception with fault isolation. A fault returns no frame."""
+        """Perception with fault isolation. A fault returns no frame.
+
+        PERCEPTION_FAULT_ABORT faults in a row stop any manoeuvre that needs
+        the camera in its current state (Controller.vision_dependent), the
+        visual home landing of the GPS-denied return included, with HOLD.
+        """
         try:
             frame = self._perceive(state, now)
         except Exception as exc:  # camera, detector, fusion or encoder fault
@@ -393,18 +443,21 @@ class Orchestrator:
             self._last_frame_t = now
             self.perception_faults += 1
             self._perception_fault_run += 1
-            self._stage_error("perception", now, exc)
             active = self.active
-            if (
+            stop = (
                 self._perception_fault_run >= PERCEPTION_FAULT_ABORT
                 and active is not None
                 and active.active
-                and active.name in VISION_CONTROLLERS
-            ):
-                reason = "PERCEPTION_FAULT"
+                and active.vision_dependent()
+            )
+            reason = "PERCEPTION_FAULT"
+            if stop:
+                # Stop first, log after: logging can never hold up the HOLD.
                 self._abort_active("HOLD", now, reason)
                 self._enter_hold(now, reason)
-                self.recorder.event(
+            self._stage_error("perception", now, exc)
+            if stop:
+                self._event(
                     now, "SAFETY_HOLD", "camera or detector failing, vision manoeuvre stopped", {"reasons": [reason]}
                 )
             return None
@@ -495,7 +548,7 @@ class Orchestrator:
                 self.fault_reason = "pilot selected %s" % state.mode
                 self.recorder.override_count += 1
                 age = None if self.client.last_setpoint_t < 0 else round(now - self.client.last_setpoint_t, 3)
-                self.recorder.event(
+                self._event(
                     now,
                     "PILOT_OVERRIDE",
                     "flight mode left GUIDED, autonomy yielded",
@@ -507,32 +560,36 @@ class Orchestrator:
                 self.supervisor = "FAULT"
                 self.fault_reason = "LINK_LOST"
                 self.recorder.link_losses += 1
-                self.recorder.event(now, "LINK_LOST", "autopilot heartbeat timed out, autonomy disengaged")
+                self._event(now, "LINK_LOST", "autopilot heartbeat timed out, autonomy disengaged")
         elif action == SafetyAction.LAND:
-            self._abort_active("FAULT", now, ",".join(verdict.reasons))
-            self._request_safety_mode("LAND", now, ",".join(verdict.reasons))
+            reasons = ",".join(verdict.reasons)
+            # The mode request goes out first: nothing after it can hold it up.
+            self._request_safety_mode("LAND", now, reasons)
+            self._abort_active("FAULT", now, reasons)
             self.supervisor = "FAULT"
-            self.fault_reason = ",".join(verdict.reasons)
-            self.recorder.event(now, "SAFETY_LAND", "safety envelope commanded LAND", {"reasons": verdict.reasons})
+            self.fault_reason = reasons
+            self._event(now, "SAFETY_LAND", "safety envelope commanded LAND", {"reasons": verdict.reasons})
         elif action == SafetyAction.RTL:
             if self.supervisor != "RTL":
-                self._abort_active("RTL", now, ",".join(verdict.reasons))
+                reasons = ",".join(verdict.reasons)
                 # Without a GPS position RTL cannot navigate. Land instead.
                 if state.ekf_source_set != 1 or not state.gps_ok:
-                    self._request_safety_mode("LAND", now, ",".join(verdict.reasons))
+                    self._request_safety_mode("LAND", now, reasons)
+                    self._abort_active("RTL", now, reasons)
                     self.supervisor = "FAULT"
-                    self.fault_reason = ",".join(verdict.reasons) + " (GPS-denied: LAND)"
-                    self.recorder.event(now, "SAFETY_LAND", "safety envelope commanded LAND", {"reasons": verdict.reasons})
+                    self.fault_reason = reasons + " (GPS-denied: LAND)"
+                    self._event(now, "SAFETY_LAND", "safety envelope commanded LAND", {"reasons": verdict.reasons})
                 else:
-                    self._request_safety_mode("RTL", now, ",".join(verdict.reasons))
+                    self._request_safety_mode("RTL", now, reasons)
+                    self._abort_active("RTL", now, reasons)
                     self.supervisor = "RTL"
-                    self.fault_reason = ",".join(verdict.reasons)
-                    self.recorder.event(now, "SAFETY_RTL", "safety envelope commanded RTL", {"reasons": verdict.reasons})
+                    self.fault_reason = reasons
+                    self._event(now, "SAFETY_RTL", "safety envelope commanded RTL", {"reasons": verdict.reasons})
         elif action == SafetyAction.HOLD:
             if self.active is not None and self.active.active:
                 self._abort_active("HOLD", now, ",".join(verdict.reasons))
                 self._enter_hold(now, ",".join(verdict.reasons))
-                self.recorder.event(now, "SAFETY_HOLD", "safety envelope commanded HOLD", {"reasons": verdict.reasons})
+                self._event(now, "SAFETY_HOLD", "safety envelope commanded HOLD", {"reasons": verdict.reasons})
         if self.supervisor == "RTL" and not state.armed and state.last_heartbeat_t >= 0:
             self.supervisor = "IDLE"
 
@@ -558,10 +615,17 @@ class Orchestrator:
 
         A request from the safety envelope (operator=False) also falls back
         from RTL to LAND, and keeps the mode it left in the expected set
-        while it retries, so the wait is not taken for a pilot override. An
-        operator request is resent and alarmed only: the operator chose the
-        mode, and when the vehicle does not follow, the companion stands
-        down after the normal grace as before.
+        while it retries, so the wait is not taken for a pilot override. It
+        latches the mode (see _safety_mode_in_force), so no operator request
+        can replace or downgrade it. An operator request is resent and
+        alarmed only: the operator chose the mode, and when the vehicle does
+        not follow, the companion stands down after the normal grace as
+        before. One made while the pilot has control is retried only within
+        MODE_CHANGE_GRACE_S.
+
+        Nothing is logged here. The request is stored in memory first, so a
+        send that raises is still resent by _step_safety_mode, and the mode
+        command goes out before the caller does anything else.
         """
         mode = self.state.mode
         self._safety_mode = {
@@ -576,12 +640,70 @@ class Orchestrator:
             "yielded": self.safety.yielded,
         }
         self.safety_mode_alarm = ""
+        if not operator:
+            self._safety_latch = name
         self._mode_grace = (frozenset({mode}), now + MODE_CHANGE_GRACE_S)
         self.client.set_mode(name)
 
-    def _clear_safety_mode(self) -> None:
+    def _clear_safety_mode(self, release_latch: bool = True) -> None:
+        """Stop following up the mode request. release_latch=False keeps a
+        confirmed safety mode in force (see _safety_mode_in_force)."""
         self._safety_mode = None
         self.safety_mode_alarm = ""
+        if release_latch:
+            self._safety_latch = ""
+
+    def _safety_mode_in_force(self) -> str:
+        """The safety RTL or LAND in force, or "".
+
+        In force means requested by the safety envelope, the RTL fallback or
+        the loop failsafe, and either still being followed up or reported by
+        the vehicle and not yet ended (landed, or left on the pilot's
+        command).
+        """
+        request = self._safety_mode
+        if request is not None and not request["operator"]:
+            return str(request["mode"])
+        return self._safety_latch
+
+    def _safety_reason(self) -> str:
+        request = self._safety_mode
+        if request is not None and not request["operator"]:
+            return str(request["reason"])
+        return self.fault_reason
+
+    def _operator_safety_mode(self, name: str, now: float) -> dict[str, Any] | None:
+        """Safety precedence for an operator RTL or LAND.
+
+        A safety RTL or LAND outranks the console. An operator request never
+        replaces it, so its LAND fallback, its resends and its alarm stay
+        active: the same mode is already being flown and followed up, and an
+        RTL never downgrades a safety LAND. Only an operator LAND may replace
+        a safety RTL, because LAND is the safer of the two, and it is then
+        taken over as a safety request. Returns the command result when the
+        safety mode decides the outcome, None when no safety mode is in force.
+        """
+        in_force = self._safety_mode_in_force()
+        if not in_force:
+            return None
+        reason = self._safety_reason()
+        if name == in_force:
+            return {"ok": True, "message": "%s is already commanded by the safety envelope (%s)" % (name, reason)}
+        if in_force == "LAND":
+            return {"ok": False, "message": "safety LAND in progress (%s): %s refused" % (reason, name)}
+        self._request_safety_mode("LAND", now, "%s, operator LAND" % reason)
+        return {"ok": True, "message": "LAND commanded, it replaces the safety RTL (%s)" % reason}
+
+    def _refuse_during_safety_mode(self, what: str) -> dict[str, Any] | None:
+        """A refusal while a safety RTL or LAND is in force, else None."""
+        in_force = self._safety_mode_in_force()
+        if not in_force:
+            return None
+        return {
+            "ok": False,
+            "message": "safety %s in progress (%s): %s refused, the pilot can take over with the transmitter"
+            % (in_force, self._safety_reason(), what),
+        }
 
     def _mode_refused_since(self, t: float) -> bool:
         """True when the autopilot refused a DO_SET_MODE sent at or after t."""
@@ -591,20 +713,29 @@ class Orchestrator:
         )
 
     def _step_safety_mode(self, now: float) -> None:
+        """Follow up the pending RTL or LAND request.
+
+        Every branch that commands the vehicle does so before it updates the
+        bookkeeping or logs anything, and _event never raises, so a recorder
+        fault cannot hold up a resend or the LAND fallback.
+        """
         request = self._safety_mode
-        if request is None:
-            return
         s = self.state
+        if request is None:
+            self._step_safety_latch()
+            return
         name = request["mode"]
+        attempts = request["attempts"]
         if s.mode in SAFETY_MODE_CONFIRMS[name]:
-            if request["attempts"] > 1 or request["alarm"]:
-                self.recorder.event(
+            # Reported: the follow-up ends, a safety mode stays in force.
+            self._clear_safety_mode(release_latch=False)
+            if attempts > 1 or request["alarm"]:
+                self._event(
                     now,
                     "SAFETY_MODE_CONFIRMED",
-                    "%s confirmed after %d requests" % (name, request["attempts"]),
-                    {"mode": s.mode, "attempts": request["attempts"]},
+                    "%s confirmed after %d requests" % (name, attempts),
+                    {"mode": s.mode, "attempts": attempts},
                 )
-            self._clear_safety_mode()
             return
         if s.last_heartbeat_t >= 0.0 and not s.armed:
             # Disarmed: there is nothing left to return or land.
@@ -613,50 +744,78 @@ class Orchestrator:
         if s.mode != request["from_mode"]:
             # The vehicle went to a mode the companion did not ask for: the
             # pilot has taken over, and the companion never fights the pilot.
-            self.recorder.event(
+            self._clear_safety_mode()
+            self._event(
                 now, "SAFETY_MODE_OVERRIDDEN", "%s request dropped, pilot selected %s" % (name, s.mode), {"mode": s.mode}
             )
-            self._clear_safety_mode()
             return
         if self.safety.yielded and not request["yielded"]:
             # The companion stood down after the request: it no longer commands the vehicle.
-            self.recorder.event(now, "SAFETY_MODE_OVERRIDDEN", "%s request dropped, yielded to the pilot" % name, {"mode": s.mode})
             self._clear_safety_mode()
+            self._event(now, "SAFETY_MODE_OVERRIDDEN", "%s request dropped, yielded to the pilot" % name, {"mode": s.mode})
+            return
+        operator = request["operator"]
+        if operator and request["yielded"] and now - request["first_t"] >= MODE_CHANGE_GRACE_S:
+            # Requested while the pilot had control: retried within the mode
+            # change grace, never after it. The pilot keeps the vehicle.
+            self._clear_safety_mode()
+            self._event(
+                now,
+                "SAFETY_MODE_OVERRIDDEN",
+                "%s not reported within %.0f s while yielded, request dropped, the pilot keeps control"
+                % (name, MODE_CHANGE_GRACE_S),
+                {"mode": s.mode, "attempts": attempts},
+            )
             return
         if s.heartbeat_age(now) > self.config.safety.heartbeat_timeout_s:
             # Nothing can be confirmed without a heartbeat. Resume when it is back.
             return
         refused = self._mode_refused_since(request["first_t"])
-        operator = request["operator"]
         if name == "RTL" and not operator and (refused or now - request["first_t"] >= SAFETY_RTL_CONFIRM_S):
             why = "refused by the autopilot" if refused else "not confirmed within %.0f s" % SAFETY_RTL_CONFIRM_S
             reason = request["reason"]
-            self.recorder.event(now, "SAFETY_MODE_FALLBACK", "RTL %s, LAND requested" % why, {"reason": reason})
+            # LAND goes out first. Nothing below can hold it up.
+            self._request_safety_mode("LAND", now, reason)
             self._abort_active("FAULT", now, reason)
             self.supervisor = "FAULT"
             self.fault_reason = "%s (RTL %s: LAND)" % (reason, why)
-            self._request_safety_mode("LAND", now, reason)
+            self._event(now, "SAFETY_MODE_FALLBACK", "RTL %s, LAND requested" % why, {"reason": reason})
             return
+        due = now - request["t_sent"] >= SAFETY_MODE_RESEND_S
+        if due:
+            request["t_sent"] = now
+            request["attempts"] = attempts + 1
+            if not operator:
+                self._mode_grace = (frozenset({request["from_mode"]}), now + MODE_CHANGE_GRACE_S)
+            self.client.set_mode(name)
         if refused and not request["alarm"]:
             self._raise_mode_alarm(request, now, "refused by the autopilot")
-        if now - request["t_sent"] < SAFETY_MODE_RESEND_S:
-            return
-        if request["attempts"] >= SAFETY_MODE_MAX_ATTEMPTS and not request["alarm"]:
-            self._raise_mode_alarm(request, now, "not confirmed after %d requests" % request["attempts"])
-        request["t_sent"] = now
-        request["attempts"] += 1
-        if not operator:
-            self._mode_grace = (frozenset({request["from_mode"]}), now + MODE_CHANGE_GRACE_S)
-        self.client.set_mode(name)
-        if request["attempts"] <= 3:
-            self.recorder.event(
+        elif due and attempts >= SAFETY_MODE_MAX_ATTEMPTS and not request["alarm"]:
+            self._raise_mode_alarm(request, now, "not confirmed after %d requests" % attempts)
+        if due and request["attempts"] <= 3:
+            self._event(
                 now, "SAFETY_MODE_RETRY", "%s not reported yet, request %d" % (name, request["attempts"]), {"mode": s.mode}
             )
+
+    def _step_safety_latch(self) -> None:
+        """End a confirmed safety mode once the vehicle has landed or left it.
+
+        With no request pending, a vehicle outside the latched mode was put
+        there by the pilot (or by an explicit console mode choice), which
+        outranks the safety envelope.
+        """
+        latch = self._safety_latch
+        if not latch:
+            return
+        s = self.state
+        landed = s.last_heartbeat_t >= 0.0 and not s.armed
+        if landed or s.mode not in SAFETY_MODE_CONFIRMS[latch]:
+            self._safety_latch = ""
 
     def _raise_mode_alarm(self, request: dict[str, Any], now: float, why: str) -> None:
         request["alarm"] = True
         self.safety_mode_alarm = "%s %s: vehicle still in %s" % (request["mode"], why, self.state.mode)
-        self.recorder.event(
+        self._event(
             now,
             "SAFETY_MODE_UNCONFIRMED",
             self.safety_mode_alarm,
@@ -704,7 +863,7 @@ class Orchestrator:
 
     def _apply_output(self, out: ControlOutput, now: float, send_setpoint: bool) -> None:
         for event in out.events:
-            self.recorder.event(now, event.kind, event.message, event.data)
+            self._event(now, event.kind, event.message, event.data)
         for action in out.actions:
             self._apply_action(action, now)
         if out.setpoint is not None and send_setpoint:
@@ -713,30 +872,30 @@ class Orchestrator:
     def _apply_action(self, action: Action, now: float) -> None:
         if action.kind == "set_mode":
             self.client.set_mode(str(action.value))
-            self.recorder.event(now, "MODE_REQUEST", "companion requested %s" % action.value)
+            self._event(now, "MODE_REQUEST", "companion requested %s" % action.value)
         elif action.kind == "set_ekf_source":
             self.client.set_ekf_source_set(int(action.value))
-            self.recorder.event(now, "EKF_SOURCE_REQUEST", "requested EKF source set %d" % action.value)
+            self._event(now, "EKF_SOURCE_REQUEST", "requested EKF source set %d" % action.value)
         elif action.kind == "sim_gps":
             if self.config.sim_commands:
                 enable = bool(action.value)
                 # Current SITL name first, then the pre-4.6 name.
                 self.client.param_set("SIM_GPS1_ENABLE", 1.0 if enable else 0.0)
                 self.client.param_set("SIM_GPS_DISABLE", 0.0 if enable else 1.0)
-                self.recorder.event(now, "SIM_GPS", "simulated GPS %s" % ("enabled" if enable else "disabled"))
+                self._event(now, "SIM_GPS", "simulated GPS %s" % ("enabled" if enable else "disabled"))
             else:
-                self.recorder.event(now, "SIM_GPS_IGNORED", "simulated GPS control is disabled outside simulation")
+                self._event(now, "SIM_GPS_IGNORED", "simulated GPS control is disabled outside simulation")
         elif action.kind == "change_speed":
             speed = min(float(action.value), self.config.safety.max_horizontal_speed_ms)
             self.client.change_speed(speed)
-            self.recorder.event(now, "SPEED_REQUEST", "requested %.1f m/s" % speed)
+            self._event(now, "SPEED_REQUEST", "requested %.1f m/s" % speed)
 
     def _send(self, setpoint: Setpoint, now: float) -> None:
-        filtered, notes = self.safety.filter_setpoint(setpoint, self.state)
+        filtered, notes = self.safety.filter_setpoint(setpoint, self.state, now)
         for note in notes:
             if now - self._note_times.get(note, -1e9) >= 2.0:
                 self._note_times[note] = now
-                self.recorder.event(now, "SAFETY_CLAMP", note)
+                self._event(now, "SAFETY_CLAMP", note)
         if filtered.kind == "global":
             self.client.send_position_target_global(filtered.lat, filtered.lon, filtered.alt_m, filtered.yaw)
         elif filtered.kind == "position":
@@ -784,7 +943,7 @@ class Orchestrator:
             if name in SIM_COMMANDS and not self.config.sim_commands:
                 return {"ok": False, "message": "%s is only available in simulation" % name}
             result = handler(now, **params)
-            self.recorder.event(now, "COMMAND", "%s: %s" % (name, result.get("message", "")), {"ok": result.get("ok")})
+            self._event(now, "COMMAND", "%s: %s" % (name, result.get("message", "")), {"ok": result.get("ok")})
             return result
 
     def _can_start(self, now: float) -> tuple[bool, str]:
@@ -796,6 +955,9 @@ class Orchestrator:
             return False, "busy: AUTO mission in progress (HOLD first)"
         if self.supervisor == "FAULT":
             return False, "FAULT (%s): re-engage required" % self.fault_reason
+        in_force = self._safety_mode_in_force()
+        if in_force:
+            return False, "safety %s in progress (%s)" % (in_force, self._safety_reason())
         return self.safety.can_start(self.state, now)
 
     def _activate(self, controller: Controller) -> None:
@@ -880,6 +1042,10 @@ class Orchestrator:
         s = self.state
         if self.safety.yielded:
             return {"ok": False, "message": "YIELDED_TO_PILOT: the pilot has control"}
+        # A HOLD would cancel a safety RTL or LAND that is not reported yet.
+        refused = self._refuse_during_safety_mode("HOLD")
+        if refused is not None:
+            return refused
         if self.supervisor == "MISSION":
             self._clear_safety_mode()
             # The companion put the vehicle in AUTO, so it may take it back out.
@@ -896,7 +1062,7 @@ class Orchestrator:
             self._guided_request_t = now
             self._mode_grace = (frozenset({s.mode, "AUTO"}), now + MODE_CHANGE_GRACE_S)
             self.client.set_mode("GUIDED")
-            self.recorder.event(
+            self._event(
                 now, "MISSION_ABORT", "operator aborted the AUTO mission, GUIDED requested", {"mode": s.mode}
             )
             return {"ok": True, "message": "mission aborted, holding position in GUIDED"}
@@ -946,7 +1112,7 @@ class Orchestrator:
         # 1. The envelope: refuse the target before anything touches the link.
         check = self.safety.check_target(float(lat), float(lon), alt, self.state)
         if not check.ok:
-            self.recorder.event(
+            self._event(
                 now, "GOTO_REJECTED", check.message, {"code": check.code, "lat": lat, "lon": lon, "alt_m": alt}
             )
             return {**check.to_dict(), "rejected": True}
@@ -1029,6 +1195,11 @@ class Orchestrator:
             return {"ok": False, "message": "mode must be one of %s" % ", ".join(sorted(OPERATOR_MODES))}
         if self.state.heartbeat_age(now) > self.config.safety.heartbeat_timeout_s:
             return {"ok": False, "message": "no autopilot heartbeat"}
+        if name in SAFETY_MODE_CONFIRMS:
+            # An operator RTL or LAND never replaces a safety RTL or LAND.
+            decided = self._operator_safety_mode(name, now)
+            if decided is not None:
+                return decided
         if name != "GUIDED":
             # Leaving GUIDED from the console ends any manoeuvre, like the transmitter switch.
             self._abort_active("IDLE", now, "operator selected %s" % name)
@@ -1098,7 +1269,7 @@ class Orchestrator:
         self.fault_reason = ""
         self._hold_until = -1.0
         self._mode_grace = (frozenset({"GUIDED", s.mode}), now + MISSION_START_GRACE_S)
-        self.recorder.event(now, "MISSION_START", "AUTO mission start requested", {"items": len(items)})
+        self._event(now, "MISSION_START", "AUTO mission start requested", {"items": len(items)})
         return {
             "ok": True,
             "code": "OK",
@@ -1123,7 +1294,7 @@ class Orchestrator:
                 run["auto_t"] = now
                 self.supervisor = "MISSION"
                 self.fault_reason = ""
-                self.recorder.event(
+                self._event(
                     now,
                     "MISSION_ACTIVE",
                     "vehicle entered AUTO late, mission supervision resumed",
@@ -1137,14 +1308,14 @@ class Orchestrator:
             if s.mode == "AUTO":
                 run["started"] = True
                 run["auto_t"] = now
-                self.recorder.event(
+                self._event(
                     now, "MISSION_ACTIVE", "vehicle is in AUTO", {"latency_s": round(now - run["t0"], 2)}
                 )
             elif now - run["t0"] > MISSION_START_GRACE_S - 0.5:
                 run["late_until"] = now + MISSION_LATE_START_S
                 self.supervisor = "IDLE"
                 self.fault_reason = "mission start was not accepted by the autopilot"
-                self.recorder.event(now, "MISSION_REJECTED", self.fault_reason, {"mode": s.mode})
+                self._event(now, "MISSION_REJECTED", self.fault_reason, {"mode": s.mode})
             elif now - run["last_request"] >= 1.0:
                 run["last_request"] = now
                 run["requests"] += 1
@@ -1157,7 +1328,7 @@ class Orchestrator:
         # Sequence 0 is the home slot: the autopilot reports it until the first item is loaded.
         if s.mission_seq != run["seq"] and s.mission_seq >= 1:
             run["seq"] = s.mission_seq
-            self.recorder.event(
+            self._event(
                 now,
                 "MISSION_ITEM",
                 "mission item %d active" % s.mission_seq,
@@ -1168,7 +1339,7 @@ class Orchestrator:
             # Several items can be reported between two ticks: log each one.
             run["reached"] = s.mission_reached_count
             for seq in list(s.mission_reached_log)[-fresh:]:
-                self.recorder.event(now, "MISSION_ITEM_REACHED", "mission item %d reached" % seq, {"seq": seq})
+                self._event(now, "MISSION_ITEM_REACHED", "mission item %d reached" % seq, {"seq": seq})
         if not s.armed:
             self._finish_mission(now, "landed and disarmed")
         elif s.mission_state == "COMPLETE" and now - run["auto_t"] > 2.0:
@@ -1180,7 +1351,7 @@ class Orchestrator:
         self.supervisor = "IDLE"
         self.fault_reason = ""
         self._save_pending = True
-        self.recorder.event(
+        self._event(
             now,
             "MISSION_COMPLETE",
             "AUTO mission finished: %s" % reason,
@@ -1195,7 +1366,7 @@ class Orchestrator:
 
     def _note(self, kind: str, message: str, data: dict[str, Any] | None = None) -> None:
         with self._lock:
-            self.recorder.event(self.clock(), kind, message, data)
+            self._event(self.clock(), kind, message, data)
 
     def mission_validate(self, items: list[MissionItem]) -> dict[str, Any]:
         """Validation and planning metrics for a mission against the current home."""
@@ -1372,6 +1543,10 @@ class Orchestrator:
     def _cmd_rtl(self, now: float) -> dict[str, Any]:
         if self.state.heartbeat_age(now) > self.config.safety.heartbeat_timeout_s:
             return {"ok": False, "message": "no autopilot heartbeat"}
+        # An operator RTL never replaces a safety RTL or LAND.
+        decided = self._operator_safety_mode("RTL", now)
+        if decided is not None:
+            return decided
         self._abort_active("RTL", now, "operator RTL")
         self._request_safety_mode("RTL", now, "operator RTL", operator=True)
         if not self.safety.yielded:
@@ -1380,6 +1555,12 @@ class Orchestrator:
         return {"ok": True, "message": "RTL commanded"}
 
     def _cmd_engage(self, now: float) -> dict[str, Any]:
+        request = self._safety_mode
+        if request is not None and not request["operator"]:
+            # Re-engaging would cancel a safety RTL or LAND that is not reported yet.
+            refused = self._refuse_during_safety_mode("re-engage")
+            if refused is not None:
+                return refused
         ok, why = self.safety.request_engage(self.state, now)
         if ok:
             self._clear_safety_mode()
@@ -1405,7 +1586,7 @@ class Orchestrator:
                 base = self.local_to_world(s.north, s.east)
             north, east = base[0] + 0.25, base[1] + 0.15
         obstacle = self.world.inject_obstacle(float(north), float(east), float(size_m), float(height_m))
-        self.recorder.event(now, "HAZARD_INJECTED", "obstacle placed in the scene", obstacle.to_dict())
+        self._event(now, "HAZARD_INJECTED", "obstacle placed in the scene", obstacle.to_dict())
         return {"ok": True, "message": "hazard injected at (%.1f, %.1f)" % (north, east), "obstacle": obstacle.to_dict()}
 
     def _cmd_clear_hazards(self, now: float) -> dict[str, Any]:
@@ -1422,9 +1603,14 @@ class Orchestrator:
         return {"ok": True, "message": "simulation takeoff started"}
 
     def _cmd_land_now(self, now: float) -> dict[str, Any]:
+        decided = self._operator_safety_mode("LAND", now)
+        if decided is not None:
+            return decided
         self._abort_active("IDLE", now, "operator LAND")
         self._request_safety_mode("LAND", now, "operator LAND", operator=True)
-        self.supervisor = "IDLE"
+        if not self.safety.yielded and self.supervisor != "FAULT":
+            # A LAND sent while yielded or latched in FAULT keeps that latch.
+            self.supervisor = "IDLE"
         return {"ok": True, "message": "LAND commanded"}
 
     def _step_takeoff(self, now: float) -> None:
@@ -1690,10 +1876,7 @@ class Orchestrator:
         """Count a failed tick. After LOOP_FAILSAFE_ERRORS in a row, run the loop failsafe."""
         self._loop_errors += 1
         now = self.clock()
-        try:
-            self.recorder.event(now, "LOOP_ERROR", "control loop error: %s" % exc, {"consecutive": self._loop_errors})
-        except Exception:  # the recorder may be what is failing
-            pass
+        self._event(now, "LOOP_ERROR", "control loop error: %s" % exc, {"consecutive": self._loop_errors})
         if self._loop_errors >= LOOP_FAILSAFE_ERRORS:
             self._loop_failsafe(now, exc)
 
@@ -1703,7 +1886,10 @@ class Orchestrator:
         Uses as little of the stack as possible: if the companion was
         commanding or supervising the vehicle, request RTL (or LAND without
         GPS) directly, stop every manoeuvre and latch FAULT. The mode request
-        is followed up on every failed tick, because tick() cannot do it.
+        goes out before anything else, keeps a safety RTL or LAND that is
+        already in force, and is followed up on every failed tick, because
+        tick() cannot do it. Each step is isolated, so neither a broken
+        controller nor a failing recorder can stop the next one.
         """
         with self._lock:
             if not self._loop_failsafe_active:
@@ -1712,24 +1898,27 @@ class Orchestrator:
                     engaged = self._engaged()
                 except Exception:
                     engaged = True
+                reason = "LOOP_FAULT: %s" % exc
+                try:
+                    if (
+                        engaged
+                        and self.supervisor != "FAULT"
+                        and not self.safety.yielded
+                        and self.state.armed
+                        and not self._safety_mode_in_force()
+                    ):
+                        self._request_safety_mode(self._safety_fallback_mode(), now, reason)
+                except Exception:
+                    pass
                 try:
                     self._abort_active("FAULT", now, "control loop failing")
                 except Exception:
                     self.active = None
-                reason = "LOOP_FAULT: %s" % exc
-                try:
-                    self.recorder.event(
-                        now, "LOOP_FAILSAFE", "control loop failed %d times in a row" % self._loop_errors, {"engaged": engaged}
-                    )
-                except Exception:
-                    pass
-                if engaged and self.supervisor != "FAULT" and not self.safety.yielded and self.state.armed:
-                    try:
-                        self._request_safety_mode(self._safety_fallback_mode(), now, reason)
-                    except Exception:
-                        pass
                 self.supervisor = "FAULT"
                 self.fault_reason = reason
+                self._event(
+                    now, "LOOP_FAILSAFE", "control loop failed %d times in a row" % self._loop_errors, {"engaged": engaged}
+                )
             try:
                 self._step_safety_mode(now)
             except Exception:

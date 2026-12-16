@@ -28,9 +28,8 @@ import argparse
 import os
 import sys
 import time
-from dataclasses import replace
 from pathlib import Path
-from typing import Callable, Sequence
+from typing import Any, Callable, Sequence
 
 from . import __version__
 from .battery_profiles import ALIASES, PROFILES, get_profile
@@ -104,9 +103,37 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--tls-cert", metavar="PEM", help="serve HTTPS with this certificate (enables the service worker on an iPad)")
     parser.add_argument("--tls-key", metavar="PEM", help="private key for --tls-cert")
+    parser.add_argument(
+        "--forwarded-allow-ips",
+        metavar="ADDRS",
+        help="comma-separated reverse proxy addresses whose X-Forwarded-Proto and X-Forwarded-For are trusted "
+        "(default: none, the console uses the scheme and client address it sees itself)",
+    )
     parser.add_argument("--log-level", default="warning", choices=("critical", "error", "warning", "info", "debug"))
     parser.add_argument("--version", action="version", version="x500-autonomy-stack %s" % __version__)
     return parser
+
+
+def uvicorn_options(args: argparse.Namespace) -> dict[str, Any]:
+    """Keyword arguments for uvicorn.run.
+
+    Forwarded headers are off unless --forwarded-allow-ips names the proxies
+    to trust. Uvicorn would otherwise take the request scheme from
+    X-Forwarded-Proto for local clients, and the console's Origin check
+    compares the page scheme with the request scheme.
+    """
+    options: dict[str, Any] = {
+        "host": args.host,
+        "port": args.port,
+        "log_level": args.log_level,
+        "ssl_certfile": args.tls_cert,
+        "ssl_keyfile": args.tls_key,
+        "proxy_headers": False,
+    }
+    if args.forwarded_allow_ips:
+        options["proxy_headers"] = True
+        options["forwarded_allow_ips"] = args.forwarded_allow_ips
+    return options
 
 
 def default_session_dir() -> Path:
@@ -242,14 +269,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print("the console listens on %s: keep the token private, every client needs it" % args.host)
     sys.stdout.flush()
     try:
-        uvicorn.run(
-            create_app(orch, options=options),
-            host=args.host,
-            port=args.port,
-            log_level=args.log_level,
-            ssl_certfile=args.tls_cert,
-            ssl_keyfile=args.tls_key,
-        )
+        uvicorn.run(create_app(orch, options=options), **uvicorn_options(args))
     finally:
         orch.stop()
         cleanup()

@@ -47,6 +47,9 @@ class SafetyConfig:
     batt_critical_debounce_s: float = 1.0
     batt_sag_warn_v: float = 1.5
     heartbeat_timeout_s: float = 2.0
+    # A local position older than this is not trusted, whatever the heartbeat
+    # says: POSITION_INVALID (HOLD, no setpoints, no new manoeuvre).
+    position_timeout_s: float = 2.0
     max_horizontal_speed_ms: float = 3.0
     max_climb_ms: float = 1.5
     max_descent_ms: float = 1.0

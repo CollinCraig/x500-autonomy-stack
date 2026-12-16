@@ -121,6 +121,10 @@ class StandoffOrbitController(Controller):
 
     # Lifecycle ----------------------------------------------------------
 
+    def vision_dependent(self) -> bool:
+        # The orbit exists to capture frames of the target.
+        return True
+
     @staticmethod
     def target_from_pixel(ctx: ControlContext, u_norm: float, v_norm: float) -> tuple[float, float]:
         """Project a tapped normalised image point onto the ground (local NED)."""

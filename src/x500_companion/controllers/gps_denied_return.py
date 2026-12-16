@@ -13,6 +13,12 @@ rangefinder or the EKF stops being trustworthy. The vehicle stops. If the
 sensors recover it resumes, otherwise it lands where it is. It never keeps
 navigating on a bad estimate.
 
+The visual landing (ACQUIRE_PAD, CENTER, DESCEND) needs the camera. When the
+camera or the pad detector keeps failing there, the supervisor stops the
+manoeuvre with HOLD, as it does for the other vision manoeuvres, instead of
+descending blind on the drifting flow estimate. The flow return leg does not
+need the camera and carries on.
+
 RESTORE_GPS waits for a solid GPS fix and switches back to source set 1.
 
 In SITL test mode the supervisor also disables the simulated GPS, after the
@@ -29,6 +35,8 @@ from ..safety import Setpoint
 from .base import Action, ControlContext, ControlOutput, Controller, fly_to
 
 _FLIGHT_STATES = frozenset({"VERIFY_FLOW", "RETURN", "ACQUIRE_PAD", "CENTER", "DESCEND"})
+# States of the visual home landing, which need camera frames.
+_VISION_STATES = frozenset({"ACQUIRE_PAD", "CENTER", "DESCEND"})
 # Slow box pattern flown around the home estimate while searching for the pad.
 _SEARCH_PATTERN = ((0.0, 0.0), (1.5, 0.0), (1.5, 1.5), (0.0, 1.5), (-1.5, 1.5), (-1.5, 0.0), (-1.5, -1.5), (0.0, -1.5), (1.5, -1.5))
 
@@ -96,6 +104,9 @@ class GpsDeniedReturnController(Controller):
         if self.state == "TOUCHDOWN":
             return frozenset({"GUIDED", "LAND"})
         return frozenset({"GUIDED"})
+
+    def vision_dependent(self) -> bool:
+        return self.state in _VISION_STATES
 
     def detail(self) -> dict[str, Any]:
         return {

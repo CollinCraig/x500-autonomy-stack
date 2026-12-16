@@ -106,7 +106,7 @@ def test_the_late_start_watch_ends_by_itself(stack):
 
 
 def test_another_manoeuvre_ends_the_late_start_watch(stack):
-    orch, sim = stack.orch, stack.sim
+    orch = stack.orch
     _give_up_a_start(stack)
     assert orch.command("disarm")["ok"] is True
     stack.run(1.0, dt=0.1)

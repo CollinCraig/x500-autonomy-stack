@@ -93,6 +93,10 @@ class SLZLandingController(Controller):
             return frozenset({"GUIDED", "LAND"})
         return frozenset({"GUIDED"})
 
+    def vision_dependent(self) -> bool:
+        # The landing site is chosen and re-checked from the camera throughout.
+        return True
+
     def detail(self) -> dict[str, Any]:
         return {
             "site": self.site,

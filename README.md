@@ -345,8 +345,12 @@ parameters, so it is treated as a control interface, not a status page.
   token. Opening it once sets an `HttpOnly`, `SameSite=Strict` cookie and
   redirects to `/`, so the bundled console and the home screen app need
   nothing else; a page opened without it shows a sign-in form.
-- **Cross-site requests.** A foreign `Origin` is refused with 403, for HTTP
-  and for the WebSocket handshake. State-changing requests need
+- **Cross-site requests.** An `Origin` that is not the console itself (same
+  scheme, host and port as the request) is refused with 403, for HTTP and for
+  the WebSocket handshake, so an `https` page cannot drive an `http` console
+  on the same host or the reverse. The scheme is the one the server sees;
+  `X-Forwarded-Proto` is only honoured from reverse proxies named with
+  `--forwarded-allow-ips`. State-changing requests need
   `X-X500-CSRF: 1` and `Content-Type: application/json`, which a cross-site
   form or `text/plain` request cannot send without a CORS preflight, and the
   console answers none.
@@ -1021,15 +1025,27 @@ The companion also guards its own faults:
 - Each tick drains operator commands and runs the safety envelope before it
   reads the camera, so a failing camera or detector cannot delay an RTL,
   LAND or geofence action. Three perception faults in a row stop a vision
-  manoeuvre with a HOLD. Five failed ticks in a row abort to FAULT and, when
-  the companion is in control, request RTL (LAND without GPS).
+  manoeuvre (safe landing, orbit, and the visual home landing of the
+  GPS-denied return) with a HOLD. Five failed ticks in a row abort to FAULT
+  and, when the companion is in control, request RTL (LAND without GPS).
 - An RTL or LAND from the safety envelope is resent every second until the
   vehicle reports it. A refused or unconfirmed RTL falls back to LAND after
   3 s, and a mode that is still not reported after 10 requests raises
   `SAFETY_MODE_UNCONFIRMED` on the console banner. Operator RTL and LAND are
   resent and alarmed the same way, without the LAND fallback.
+- Safety outranks the console. An operator RTL, LAND, HOLD, re-engage or new
+  manoeuvre never replaces or downgrades a safety RTL or LAND, so its LAND
+  fallback and alarm stay active; only an operator LAND may replace a safety
+  RTL. A mode the operator requests while the pilot has control is retried
+  for at most 4 s, then dropped.
+- Logging never delays a failsafe. Every safety mode request is sent before
+  its event is recorded, and a full or failing SD card is counted and shown
+  on the console instead of stopping the loop.
 - NaN and infinity never pass the envelope: a non-finite setpoint becomes a
-  stop, a non-finite position holds, and non-finite telemetry is dropped.
+  stop, and non-finite telemetry is dropped. The position is trusted only
+  while it is fresh (at most 2 s old, aged apart from the heartbeat) and its
+  last report was not dropped as non-finite; otherwise it is
+  `POSITION_INVALID`: hold, no setpoints, no new manoeuvre.
 
 ## License
 

@@ -20,6 +20,13 @@ not finite is POSITION_INVALID (HOLD, no setpoints), and a setpoint with a
 non-finite field is replaced by a zero-velocity hold. A comparison with NaN
 is always false, so without these checks NaN would pass every clamp and fence.
 
+A stale position fails closed the same way. The local position is trusted
+only while its last report was accepted (telemetry drops NaN reports and
+marks the stored fix untrusted) and it is no older than position_timeout_s.
+Its age is kept apart from the heartbeat, so a link that still beats while
+the position stream stops or turns to NaN is POSITION_INVALID, not a frozen
+fix that looks safely inside the fence.
+
 The autopilot's own fence and failsafes stay enabled underneath this layer.
 """
 
@@ -60,9 +67,21 @@ def setpoint_finite(sp: "Setpoint") -> bool:
     return _finite(*values)
 
 
-def position_valid(state: VehicleState) -> bool:
-    """True when the distance from home and the height above home are finite."""
-    return _finite(state.dist_home_m, state.alt_rel_home_m)
+def position_valid(state: VehicleState, now: float | None = None, max_age_s: float | None = None) -> bool:
+    """True when the vehicle position can be trusted.
+
+    The distance from home and the height above home must be finite, the
+    latest local position report must not have been rejected as non-finite,
+    and, when now and max_age_s are given, the position must be no older
+    than max_age_s (the heartbeat does not keep it fresh).
+    """
+    if state.local_nonfinite:
+        return False
+    if not _finite(state.dist_home_m, state.alt_rel_home_m):
+        return False
+    if now is not None and max_age_s is not None and not state.position_age(now) <= max_age_s:
+        return False
+    return True
 
 
 class SafetyAction(str, Enum):
@@ -235,7 +254,7 @@ class SafetyEnvelope:
         # A position that is not finite cannot be checked against the fence
         # or the ceiling (every comparison with NaN is false): hold, and send
         # no setpoints that would be computed from it.
-        position_invalid = not position_valid(state)
+        position_invalid = not position_valid(state, now, cfg.position_timeout_s)
         if position_invalid:
             reasons.append("POSITION_INVALID")
             if action == SafetyAction.NONE:
@@ -321,7 +340,7 @@ class SafetyEnvelope:
             return False, "vehicle is disarmed"
         if self.battery_critical:
             return False, "battery critical"
-        if not position_valid(state):
+        if not position_valid(state, now, self.config.position_timeout_s):
             return False, "position is not valid"
         if state.dist_home_m > self.config.geofence_radius_m:
             return False, "outside the geofence"
@@ -377,23 +396,29 @@ class SafetyEnvelope:
         self.clamp_count += 1
         return Setpoint.velocity(0.0, 0.0, 0.0), ("NONFINITE_SETPOINT",)
 
-    def filter_setpoint(self, sp: Setpoint, state: VehicleState) -> tuple[Setpoint, tuple[str, ...]]:
+    def filter_setpoint(
+        self, sp: Setpoint, state: VehicleState, now: float | None = None
+    ) -> tuple[Setpoint, tuple[str, ...]]:
         """Clamp a setpoint into the envelope. Returns the result and clamp notes.
 
         A setpoint with a non-finite field, or one whose clamped result is
         not finite (a NaN home or vehicle position), becomes a zero-velocity
-        hold with the note NONFINITE_SETPOINT.
+        hold with the note NONFINITE_SETPOINT. With now given, a velocity
+        target is also stopped when the position is older than
+        position_timeout_s.
         """
         if not setpoint_finite(sp):
             return self._nonfinite_hold()
-        out, notes = self._clamp_setpoint(sp, state)
+        out, notes = self._clamp_setpoint(sp, state, now)
         if not setpoint_finite(out):
             return self._nonfinite_hold()
         if notes:
             self.clamp_count += 1
         return out, notes
 
-    def _clamp_setpoint(self, sp: Setpoint, state: VehicleState) -> tuple[Setpoint, tuple[str, ...]]:
+    def _clamp_setpoint(
+        self, sp: Setpoint, state: VehicleState, now: float | None = None
+    ) -> tuple[Setpoint, tuple[str, ...]]:
         cfg = self.config
         notes: list[str] = []
         out = sp
@@ -453,8 +478,8 @@ class SafetyEnvelope:
             if sp.kind == "velocity":
                 # A pure velocity target has no position to clamp, so remove
                 # any component that pushes out of the envelope. Without a
-                # finite position the direction is unknown: stop instead.
-                if not position_valid(state):
+                # trusted position the direction is unknown: stop instead.
+                if not position_valid(state, now, cfg.position_timeout_s):
                     vn = ve = vd = 0.0
                     notes.append("POSITION_INVALID_STOP")
                 dn = state.north - state.home_north

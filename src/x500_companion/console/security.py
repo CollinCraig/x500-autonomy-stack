@@ -7,9 +7,15 @@ route. The first failure answers the request and nothing else runs:
    the machine's own host name, or a name the operator allowed. A page on a
    foreign domain that re-binds its DNS name to the companion's address
    (DNS rebinding) sends its own name and is refused with HTTP 400.
-2. Origin. When the browser sends an Origin header, its host and port must
-   be the ones in the Host header. A cross-site page, including a
-   cross-site WebSocket, is refused with HTTP 403.
+2. Origin. When the browser sends an Origin header, its scheme, host and
+   port must be the request's own: the scheme the server saw (http, or
+   https with --tls-cert; a ws or wss handshake comes from an http or https
+   page) and the host and port of the Host header. A cross-site page,
+   including a cross-site WebSocket, and a page of the same host on the
+   other scheme, are refused with HTTP 403. The scheme is never read from a
+   client header: X-Forwarded-Proto counts only when the operator names the
+   reverse proxy with --forwarded-allow-ips, and then the server applies it
+   to the request scheme before this check.
 3. Token. A shared console token is required on every route except the
    static shell (CSS, JS, icons, manifest, service worker). It is accepted
    as "Authorization: Bearer <token>", as an "X-X500-Token" header, as a
@@ -58,6 +64,10 @@ PUBLIC_PATHS = frozenset({"/manifest.webmanifest", "/sw.js", "/apple-touch-icon.
 PUBLIC_PREFIXES = ("/static/",)
 LOCAL_NAMES = frozenset({"localhost", "localhost.localdomain", "ip6-localhost", "ip6-loopback"})
 WS_POLICY_VIOLATION = 1008
+# The page scheme behind each request scheme: a ws:// handshake comes from an
+# http page, a wss:// handshake from an https page.
+PAGE_SCHEMES = {"http": "http", "https": "https", "ws": "http", "wss": "https"}
+DEFAULT_PORTS = {"http": 80, "https": 443}
 
 Scope = dict[str, Any]
 Receive = Callable[[], Awaitable[dict[str, Any]]]
@@ -179,6 +189,12 @@ class ConsoleSecurity:
 
     @staticmethod
     def origin_allowed(origin: str, host_header: str, scheme: str) -> bool:
+        """True when the Origin is this console: the same scheme, host and port as the request.
+
+        scheme is the ASGI scope scheme, the transport the server itself
+        terminated. It is compared exactly: an https page may not drive the
+        console over http (or the reverse) even on the same host and port.
+        """
         if origin.strip().lower() == "null":
             return False
         try:
@@ -187,13 +203,15 @@ class ConsoleSecurity:
             return False
         if parts.scheme not in ("http", "https") or not parts.netloc or parts.path not in ("", "/"):
             return False
+        request_scheme = PAGE_SCHEMES.get((scheme or "").strip().lower())
+        if request_scheme is None or parts.scheme != request_scheme:
+            return False
         origin_host = _split_host(parts.netloc)
         request_host = _split_host(host_header)
         if origin_host is None or request_host is None:
             return False
-        default = {"http": 80, "https": 443, "ws": 80, "wss": 443}
-        origin_port = origin_host[1] or default[parts.scheme]
-        request_port = request_host[1] or default.get(scheme, 80)
+        origin_port = origin_host[1] or DEFAULT_PORTS[parts.scheme]
+        request_port = request_host[1] or DEFAULT_PORTS[request_scheme]
         return origin_host[0] == request_host[0] and origin_port == request_port
 
     def token_matches(self, candidate: str | None) -> bool:

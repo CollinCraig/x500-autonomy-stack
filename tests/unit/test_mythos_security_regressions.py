@@ -11,6 +11,14 @@ against a fix that simply blocks everything.
 The module only imports names that exist before and after the fix, so on the
 old code each test fails on its own assertion instead of the whole module
 failing to import.
+
+The tests named test_astra_* reproduce the six findings of the blind review
+of the hardening commit (8c34c58): a GPS-denied visual landing that ignored
+camera faults, an operator RTL that replaced a safety RTL and its LAND
+fallback, operator mode requests retried against the pilot, a recorder fault
+that blocked the LAND fallback, stale positions trusted after rejected NaN
+updates, and an Origin check that ignored the scheme. Each one fails on
+8c34c58 and passes with the fix.
 """
 
 from __future__ import annotations
@@ -27,14 +35,17 @@ from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 from helpers import events_of, make_state, new_stack
+from x500_companion import cli
 from x500_companion.cli import build_parser
 from x500_companion.console.models import TilePrefetchRequest
 from x500_companion.console.options import ConsoleOptions
+from x500_companion.console.security import ConsoleSecurity
 from x500_companion.console.server import STATIC_DIR, create_app
+from x500_companion.orchestrator import MODE_CHANGE_GRACE_S, SAFETY_MODE_RESEND_S
 from x500_companion.param_inspector import ParamWriteRejected, check_write
 from x500_companion.safety import SafetyAction, SafetyEnvelope, Setpoint
 from x500_companion.sim.loopback import mavlink2
-from x500_companion.telemetry import MODE_NUMBERS
+from x500_companion.telemetry import MODE_NUMBERS, TelemetryStore
 
 ROOT = Path(__file__).resolve().parents[2]
 TOKEN = "regression-token-0123456789abcdef"
@@ -634,3 +645,375 @@ def test_x5_7_prefetch_does_not_fetch_a_caller_supplied_url(stack, tmp_path):
         thread.join(5.0)
     assert response.status_code == 400
     assert seen == []
+
+
+# Astra review of 8c34c58 --------------------------------------------------------
+
+
+def mode_filter(stack, ignore=(), deny=()):
+    """The bench autopilot drops (no ack) or refuses (DENIED ack) DO_SET_MODE for some modes.
+
+    Returns a dict of switches: set filter["ignore"] or filter["deny"] to change them later.
+    """
+    switches = {"ignore": set(ignore), "deny": set(deny)}
+    real = stack.sim._rx_command_long
+
+    def rx(msg):
+        if int(msg.command) == mavlink2.MAV_CMD_DO_SET_MODE:
+            number = int(msg.param2)
+            if number in {MODE_NUMBERS[name] for name in switches["ignore"]}:
+                return
+            if number in {MODE_NUMBERS[name] for name in switches["deny"]}:
+                stack.sim._ack(int(msg.command), mavlink2.MAV_RESULT_DENIED)
+                return
+        real(msg)
+
+    stack.sim._rx_command_long = rx
+    return switches
+
+
+def recorded_set_mode(monkeypatch, stack):
+    """Record every mode the companion requests, and still send it."""
+    calls = []
+    real = stack.client.set_mode
+
+    def set_mode(name):
+        calls.append(name)
+        real(name)
+
+    monkeypatch.setattr(stack.client, "set_mode", set_mode)
+    return calls
+
+
+def run_like_real_loop(stack, seconds, dt=0.05):
+    """Tick exactly like Orchestrator._run: a failed tick goes through _on_loop_error and the loop failsafe."""
+    orch = stack.orch
+    errors = []
+    for _ in range(int(round(seconds / dt))):
+        stack.t += dt
+        stack.sim.advance_to(stack.t)
+        try:
+            orch.tick(stack.t)
+        except Exception as exc:  # what Orchestrator._run does with a failed tick
+            errors.append(exc)
+            orch._on_loop_error(exc)
+        else:
+            orch._loop_errors = 0
+            orch._loop_failsafe_active = False
+    return errors
+
+
+def disk_full(*args, **kwargs):
+    raise OSError(28, "No space left on device")
+
+
+class FullDisk:
+    """A session file on a full SD card: every write and flush fails."""
+
+    def write(self, data):
+        disk_full()
+
+    def flush(self):
+        disk_full()
+
+    def close(self):
+        pass
+
+
+def gps_denied_until(stack, phase):
+    stack.airborne(18.0, 10.0, 4.0)
+    assert stack.orch.command("gps_kill")["ok"]
+    reached = stack.run(150.0, dt=0.1, until=lambda: stack.orch.gps_denied.state == phase)
+    assert reached, "GPS-denied return never reached %s (%s)" % (phase, stack.orch.gps_denied.state)
+
+
+def broken_camera(monkeypatch, stack):
+    def broken_read():
+        raise RuntimeError("CSI camera timeout")
+
+    monkeypatch.setattr(stack.camera, "read", broken_read)
+
+
+# Finding 1 (P1, X5-2): the camera fault HOLD covers the GPS-denied visual landing.
+
+
+@pytest.mark.parametrize("phase", ["ACQUIRE_PAD", "CENTER", "DESCEND"])
+def test_astra_x5_2_camera_errors_stop_the_gps_denied_visual_landing(stack, monkeypatch, phase):
+    gps_denied_until(stack, phase)
+    orch, sim = stack.orch, stack.sim
+    descents = len(events_of(stack, "NO_VISUAL_LOCK")) + len(events_of(stack, "TOUCHDOWN_HANDOFF"))
+    broken_camera(monkeypatch, stack)
+    errors = run_like_control_loop(stack, 40.0, dt=0.1)
+    assert errors == []
+    assert orch.perception_faults >= 3
+    # Stopped with HOLD after three camera faults, never flown on to touchdown blind.
+    assert orch.active is None and orch.supervisor == "HOLD" and orch.fault_reason == "PERCEPTION_FAULT"
+    assert orch.gps_denied.state == "HOLD"
+    assert len(events_of(stack, "NO_VISUAL_LOCK")) + len(events_of(stack, "TOUCHDOWN_HANDOFF")) == descents
+    assert sim.armed and sim.mode_name == "GUIDED" and sim.altitude_m > 0.5
+
+
+def test_astra_x5_2_camera_errors_do_not_stop_the_flow_return_leg(stack, monkeypatch):
+    # Positive control: the optical-flow return does not need the camera, only the visual landing does.
+    gps_denied_until(stack, "RETURN")
+    broken_camera(monkeypatch, stack)
+    assert run_like_control_loop(stack, 2.0, dt=0.1) == []
+    assert stack.orch.perception_faults >= 3
+    assert stack.orch.active is stack.orch.gps_denied and stack.orch.gps_denied.state == "RETURN"
+
+
+# Finding 2 (P1, X5-3): an operator RTL or LAND never replaces a safety RTL or LAND.
+
+
+@pytest.mark.parametrize("command,params", [("rtl", {}), ("set_mode", {"mode": "RTL"})])
+def test_astra_x5_3_operator_rtl_keeps_the_safety_rtl_land_fallback(stack, command, params):
+    hold_outside_fence(stack)
+    orch, sim = stack.orch, stack.sim
+    mode_filter(stack, ignore=("RTL",))  # the autopilot never acts on RTL
+    stack.run(0.5)
+    assert events_of(stack, "SAFETY_RTL") and orch.snapshot()["safety"]["mode_request"] == "RTL"
+    assert orch.command(command, **params)["ok"]
+    stack.run(8.0)
+    assert sim.mode_name == "LAND", "the geofence RTL lost its LAND fallback"
+    assert events_of(stack, "SAFETY_MODE_FALLBACK") and orch.supervisor == "FAULT"
+
+
+@pytest.mark.parametrize("command,params", [("rtl", {}), ("set_mode", {"mode": "RTL"})])
+def test_astra_x5_3_operator_rtl_never_downgrades_a_safety_land(stack, command, params):
+    hovering(stack)
+    orch, sim = stack.orch, stack.sim
+    assert orch.command("hold")["ok"]
+    switches = mode_filter(stack, ignore=("LAND",))  # LAND frames lost for now
+    sim.battery_voltage_override = 12.0
+    assert stack.run(5.0, until=lambda: orch.snapshot()["safety"]["mode_request"] == "LAND")
+    result = orch.command(command, **params)
+    assert result["ok"] is False and "LAND" in result["message"]
+    modes = []
+    stack.run(3.0, until=lambda: modes.append(sim.mode_name) is not None)
+    assert "RTL" not in modes
+    assert orch.snapshot()["safety"]["mode_request"] == "LAND" and orch.supervisor == "FAULT"
+    switches["ignore"].clear()
+    stack.run(3.0)
+    assert sim.mode_name == "LAND"
+
+
+def test_astra_x5_3_operator_land_during_a_safety_rtl_stays_a_safety_request(stack):
+    # Positive control: LAND is the safer choice, so it may replace a safety RTL, still as a safety request.
+    hold_outside_fence(stack)
+    orch, sim = stack.orch, stack.sim
+    mode_filter(stack, ignore=("RTL",))
+    stack.run(0.5)
+    assert orch.snapshot()["safety"]["mode_request"] == "RTL"
+    assert orch.command("set_mode", mode="LAND")["ok"]
+    stack.run(3.0)
+    assert sim.mode_name == "LAND"
+    assert orch.snapshot()["safety"]["mode_request"] == ""
+
+
+@pytest.mark.parametrize("command", ["hold", "engage"])
+def test_astra_x5_3_operator_hold_or_engage_cannot_cancel_a_pending_safety_rtl(stack, command):
+    hold_outside_fence(stack)
+    orch, sim = stack.orch, stack.sim
+    mode_filter(stack, ignore=("RTL",))
+    stack.run(0.5)
+    assert orch.snapshot()["safety"]["mode_request"] == "RTL"
+    assert orch.command(command)["ok"] is False
+    assert orch.snapshot()["safety"]["mode_request"] == "RTL"
+    stack.run(8.0)
+    assert sim.mode_name == "LAND" and events_of(stack, "SAFETY_MODE_FALLBACK")
+
+
+# Finding 3 (P1, X5-3): requests made while yielded to the pilot stop after the grace.
+
+
+@pytest.mark.parametrize(
+    "command,params,mode", [("rtl", {}, "RTL"), ("set_mode", {"mode": "RTL"}, "RTL"), ("set_mode", {"mode": "LAND"}, "LAND")]
+)
+def test_astra_x5_3_operator_request_while_yielded_stops_after_the_grace(stack, monkeypatch, command, params, mode):
+    hovering(stack)
+    orch, sim = stack.orch, stack.sim
+    assert orch.command("hold")["ok"]
+    stack.run(0.5)
+    sim.set_mode_name("LOITER")
+    assert stack.run(2.0, until=lambda: orch.safety.yielded)
+    calls = lossy_set_mode(monkeypatch, stack, 10_000)  # the vehicle never hears a mode request
+    assert orch.command(command, **params)["ok"]
+    stack.run(15.0)
+    assert calls and set(calls) == {mode}
+    assert len(calls) <= int(MODE_CHANGE_GRACE_S / SAFETY_MODE_RESEND_S) + 1, calls
+    assert orch.snapshot()["safety"]["mode_request"] == ""
+    assert sim.mode_name == "LOITER" and orch.autonomy_state == "YIELDED_TO_PILOT"
+
+
+# Finding 4 (P1, X5-3): a recorder failure can never block a failsafe mode request.
+
+
+def test_astra_x5_3_recorder_failure_cannot_block_the_land_fallback(stack, monkeypatch):
+    hovering(stack)
+    orch, sim = stack.orch, stack.sim
+    assert orch.command("hold")["ok"]
+    stack.run(2.0)
+    mode_filter(stack, deny=("RTL",))
+    calls = recorded_set_mode(monkeypatch, stack)
+    monkeypatch.setattr(orch.recorder, "event", disk_full)
+    sim.place_airborne(80.0, 0.0, 8.0)
+    errors = run_like_real_loop(stack, 8.0)
+    assert sim.mode_name == "LAND", calls
+    assert calls[:2] == ["RTL", "LAND"] and orch.supervisor == "FAULT"
+    assert errors == [], "a recorder failure must not fail the control tick"
+
+
+def test_astra_x5_3_full_sd_card_cannot_block_the_land_fallback(stack, monkeypatch):
+    hovering(stack)
+    orch, sim = stack.orch, stack.sim
+    assert orch.command("hold")["ok"]
+    stack.run(2.0)
+    mode_filter(stack, deny=("RTL",))
+    monkeypatch.setattr(orch.recorder, "_events_file", FullDisk())
+    monkeypatch.setattr(orch.recorder, "_samples_file", FullDisk())
+    sim.place_airborne(80.0, 0.0, 8.0)
+    errors = run_like_real_loop(stack, 8.0)
+    assert sim.mode_name == "LAND"
+    assert errors == []
+    # The events are still kept in memory for the console, and the write errors are counted.
+    assert events_of(stack, "SAFETY_MODE_FALLBACK")
+    assert orch.recorder.write_errors > 0
+
+
+def test_astra_x5_3_loop_failsafe_lands_with_a_failing_recorder(stack, monkeypatch):
+    hovering(stack)
+    orch, sim = stack.orch, stack.sim
+    assert orch.command("hold")["ok"]
+    stack.run(0.5)
+    mode_filter(stack, deny=("RTL",))
+
+    def broken_evaluate(*args, **kwargs):
+        raise RuntimeError("envelope bug")
+
+    monkeypatch.setattr(orch.safety, "evaluate", broken_evaluate)
+    monkeypatch.setattr(orch.recorder, "event", disk_full)
+    errors = run_like_real_loop(stack, 8.0)
+    assert errors, "the tick keeps failing, so the loop failsafe is what acts"
+    assert sim.mode_name == "LAND" and orch.supervisor == "FAULT"
+
+
+# Finding 5 (P1, X5-4): a rejected or missing position goes stale and fails closed.
+
+
+@pytest.mark.parametrize("fault", ["nonfinite", "missing"])
+def test_astra_x5_4_rejected_or_missing_position_fails_closed(stack, monkeypatch, fault):
+    hovering(stack)
+    orch = stack.orch
+    assert orch.command("hold")["ok"]
+    stack.run(2.0)
+    store = stack.client.telemetry
+    real_handle = store.handle
+
+    def corrupt(msg, now):
+        if msg.get_type() == "LOCAL_POSITION_NED":
+            if fault == "missing":
+                return msg.get_type()  # the position stream stops, the heartbeat goes on
+            msg.x, msg.y = NAN, NAN
+        return real_handle(msg, now)
+
+    monkeypatch.setattr(store, "handle", corrupt)
+    stack.sim.place_airborne(80.0, 0.0, 8.0)
+    stack.run(10.0)  # about 100 position reports at 10 Hz
+    state = stack.client.state
+    if fault == "nonfinite":
+        assert store.nonfinite_dropped.get("LOCAL_POSITION_NED", 0) >= 90
+    assert state.heartbeat_age(stack.t) < 1.5
+    assert state.dist_home_m < 1.0, "the store still holds the last finite position"
+    verdict = orch.last_verdict
+    assert verdict.position_invalid and "POSITION_INVALID" in verdict.reasons
+    assert verdict.allow_setpoints is False
+    assert orch.safety.can_start(state, stack.t)[0] is False
+    assert orch.command("safe_land")["ok"] is False
+
+
+def test_astra_x5_4_envelope_ages_the_position_separately_from_the_heartbeat():
+    env = SafetyEnvelope()
+    assert env.evaluate(make_state(now=100.0), 100.5, engaged=True).allow_setpoints
+    # Heartbeat at 110 s, last accepted position at 100 s.
+    stale = make_state(now=110.0, local_t=100.0)
+    verdict = env.evaluate(stale, 110.0, engaged=True)
+    assert verdict.position_invalid and not verdict.allow_setpoints
+    assert env.can_start(stale, 110.0)[0] is False
+    # A rejected NaN report invalidates the position at once, without waiting for it to age.
+    store = TelemetryStore()
+    store.state = make_state(now=100.0)
+    store.handle(mavlink2.MAVLink_local_position_ned_message(1000, NAN, 0.0, -8.0, 0.0, 0.0, 0.0), 100.05)
+    rejected = store.state
+    verdict = env.evaluate(rejected, 100.1, engaged=True)
+    assert verdict.position_invalid and not verdict.allow_setpoints
+    assert env.can_start(rejected, 100.1)[0] is False
+    stopped, notes = env.filter_setpoint(Setpoint.velocity(2.0, 0.0, 0.0), rejected)
+    assert (stopped.vn, stopped.ve, stopped.vd) == (0.0, 0.0, 0.0) and "POSITION_INVALID_STOP" in notes
+    # The next finite report makes it valid again.
+    store.handle(mavlink2.MAVLink_local_position_ned_message(1100, 1.0, 0.0, -8.0, 0.0, 0.0, 0.0), 100.15)
+    assert env.evaluate(store.state, 100.2, engaged=True).allow_setpoints
+
+
+# Finding 6 (X5-1): the Origin must match the request scheme as well as host and port.
+
+
+@pytest.mark.parametrize(
+    "base,origin", [("http://127.0.0.1:8080", "https://127.0.0.1:8080"), ("https://127.0.0.1:8443", "http://127.0.0.1:8443")]
+)
+def test_astra_x5_1_origin_with_another_scheme_is_refused(stack, tmp_path, base, origin):
+    hovering(stack)
+    app = console_app(stack, tmp_path)
+    with TestClient(app, base_url=base, headers={**BEARER, **CSRF, **JSON_TYPE}) as client:
+        assert client.get("/api/state", headers={"Origin": origin}).status_code == 403
+        # The console never takes the scheme from a client header.
+        forwarded = {"Origin": origin, "X-Forwarded-Proto": origin.split(":", 1)[0]}
+        assert client.get("/api/state", headers=forwarded).status_code == 403
+        response = client.post("/api/command/set_mode", json={"mode": "LAND"}, headers={"Origin": origin})
+        assert response.status_code == 403
+        # Positive control: the same host and port with the request's own scheme is accepted.
+        assert client.get("/api/state", headers={"Origin": base}).status_code == 200
+    stack.run(1.0)
+    assert stack.client.state.mode == "GUIDED"
+
+
+def test_astra_x5_1_websocket_origin_with_another_scheme_is_refused(stack, tmp_path):
+    hovering(stack)
+    app = console_app(stack, tmp_path, allowed_hosts=("testserver",))
+    with TestClient(app) as client:
+        with pytest.raises(WebSocketDisconnect) as refused:
+            with client.websocket_connect("/ws?token=" + TOKEN, headers={"Origin": "https://testserver:80"}) as socket:
+                socket.send_text(json.dumps({"id": 1, "cmd": "set_mode", "params": {"mode": "LAND"}}))
+                for _ in range(20):
+                    if json.loads(socket.receive_text())["type"] == "ack":
+                        break
+        assert refused.value.code == 1008
+        # Positive control: an http page may open the plain ws:// socket.
+        with client.websocket_connect("/ws?token=" + TOKEN, headers={"Origin": "http://testserver"}) as socket:
+            assert json.loads(socket.receive_text())["type"] == "state"
+    stack.run(1.0)
+    assert stack.client.state.mode == "GUIDED"
+
+
+@pytest.mark.parametrize(
+    "origin,host,scheme,allowed",
+    [
+        ("http://pi5.local:8080", "pi5.local:8080", "http", True),
+        ("https://pi5.local:8080", "pi5.local:8080", "http", False),
+        ("http://pi5.local:8443", "pi5.local:8443", "https", False),
+        ("https://pi5.local", "pi5.local", "https", True),
+        ("https://pi5.local:443", "pi5.local", "https", True),
+        ("http://pi5.local", "pi5.local", "ws", True),
+        ("https://pi5.local:80", "pi5.local", "ws", False),
+        ("https://pi5.local", "pi5.local", "wss", True),
+        ("http://pi5.local:443", "pi5.local", "wss", False),
+    ],
+)
+def test_astra_x5_1_origin_check_compares_the_scheme(origin, host, scheme, allowed):
+    assert ConsoleSecurity.origin_allowed(origin, host, scheme) is allowed
+
+
+def test_astra_x5_1_server_trusts_no_forwarded_scheme_unless_configured():
+    defaults = cli.uvicorn_options(build_parser().parse_args(["--demo-sim"]))
+    assert defaults["proxy_headers"] is False
+    proxied = cli.uvicorn_options(build_parser().parse_args(["--demo-sim", "--forwarded-allow-ips", "127.0.0.1"]))
+    assert proxied["proxy_headers"] is True and proxied["forwarded_allow_ips"] == "127.0.0.1"

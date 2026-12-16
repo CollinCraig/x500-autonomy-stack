@@ -8,7 +8,7 @@ import json
 
 import pytest
 
-from gcs_helpers import WireTap, armed_on_ground, box_mission, fast_stack, ground_ready, latlon, start_mission
+from gcs_helpers import WireTap, armed_on_ground, box_mission, fast_stack, ground_ready, latlon
 from helpers import console_client
 from x500_companion.battery_profiles import PROFILE_LIION, PROFILE_LIPO, PROFILES
 from x500_companion.console.options import ConsoleOptions

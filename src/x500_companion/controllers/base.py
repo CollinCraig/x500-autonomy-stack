@@ -125,6 +125,15 @@ class Controller:
     def expected_modes(self) -> frozenset[str]:
         return GUIDED_ONLY
 
+    def vision_dependent(self) -> bool:
+        """True while the manoeuvre in its current state needs the camera.
+
+        The supervisor stops a vision-dependent manoeuvre with HOLD when
+        perception keeps failing (Orchestrator.PERCEPTION_FAULT_ABORT faults
+        in a row), instead of letting it fly on without its eyes.
+        """
+        return False
+
     def _go(self, new: str, now: float, reason: str = "") -> None:
         allowed = self.TRANSITIONS.get(self.state, frozenset())
         if new not in allowed:

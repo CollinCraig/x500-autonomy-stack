@@ -128,7 +128,13 @@ class VehicleState:
     vn: float = 0.0
     ve: float = 0.0
     vd: float = 0.0
+    # Time of the last accepted LOCAL_POSITION_NED. The heartbeat does not
+    # refresh it, so a position stream that stops or turns non-finite ages.
     local_t: float = -1.0
+    # True when the latest LOCAL_POSITION_NED was rejected as NaN or infinite.
+    # The last finite numbers stay for display, but they are not trusted
+    # (safety.position_valid) until a finite report arrives.
+    local_nonfinite: bool = False
     # Attitude
     roll: float = 0.0
     pitch: float = 0.0
@@ -220,6 +226,12 @@ class VehicleState:
         if self.last_heartbeat_t < 0.0:
             return math.inf
         return max(0.0, now - self.last_heartbeat_t)
+
+    def position_age(self, now: float) -> float:
+        """Age of the last accepted local position, infinite before the first one."""
+        if self.local_t < 0.0:
+            return math.inf
+        return max(0.0, now - self.local_t)
 
     @property
     def range_valid(self) -> bool:
@@ -464,7 +476,10 @@ class TelemetryStore:
 
     Messages with a non-finite (NaN or infinite) value in a field that feeds
     the state are dropped and counted in nonfinite_dropped. A NaN position
-    would otherwise pass the geofence and ceiling comparisons.
+    would otherwise pass the geofence and ceiling comparisons. A dropped
+    position also marks the stored one untrusted (local_nonfinite), and the
+    envelope ages it by local_t, so the last finite fix is never trusted
+    while the reports that should replace it are being thrown away.
     """
 
     def __init__(self) -> None:
@@ -571,9 +586,12 @@ class TelemetryStore:
         s.flow_t = now
 
     def _on_local_position_ned(self, msg: Any, now: float) -> None:
-        if self._reject_nonfinite(msg, msg.x, msg.y, msg.z, msg.vx, msg.vy, msg.vz):
-            return
         s = self.state
+        if self._reject_nonfinite(msg, msg.x, msg.y, msg.z, msg.vx, msg.vy, msg.vz):
+            # The vehicle has moved on from the stored fix: stop trusting it.
+            s.local_nonfinite = True
+            return
+        s.local_nonfinite = False
         s.north, s.east, s.down = float(msg.x), float(msg.y), float(msg.z)
         s.vn, s.ve, s.vd = float(msg.vx), float(msg.vy), float(msg.vz)
         s.local_t = now

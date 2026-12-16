@@ -7,6 +7,12 @@ A session directory holds three files:
     summary.json      the summary card, written when a manoeuvre ends and at shutdown
 
 flightlog.py turns these into the flight health report and the replay track.
+
+The files live on the companion's SD card. A full or failing card never stops
+the flight: a write error is counted in write_errors, the record is still kept
+in memory and passed to the listeners (the console log), and one
+RECORDER_ERROR event (memory only) reports it at most every
+WRITE_ERROR_REPORT_S.
 """
 
 from __future__ import annotations
@@ -44,6 +50,7 @@ def _jsonable(value: Any, key: str = "") -> Any:
 SAMPLE_PERIOD_ARMED_S = 0.5
 SAMPLE_PERIOD_DISARMED_S = 2.0
 MAX_SAMPLES = 14400
+WRITE_ERROR_REPORT_S = 10.0
 
 
 def telemetry_sample(t: float, state: VehicleState, autonomy_state: str) -> dict[str, Any]:
@@ -95,6 +102,9 @@ class FlightRecorder:
         self.peak_ekf = {"vel": 0.0, "pos_horiz": 0.0, "pos_vert": 0.0, "compass": 0.0, "terrain": 0.0}
         self._last_state = "IDLE"
         self._events_file = None
+        self.write_errors = 0
+        self.last_write_error = ""
+        self._write_error_report_t = -1e9
         if self.session_dir is not None:
             self.session_dir.mkdir(parents=True, exist_ok=True)
             self._events_file = open(self.session_dir / "events.jsonl", "a", encoding="ascii")
@@ -117,12 +127,37 @@ class FlightRecorder:
             "data": _jsonable(data or {}),
         }
         self.events.append(record)
-        if self._events_file is not None:
-            self._events_file.write(json.dumps(record) + "\n")
-            self._events_file.flush()
+        self._write(self._events_file, "events.jsonl", record, now)
         for listener in self.event_listeners:
             listener(record)
         return record
+
+    def _write(self, handle: Any, name: str, row: dict[str, Any], now: float) -> None:
+        """Append one JSON line. A full or failing SD card is counted, never raised."""
+        if handle is None:
+            return
+        try:
+            handle.write(json.dumps(row) + "\n")
+            handle.flush()
+        except (OSError, ValueError) as exc:  # ENOSPC, EIO, or a file already closed
+            self.write_errors += 1
+            self.last_write_error = "%s: %s" % (name, exc)
+            if now - self._write_error_report_t >= WRITE_ERROR_REPORT_S:
+                self._write_error_report_t = now
+                self._report_write_error(now)
+
+    def _report_write_error(self, now: float) -> None:
+        """A RECORDER_ERROR event for the console, kept in memory only (writing it would fail too)."""
+        record = {
+            "t": self._rel(now),
+            "wall": time.strftime("%H:%M:%S"),
+            "kind": "RECORDER_ERROR",
+            "message": "session file write failed (%d so far): %s" % (self.write_errors, self.last_write_error),
+            "data": {"write_errors": self.write_errors},
+        }
+        self.events.append(record)
+        for listener in self.event_listeners:
+            listener(record)
 
     def sample(self, now: float, state: VehicleState, autonomy_state: str) -> dict[str, Any] | None:
         """Store a telemetry sample if one is due. Call once per control tick."""
@@ -143,9 +178,7 @@ class FlightRecorder:
         self._last_sample_t = now
         row = telemetry_sample(self._rel(now), state, autonomy_state)
         self.samples.append(row)
-        if self._samples_file is not None:
-            self._samples_file.write(json.dumps(row) + "\n")
-            self._samples_file.flush()
+        self._write(self._samples_file, "telemetry.jsonl", row, now)
         return row
 
     def update(self, now: float, state: VehicleState, autonomy_state: str, controller: str | None, reason: str = "") -> None:
@@ -256,7 +289,12 @@ class FlightRecorder:
         if self.session_dir is None:
             return None
         path = self.session_dir / "summary.json"
-        path.write_text(json.dumps(self.summary_card(state, setpoints_sent, clamp_count), indent=2), encoding="ascii")
+        try:
+            path.write_text(json.dumps(self.summary_card(state, setpoints_sent, clamp_count), indent=2), encoding="ascii")
+        except OSError as exc:  # a full SD card must not stop the control loop or the shutdown
+            self.write_errors += 1
+            self.last_write_error = "summary.json: %s" % exc
+            return None
         return path
 
     def close(self) -> None:
