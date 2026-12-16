@@ -5,8 +5,8 @@ import os
 import threading
 
 import pytest
-from fastapi.testclient import TestClient
 
+from helpers import console_client
 from test_flightlog import fake_tool, flight_records, write_dataflash  # noqa: F401 - fake_tool is a fixture
 from x500_companion import flightlog, tiles
 from x500_companion.console.options import ConsoleOptions
@@ -57,7 +57,7 @@ def isolated(tmp_path, monkeypatch):
 
 def make_client(stack, tmp_path, **options):
     options.setdefault("tile_cache_dir", tmp_path / "tiles")
-    return TestClient(create_app(stack.orch, options=ConsoleOptions(**options)))
+    return console_client(create_app(stack.orch, options=ConsoleOptions(**options)))
 
 
 @pytest.fixture()
@@ -227,8 +227,10 @@ def test_prefetch_refuses_too_many_tiles(client, tmp_path):
         ({"south": -35.0}, "INVALID_BBOX"),
         ({"west": 150.0}, "INVALID_BBOX"),
         ({"z_min": 18, "z_max": 15}, "INVALID_ZOOM"),
-        ({"upstream": "ftp://127.0.0.1/{z}/{x}/{y}.png"}, "INVALID_UPSTREAM"),
-        ({"upstream": "http://127.0.0.1:9/tiles.png"}, "INVALID_UPSTREAM"),
+        # A request cannot name an upstream at all (X5-7), valid or not.
+        ({"upstream": "ftp://127.0.0.1/{z}/{x}/{y}.png"}, "INVALID_REQUEST"),
+        ({"upstream": "http://127.0.0.1:9/tiles.png"}, "INVALID_REQUEST"),
+        ({"upstream": "http://127.0.0.1:9/{z}/{x}/{y}.png"}, "INVALID_REQUEST"),
         ({"north": 90.0}, "INVALID_REQUEST"),
         ({"east": 181.0}, "INVALID_REQUEST"),
         ({"z_max": 23}, "INVALID_REQUEST"),
@@ -251,21 +253,30 @@ def test_prefetch_needs_a_body(client):
     assert client.post("/api/tiles/prefetch", json={"south": -35.3645}).json()["code"] == "INVALID_REQUEST"
 
 
-def test_prefetch_from_an_upstream_named_in_the_request(client, monkeypatch, tmp_path):
+@pytest.mark.parametrize("template", ["ftp://127.0.0.1/{z}/{x}/{y}.png", "http://127.0.0.1:9/tiles.png"])
+def test_an_invalid_configured_upstream_is_refused(stack, tmp_path, monkeypatch, template):
     calls = fake_upstream(monkeypatch)
-    body = dict(BOX, z_min=15, z_max=16, upstream="http://127.0.0.1:9/map/{z}/{x}/{y}.png")
-    result = client.post("/api/tiles/prefetch", json=body).json()
-    assert result["ok"] is True and result["upstream_used"] is True and result["upstream_aborted"] is False
-    assert result["fetched"] == result["tiles"] == len(calls) and result["generated"] == result["failed"] == 0
-    x, y = tile_for(HOME[0], HOME[1], 16)
-    assert "http://127.0.0.1:9/map/16/%d/%d.png" % (x, y) in calls
-    assert all(name.endswith(".png") for name in stored_tiles(tmp_path / "tiles"))
-    tile = client.get("/api/tiles/16/%d/%d" % (x, y))
-    assert tile.content == PNG and tile.headers["x-tile-source"] == "cache" and tile.headers["content-type"] == "image/png"
-    # The next prefetch finds every tile in the cache and asks for nothing.
-    del calls[:]
-    again = client.post("/api/tiles/prefetch", json=body).json()
-    assert again["cached"] == again["tiles"] and calls == []
+    with make_client(stack, tmp_path, tile_upstream=template) as client:
+        response = client.post("/api/tiles/prefetch", json=dict(BOX, z_min=15, z_max=15))
+    assert response.status_code == 400 and response.json()["code"] == "INVALID_UPSTREAM" and calls == []
+
+
+def test_prefetch_from_the_configured_upstream_fills_the_cache(stack, monkeypatch, tmp_path):
+    calls = fake_upstream(monkeypatch)
+    body = dict(BOX, z_min=15, z_max=16)
+    with make_client(stack, tmp_path, tile_upstream="http://127.0.0.1:9/map/{z}/{x}/{y}.png") as client:
+        result = client.post("/api/tiles/prefetch", json=body).json()
+        assert result["ok"] is True and result["upstream_used"] is True and result["upstream_aborted"] is False
+        assert result["fetched"] == result["tiles"] == len(calls) and result["generated"] == result["failed"] == 0
+        x, y = tile_for(HOME[0], HOME[1], 16)
+        assert "http://127.0.0.1:9/map/16/%d/%d.png" % (x, y) in calls
+        assert all(name.endswith(".png") for name in stored_tiles(tmp_path / "tiles"))
+        tile = client.get("/api/tiles/16/%d/%d" % (x, y))
+        assert tile.content == PNG and tile.headers["x-tile-source"] == "cache" and tile.headers["content-type"] == "image/png"
+        # The next prefetch finds every tile in the cache and asks for nothing.
+        del calls[:]
+        again = client.post("/api/tiles/prefetch", json=body).json()
+        assert again["cached"] == again["tiles"] and calls == []
 
 
 def test_no_upstream_is_asked_without_a_template(client, monkeypatch):
@@ -283,11 +294,11 @@ def test_prefetch_uses_the_upstream_the_operator_configured(stack, tmp_path, mon
         result = client.post("/api/tiles/prefetch", json=dict(BOX, z_min=15, z_max=15)).json()
         assert result["upstream_used"] is True and result["fetched"] == result["tiles"] == len(calls)
         assert all(url.startswith("http://127.0.0.1:9/configured/15/") for url in calls)
-        # A template in the request wins over the configured one.
+        # A template in the request is refused: only the configured one is used.
         del calls[:]
         body = dict(BOX, z_min=16, z_max=16, upstream="http://127.0.0.1:9/request/{z}/{x}/{y}")
-        client.post("/api/tiles/prefetch", json=body)
-        assert calls and all(url.startswith("http://127.0.0.1:9/request/16/") for url in calls)
+        response = client.post("/api/tiles/prefetch", json=body)
+        assert response.status_code == 400 and response.json()["code"] == "INVALID_REQUEST" and calls == []
 
 
 def test_upstream_from_the_environment(stack, tmp_path, monkeypatch):
@@ -299,10 +310,11 @@ def test_upstream_from_the_environment(stack, tmp_path, monkeypatch):
         assert result["fetched"] == result["tiles"] and all(url.startswith("http://127.0.0.1:9/env/15/") for url in calls)
 
 
-def test_prefetch_falls_back_to_generated_tiles_when_the_upstream_fails(client, monkeypatch, tmp_path):
+def test_prefetch_falls_back_to_generated_tiles_when_the_upstream_fails(stack, monkeypatch, tmp_path):
     calls = fake_upstream(monkeypatch, error=OSError("refused"))
-    body = dict(BOX, z_min=15, z_max=19, upstream="http://127.0.0.1:9/{z}/{x}/{y}.png")
-    response = client.post("/api/tiles/prefetch", json=body)
+    body = dict(BOX, z_min=15, z_max=19)
+    with make_client(stack, tmp_path, tile_upstream="http://127.0.0.1:9/{z}/{x}/{y}.png") as client:
+        response = client.post("/api/tiles/prefetch", json=body)
     assert response.status_code == 200
     result = response.json()
     assert result["ok"] is True and result["upstream_used"] is True and result["upstream_aborted"] is True
@@ -311,7 +323,7 @@ def test_prefetch_falls_back_to_generated_tiles_when_the_upstream_fails(client, 
     assert all(name.endswith(".svg") for name in stored_tiles(tmp_path / "tiles"))
 
 
-def test_prefetch_downloads_from_a_local_tile_server(client):
+def test_prefetch_downloads_from_a_local_tile_server(stack, tmp_path):
     seen = []
 
     class Handler(http.server.BaseHTTPRequestHandler):
@@ -329,9 +341,12 @@ def test_prefetch_downloads_from_a_local_tile_server(client):
     server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
+    template = "http://127.0.0.1:%d/t/{z}/{x}/{y}.png" % server.server_address[1]
     try:
-        template = "http://127.0.0.1:%d/t/{z}/{x}/{y}.png" % server.server_address[1]
-        result = client.post("/api/tiles/prefetch", json=dict(BOX, z_min=15, z_max=16, upstream=template)).json()
+        with make_client(stack, tmp_path, tile_upstream=template) as client:
+            result = client.post("/api/tiles/prefetch", json=dict(BOX, z_min=15, z_max=16)).json()
+            x, y = tile_for(HOME[0], HOME[1], 15)
+            cached = client.get("/api/tiles/15/%d/%d.png" % (x, y)).content
     finally:
         server.shutdown()
         server.server_close()
@@ -339,12 +354,11 @@ def test_prefetch_downloads_from_a_local_tile_server(client):
     assert result["fetched"] == result["tiles"] == len(seen) and result["failed"] == 0
     assert all(path.startswith("/t/1") and path.endswith(".png") for path, _ in seen)
     assert {agent for _, agent in seen} == {tiles.USER_AGENT}
-    x, y = tile_for(HOME[0], HOME[1], 15)
-    assert client.get("/api/tiles/15/%d/%d.png" % (x, y)).content == PNG
+    assert cached == PNG
 
 
 def test_tile_cache_folder_comes_from_the_environment(stack, tmp_path):
-    with TestClient(create_app(stack.orch, options=ConsoleOptions())) as client:
+    with console_client(create_app(stack.orch, options=ConsoleOptions())) as client:
         client.post("/api/tiles/prefetch", json=dict(BOX, z_min=15, z_max=15))
     assert len(stored_tiles(tmp_path / "env-tile-cache")) == count_tiles(BOX["south"], BOX["west"], BOX["north"], BOX["east"], 15, 15)
 
@@ -571,6 +585,8 @@ def test_routes_are_in_the_api_description(client):
     assert "get" in paths["/api/logs"] and "get" in paths["/api/logs/{log_id}"]
     components = schema["components"]["schemas"]
     assert set(components["TilePrefetchRequest"]["required"]) == {"south", "west", "north", "east"}
-    assert {"z_min", "z_max", "upstream", "max_tiles"} <= set(components["TilePrefetchRequest"]["properties"])
+    assert {"z_min", "z_max", "max_tiles"} <= set(components["TilePrefetchRequest"]["properties"])
+    # The upstream comes from the operator configuration only (Mythos X5-7).
+    assert "upstream" not in components["TilePrefetchRequest"]["properties"]
     assert set(components["DemoLogRequest"]["properties"]) == {"duration_s", "seed"}
     assert paths["/api/tiles/{z}/{x}/{y}"]["get"]["tags"] == ["tiles"] and paths["/api/logs"]["get"]["tags"] == ["logs"]

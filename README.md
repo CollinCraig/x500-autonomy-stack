@@ -273,8 +273,9 @@ A tile request is answered from the on-disk cache when a raster tile is there
 and otherwise with a tile the server draws itself: a dark grid with latitude
 and longitude labels and a scale bar, which is enough to fly a small site by
 coordinates. Imagery only enters the cache when the operator asks for it: a
-prefetch of a bounding box with a tile URL template (`--tile-upstream` or the
-prefetch form), done once before going to the field. Without a template the
+prefetch of a bounding box from the tile URL template configured with
+`--tile-upstream` (or `X500_TILE_UPSTREAM`), done once before going to the
+field. A prefetch request cannot name a URL of its own. Without a template the
 server never opens an outbound connection, and the browser never does.
 
 ### Battery profiles
@@ -310,6 +311,12 @@ control loop. A request that fails validation gets an HTTP 4xx answer with
 parameter is 403 `BLOCKED`. A command the vehicle state does not allow gets
 200 with `ok: false` and the reason.
 
+Every route except the static shell needs the console token (see
+[Security model](#security-model)): send it as `Authorization: Bearer <token>`
+or `X-X500-Token`, or open `/?token=<token>` once in the browser. A
+state-changing request also needs `X-X500-CSRF: 1` and
+`Content-Type: application/json`.
+
 The complete contract is in
 [`docs/ipad-api-schema.json`](docs/ipad-api-schema.json): an OpenAPI 3.1
 document of every route, the schema of the state snapshot, and the WebSocket
@@ -317,6 +324,50 @@ messages under `x-websocket`. It is generated from the running application by
 `python scripts/export_api_schema.py`, and a unit test fails when the file and
 the code disagree. The running server gives the route part of it at
 `/api/openapi.json`.
+
+### Security model
+
+The console can arm the vehicle, change its flight mode and write
+parameters, so it is treated as a control interface, not a status page.
+
+- **Trust boundary.** Only a client that holds the console token is trusted.
+  The field Wi-Fi is not: any device on it, and any web page open in a browser
+  that can reach the Pi, is assumed hostile.
+- **Bind address.** `x500-console` listens on `127.0.0.1` unless `--host`
+  says otherwise. The systemd unit opens it to the field network with
+  `--host 0.0.0.0`, together with a token file.
+- **Token.** Every route except the static shell (CSS, JS, icons, manifest,
+  service worker) needs the token, including `/ws`, `/video.mjpg` and the map
+  tiles. It comes from `--token`, `X500_CONSOLE_TOKEN` or `--token-file`
+  (created with a random token and mode 0600 if missing; the service uses
+  `/var/lib/x500/console-token`). Without any of them a random token is
+  generated at start. The start-up line prints the console URL with the
+  token. Opening it once sets an `HttpOnly`, `SameSite=Strict` cookie and
+  redirects to `/`, so the bundled console and the home screen app need
+  nothing else; a page opened without it shows a sign-in form.
+- **Cross-site requests.** A foreign `Origin` is refused with 403, for HTTP
+  and for the WebSocket handshake. State-changing requests need
+  `X-X500-CSRF: 1` and `Content-Type: application/json`, which a cross-site
+  form or `text/plain` request cannot send without a CORS preflight, and the
+  console answers none.
+- **DNS rebinding.** The `Host` header must be an IP address, `localhost`,
+  this machine's host name (also with `.local`), or a name given with
+  `--allowed-host` or `X500_ALLOWED_HOSTS`. Anything else is refused with
+  400.
+- **Outbound requests.** The console only downloads map tiles from the
+  template the operator configured at start; a request cannot name a URL.
+- **Parameters.** Writes are refused while armed, and failsafe, fence,
+  arming, RC, GPS, EKF, scripting and avoidance parameters are read-only from
+  the console, except the few tuning values with a safe window
+  (`FENCE_RADIUS`, `FENCE_ALT_MAX`, `FENCE_MARGIN`, `FS_EKF_THRESH`,
+  `EK3_FLOW_DELAY`).
+- **MAVLink.** Telemetry is accepted only from the autopilot the companion
+  connected to (its system and component id). Heartbeats from a ground
+  station or a second vehicle on the routed link cannot move the mode, the
+  armed state or the link watchdog.
+
+Plain HTTP sends the token in clear on the field network. Use `--tls-cert`
+and `--tls-key` where that matters; the cookie is then marked `Secure`.
 
 ### iPad installation
 
@@ -485,7 +536,7 @@ pip install -e ".[dev]"
 x500-console --demo-sim --demo-log
 ```
 
-Open port 8080 of the machine in a browser. The built-in bench vehicle takes
+Open the URL it prints (`http://localhost:8080/?token=...`) in a browser. The built-in bench vehicle takes
 off and every console control works against it: it answers the mission and
 parameter protocols, flies an uploaded mission in AUTO and accepts GoTo
 targets. `--demo-log` writes one synthetic flight session so the LOGS tab has
@@ -503,6 +554,9 @@ Options of the ground station:
 | `--tile-cache DIR` | Offline map tile cache |
 | `--tile-upstream TEMPLATE` | Tile URL template with `{z}`, `{x}`, `{y}` for prefetching. Without it no tile is ever fetched |
 | `--demo-log` | Write a synthetic flight session at startup |
+| `--host ADDRESS` | Bind address, default `127.0.0.1`. Use `0.0.0.0` on the field network |
+| `--token TOKEN` / `--token-file PATH` | Console token, at least 16 characters, or the file that holds it (created if missing). Default: `X500_CONSOLE_TOKEN`, else a random token |
+| `--allowed-host NAME` | Extra DNS name the console answers to, repeatable |
 
 ### Tests
 
@@ -523,6 +577,7 @@ console through its script hooks. It needs a `node_modules` folder with
 Playwright and its Chromium, and installs nothing itself:
 
 ```
+export X500_CONSOLE_TOKEN=$(python3 -c "import secrets; print(secrets.token_urlsafe(24))")
 x500-console --demo-sim --demo-log --host 127.0.0.1 --port 8080 &
 NODE_PATH=/path/to/node_modules node scripts/capture_screenshots.cjs --out docs
 ```
@@ -960,6 +1015,21 @@ engaged: complete the manual maiden sequence, pass the optical flow log check,
 fly in an open area, and keep a pilot on the transmitter. The flight mode
 switch overrides the companion at any time, and the companion never switches
 the vehicle back to GUIDED by itself.
+
+The companion also guards its own faults:
+
+- Each tick drains operator commands and runs the safety envelope before it
+  reads the camera, so a failing camera or detector cannot delay an RTL,
+  LAND or geofence action. Three perception faults in a row stop a vision
+  manoeuvre with a HOLD. Five failed ticks in a row abort to FAULT and, when
+  the companion is in control, request RTL (LAND without GPS).
+- An RTL or LAND from the safety envelope is resent every second until the
+  vehicle reports it. A refused or unconfirmed RTL falls back to LAND after
+  3 s, and a mode that is still not reported after 10 requests raises
+  `SAFETY_MODE_UNCONFIRMED` on the console banner. Operator RTL and LAND are
+  resent and alarmed the same way, without the LAND fallback.
+- NaN and infinity never pass the envelope: a non-finite setpoint becomes a
+  stop, a non-finite position holds, and non-finite telemetry is dropped.
 
 ## License
 

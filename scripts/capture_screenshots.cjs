@@ -10,11 +10,12 @@
      LOGS    one log open with health cards, sparklines and the replay map
 
    Usage:
-     x500-console --demo-sim --demo-log --host 127.0.0.1 --port 8080 &
-     NODE_PATH=<folder with playwright> node scripts/capture_screenshots.cjs --out docs/img
+     X500_CONSOLE_TOKEN=<token> x500-console --demo-sim --demo-log --host 127.0.0.1 --port 8080 &
+     X500_CONSOLE_TOKEN=<token> NODE_PATH=<folder with playwright> node scripts/capture_screenshots.cjs --out docs/img
 
    Options:
      --url URL       console address (default: 127.0.0.1 port 8080)
+     --token TOKEN   console token (default: X500_CONSOLE_TOKEN)
      --out DIR       output folder (default: screenshots)
      --width N       viewport width in CSS px (default 1180)
      --height N      viewport height in CSS px (default 820)
@@ -35,7 +36,8 @@ const TABS = ['fly', 'plan', 'system', 'logs'];
 
 function parseArgs(argv) {
   const options = {
-    url: 'http://127.0.0.1:8080', out: 'screenshots', width: 1180, height: 820, scale: 1, portrait: false, flightS: 12
+    url: 'http://127.0.0.1:8080', out: 'screenshots', width: 1180, height: 820, scale: 1, portrait: false, flightS: 12,
+    token: process.env.X500_CONSOLE_TOKEN || ''
   };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -51,6 +53,7 @@ function parseArgs(argv) {
     };
     if (arg === '--url') { options.url = value().replace(/\/+$/, ''); }
     else if (arg === '--out') { options.out = value(); }
+    else if (arg === '--token') { options.token = value(); }
     else if (arg === '--width') { options.width = Math.round(number()); }
     else if (arg === '--height') { options.height = Math.round(number()); }
     else if (arg === '--scale') { options.scale = number(); }
@@ -110,7 +113,9 @@ async function main() {
     const state = () => page.evaluate(() => window.x500.getState());
 
     // The MJPEG stream never finishes, so the load event is not awaited.
-    await page.goto(options.url + '/', { waitUntil: 'domcontentloaded', timeout: 30000 });
+    // Opening /?token=... once sets the console cookie and redirects to /.
+    const entry = options.url + '/' + (options.token ? '?token=' + encodeURIComponent(options.token) : '');
+    await page.goto(entry, { waitUntil: 'domcontentloaded', timeout: 30000 });
     // A freshly started headless browser can take over a minute for its first canvas paint.
     await until(
       () => window.x500 && window.x500.getState() && window.x500.plan && window.x500.system && window.x500.logs,

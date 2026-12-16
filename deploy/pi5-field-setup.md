@@ -161,8 +161,9 @@ rpicam-hello -t 5000
 # Services
 systemctl status mavlink-router --no-pager
 systemctl status x500-autonomy --no-pager
-curl -s localhost:8080/api/health
-curl -s localhost:8080/api/state | python3 -m json.tool | head -40
+TOKEN=$(sudo cat /var/lib/x500/console-token)
+curl -s -H "Authorization: Bearer $TOKEN" localhost:8080/api/health
+curl -s -H "Authorization: Bearer $TOKEN" localhost:8080/api/state | python3 -m json.tool | head -40
 ```
 
 Props-off acceptance for the companion, with the autopilot powered:
@@ -180,9 +181,13 @@ Props-off acceptance for the companion, with the autopilot powered:
 1. Put the iPad on the same network as the Pi. In the field the simplest way
    is a hotspot on the Pi:
    `sudo nmcli device wifi hotspot ssid X500-FIELD password <choose-a-passphrase>`
-2. Open Safari at port 8080 of the Pi address, plain HTTP.
+2. Read the console token once on the Pi: `sudo cat /var/lib/x500/console-token`.
+   Open Safari at `http://<pi address>:8080/?token=<token>`. The console sets
+   a cookie and drops the token from the address. Every route needs the
+   token; see "Security model" in the README.
 3. Share, then **Add to Home Screen**. The console then opens full screen
-   with no browser chrome, in landscape or portrait.
+   with no browser chrome, in landscape or portrait. If the home screen app
+   shows the sign-in form, enter the token there once.
 
 The console makes no external requests. Every asset is served by the Pi, so it
 works with no internet uplink.

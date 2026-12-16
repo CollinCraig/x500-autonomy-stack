@@ -11,9 +11,9 @@ import json
 from pathlib import Path
 
 import pytest
-from fastapi.testclient import TestClient
 
 from gcs_helpers import fast_stack, ground_ready, latlon, start_mission
+from helpers import console_client
 from x500_companion.battery_profiles import PROFILE_LIION
 from x500_companion.console import schema as api_schema
 from x500_companion.console.options import ConsoleOptions
@@ -243,7 +243,7 @@ def test_every_live_route_is_in_the_document(document, app):
 
 
 def test_served_openapi_document_is_the_rest_part_of_the_file(document, app):
-    with TestClient(app) as client:
+    with console_client(app) as client:
         served = client.get("/api/openapi.json").json()
     assert served["openapi"] == document["openapi"] and served["info"] == document["info"]
     assert set(served["paths"]) == set(document["paths"])
@@ -320,7 +320,7 @@ def test_real_websocket_messages_fit_the_description(document, snapshot_schema, 
     ws = document["x-websocket"]
     stack.airborne(0.0, 0.0, 6.0)
     seen: dict[str, dict] = {}
-    with TestClient(app) as client:
+    with console_client(app) as client:
         with client.websocket_connect(ws["path"]) as socket:
             socket.send_text(json.dumps({"type": "ping", "id": "p1"}))
             socket.send_text(json.dumps({"id": 4, "cmd": "hold"}))

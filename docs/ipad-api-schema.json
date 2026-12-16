@@ -928,6 +928,18 @@
               "link_lost": {
                 "type": "boolean"
               },
+              "mode_alarm": {
+                "description": "Hard alarm text when a safety RTL or LAND was refused or never confirmed, empty when none",
+                "type": "string"
+              },
+              "mode_request": {
+                "description": "Safety mode (RTL or LAND) being resent until the vehicle reports it, empty when none",
+                "type": "string"
+              },
+              "mode_request_attempts": {
+                "description": "How many times the pending safety mode has been sent",
+                "type": "number"
+              },
               "reasons": {
                 "description": "Active safety envelope reasons",
                 "items": {
@@ -1469,19 +1481,6 @@
             "minimum": -85.0511,
             "title": "South",
             "type": "number"
-          },
-          "upstream": {
-            "anyOf": [
-              {
-                "maxLength": 300,
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Tile URL template with {z}, {x} and {y}. Without it tiles are generated offline",
-            "title": "Upstream"
           },
           "west": {
             "maximum": 180.0,
@@ -2501,7 +2500,7 @@
             "description": "Successful Response"
           },
           "400": {
-            "description": "Invalid box, zoom range or upstream template, or too many tiles"
+            "description": "Invalid box or zoom range, an invalid configured upstream, or too many tiles"
           },
           "422": {
             "content": {

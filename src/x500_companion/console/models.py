@@ -110,11 +110,10 @@ class TilePrefetchRequest(ApiModel):
     east: float = Field(ge=-180.0, le=180.0)
     z_min: int = Field(default=14, ge=0, le=22)
     z_max: int = Field(default=18, ge=0, le=22)
-    upstream: str | None = Field(
-        default=None,
-        max_length=300,
-        description="Tile URL template with {z}, {x} and {y}. Without it tiles are generated offline",
-    )
+    # There is no upstream field: the console only downloads from the template
+    # the operator configured at start (--tile-upstream or X500_TILE_UPSTREAM),
+    # so a client cannot make the companion fetch a URL of its choice. A
+    # request that names one is refused (extra fields are forbidden).
     max_tiles: int = Field(default=4000, ge=1, le=20000)
 
 

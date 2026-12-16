@@ -14,9 +14,12 @@ Write guard, in order. A write that fails any rule never reaches the link:
 
 1. the name must be a well-formed parameter name (HTTP 400),
 2. the vehicle must be disarmed (HTTP 409),
-3. the name must not be on the blocklist of frame, arming, failsafe, output
-   and sensor-orientation parameters that can make a flyable vehicle
-   unflyable (HTTP 403),
+3. the name must not be on the blocklist of frame, arming, failsafe, fence,
+   output, sensor and scripting parameters that can make a flyable vehicle
+   unflyable or switch off the autopilot's own failsafes (HTTP 403). A name
+   with a value window in PARAM_RANGES is editable inside that window even
+   when its prefix is blocked (FENCE_RADIUS, FS_EKF_THRESH, EK3_FLOW_DELAY),
+   because the window keeps it safe,
 4. the value must be finite and inside the known range for that parameter
    (HTTP 400),
 5. the name must exist on the vehicle (HTTP 404).
@@ -101,11 +104,31 @@ BLOCKED_PATTERNS: tuple[tuple[str, str], ...] = (
     (r"^BRD_", "board configuration"),
     (r"^SIM_", "simulator state"),
     (r"^(FLTMODE)\d$", "flight mode switch positions"),
+    # Failsafes and the fence: the backstop under the companion's own envelope.
+    (r"^FS_", "autopilot failsafe settings"),
+    (r"^BATT\d?_FS_", "battery failsafe actions"),
+    (r"^BATT\d?_(LOW|CRT)_MAH$", "battery failsafe capacity thresholds"),
+    (r"^BATT\d?_(LOW|CRT)_VOLT$", "battery failsafe voltage thresholds"),
+    (r"^BATT\d?_(LOW_TIMER|FS_VOLTSRC)$", "battery failsafe trigger settings"),
+    (r"^FENCE_", "autopilot geofence settings"),
+    (r"^ARMING_", "arming checks and options"),
+    (r"^RC_", "RC failsafe and override options"),
+    (r"^THR_", "throttle failsafe settings"),
+    (r"^GPS\d?_", "GPS driver configuration"),
+    (r"^SCR_", "on-board Lua scripting"),
+    (r"^AVOID_", "obstacle avoidance"),
+    (r"^PRX\d?_", "proximity sensors used by avoidance"),
+    (r"^EK3_", "EKF configuration"),
+    (r"^AHRS_", "attitude reference configuration"),
+    (r"^SYSID_", "MAVLink identity and the GCS failsafe source"),
+    (r"^MAV_GCS", "MAVLink identity and the GCS failsafe source"),
 )
 _BLOCKED_REGEX = tuple((re.compile(pattern), reason) for pattern, reason in BLOCKED_PATTERNS)
 
 # Inclusive value windows for parameters the console may edit. Units are the
-# autopilot's own. A name that is not listed only has to be finite.
+# autopilot's own. A listed name is editable inside its window even when a
+# blocked pattern matches it. A name that is not listed and not blocked only
+# has to be finite.
 PARAM_RANGES: dict[str, tuple[float, float]] = {
     "WPNAV_SPEED": (20.0, 1000.0),
     "WPNAV_SPEED_UP": (10.0, 500.0),
@@ -135,8 +158,8 @@ PARAM_RANGES: dict[str, tuple[float, float]] = {
     "BATT_LOW_VOLT": (12.0, 16.0),
     "BATT_CRT_VOLT": (11.5, 15.5),
     "BATT_ARM_VOLT": (0.0, 16.8),
-    "BATT_FS_LOW_ACT": (0.0, 7.0),
-    "BATT_FS_CRT_ACT": (0.0, 7.0),
+    # BATT_FS_LOW_ACT and BATT_FS_CRT_ACT are not listed: 0 switches the
+    # battery failsafe off, so the ^BATT_FS_ pattern blocks them.
     "FS_EKF_THRESH": (0.6, 1.0),
     "RNGFND1_MIN": (0.01, 1.0),
     "RNGFND1_MAX": (1.0, 12.0),
@@ -163,6 +186,9 @@ def blocked_reason(name: str) -> str | None:
     """Why a parameter is on the write blocklist, or None when it is editable."""
     if name in BLOCKED_NAMES:
         return "protected parameter"
+    if name in PARAM_RANGES:
+        # Editable, but only inside its value window (checked by check_write).
+        return None
     for regex, reason in _BLOCKED_REGEX:
         if regex.search(name):
             return reason

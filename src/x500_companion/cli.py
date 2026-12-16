@@ -15,11 +15,17 @@ Ground station options: --battery picks the battery profile, --tile-cache and
 --tile-upstream configure the offline map, --sessions-root, --logs-dir and
 --binlog configure the LOGS tab, and --demo-log writes a synthetic flight
 session so the LOGS tab has something to show on the bench.
+
+Access: the console binds 127.0.0.1 unless --host says otherwise, and every
+route needs the console token (--token, --token-file or X500_CONSOLE_TOKEN;
+without one a random token is generated). The start-up line prints the
+console URL with the token; opening it once signs the browser in.
 """
 
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 import time
 from dataclasses import replace
@@ -30,6 +36,7 @@ from . import __version__
 from .battery_profiles import ALIASES, PROFILES, get_profile
 from .config import StackConfig
 from .console.options import ConsoleOptions
+from .console.security import TOKEN_ENV, TOKEN_FILE_ENV, TokenError, check_token, generate_token, load_or_create_token_file
 from .mavlink_client import LinkError, MavlinkClient
 from .orchestrator import Orchestrator
 from .perception.camera import (
@@ -52,7 +59,11 @@ def build_parser() -> argparse.ArgumentParser:
     source.add_argument("--demo-sim", action="store_true", help="run against the built-in bench vehicle")
     source.add_argument("--connect", metavar="URI", help="MAVLink link, e.g. udpin:0.0.0.0:14551 or serial:/dev/ttyAMA0:921600")
     parser.add_argument("--sitl", action="store_true", help="the link is ArduCopter SITL: synthetic camera and simulation commands")
-    parser.add_argument("--host", default="0.0.0.0", help="console bind address (default 0.0.0.0)")
+    parser.add_argument(
+        "--host",
+        default="127.0.0.1",
+        help="console bind address (default 127.0.0.1; use 0.0.0.0 on the field network, the token is always required)",
+    )
     parser.add_argument("--port", type=int, default=8080, help="console port (default 8080)")
     parser.add_argument("--camera", choices=("auto", "picamera", "synthetic", "none"), default="auto")
     parser.add_argument("--detector", choices=("auto", "opencv", "hailo"), default="auto")
@@ -73,6 +84,24 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--tile-upstream", metavar="TEMPLATE", help="tile URL template with {z}/{x}/{y} for prefetching; without it no tile is ever fetched")
     parser.add_argument("--connect-timeout", type=float, default=30.0, help="seconds to wait for the autopilot heartbeat")
     parser.add_argument("--no-auto-takeoff", action="store_true", help="demo only: leave the bench vehicle on the ground")
+    parser.add_argument(
+        "--token",
+        metavar="TOKEN",
+        help="console access token, at least 16 characters (default: X500_CONSOLE_TOKEN, then --token-file, then a random token)",
+    )
+    parser.add_argument(
+        "--token-file",
+        metavar="PATH",
+        help="read the console token from this file, creating it with a random token (mode 0600) if it does not exist "
+        "(default: X500_CONSOLE_TOKEN_FILE)",
+    )
+    parser.add_argument(
+        "--allowed-host",
+        metavar="NAME",
+        action="append",
+        default=[],
+        help="extra host name the console answers to (repeatable). IP addresses, localhost and this machine's names are always allowed",
+    )
     parser.add_argument("--tls-cert", metavar="PEM", help="serve HTTPS with this certificate (enables the service worker on an iPad)")
     parser.add_argument("--tls-key", metavar="PEM", help="private key for --tls-cert")
     parser.add_argument("--log-level", default="warning", choices=("critical", "error", "warning", "info", "debug"))
@@ -96,13 +125,26 @@ def stack_config(args: argparse.Namespace) -> StackConfig:
     )
 
 
-def console_options(args: argparse.Namespace) -> ConsoleOptions:
+def resolve_token(args: argparse.Namespace) -> str:
+    """Console token: --token, X500_CONSOLE_TOKEN, --token-file / X500_CONSOLE_TOKEN_FILE, else a new random token."""
+    explicit = getattr(args, "token", None) or os.environ.get(TOKEN_ENV)
+    if explicit:
+        return check_token(explicit)
+    token_file = getattr(args, "token_file", None) or os.environ.get(TOKEN_FILE_ENV)
+    if token_file:
+        return load_or_create_token_file(token_file)
+    return generate_token()
+
+
+def console_options(args: argparse.Namespace, token: str | None = None) -> ConsoleOptions:
     return ConsoleOptions(
         tile_cache_dir=Path(args.tile_cache) if args.tile_cache else None,
         tile_upstream=args.tile_upstream or None,
         sessions_root=Path(args.sessions_root) if args.sessions_root else None,
         logs_dirs=tuple(Path(folder) for folder in args.logs_dir),
         binlog_path=args.binlog or None,
+        token=token,
+        allowed_hosts=tuple(getattr(args, "allowed_host", None) or ()),
     )
 
 
@@ -173,12 +215,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.sitl and args.demo_sim:
         parser.error("--sitl applies to --connect, not to --demo-sim")
 
+    try:
+        token = resolve_token(args)
+    except TokenError as exc:
+        parser.error(str(exc))
+
     import uvicorn
 
     from .console.server import create_app
 
     orch, cleanup, note = build_stack(args)
-    options = console_options(args)
+    options = console_options(args, token)
     if args.demo_log:
         from .flightlog import write_demo_session
 
@@ -190,7 +237,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     scheme = "https" if args.tls_cert else "http"
     shown_host = "localhost" if args.host in ("0.0.0.0", "::") else args.host
     print("x500-console %s: %s" % (__version__, note))
-    print("field console on %s://%s:%d (session: %s)" % (scheme, shown_host, args.port, orch.session_dir))
+    print("field console on %s://%s:%d/?token=%s (session: %s)" % (scheme, shown_host, args.port, token, orch.session_dir))
+    if args.host not in ("127.0.0.1", "localhost", "::1"):
+        print("the console listens on %s: keep the token private, every client needs it" % args.host)
     sys.stdout.flush()
     try:
         uvicorn.run(

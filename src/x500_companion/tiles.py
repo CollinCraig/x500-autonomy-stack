@@ -6,9 +6,9 @@ drawn here: a dark background with a latitude and longitude graticule, degree
 labels and a scale bar. That is enough to fly a small site by coordinates.
 
 Raster imagery only enters the cache when the operator asks for it: a prefetch
-request with an upstream URL template (or the template from the console
-options) downloads the tiles of a bounding box once, before going to the
-field. Without a template nothing here opens a network connection.
+request downloads the tiles of a bounding box once, before going to the
+field, from the upstream URL template the operator configured in the console
+options. Without a template nothing here opens a network connection.
 
 Cache layout: {cache}/{z}/{x}/{y}.{ext} with ext one of png, jpg, webp or svg.
 Every path component is built from validated integers.

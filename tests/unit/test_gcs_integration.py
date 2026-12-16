@@ -12,10 +12,9 @@
 import xml.etree.ElementTree as ET
 
 import pytest
-from fastapi.testclient import TestClient
 
 from gcs_helpers import armed_on_ground, box_mission, fast_stack, ground_ready
-from helpers import events_of
+from helpers import console_client, events_of
 from test_gcs_telemetry_link import global_position, heartbeat
 from test_param_inspector import ScriptedVehicle
 from x500_companion.console.options import ConsoleOptions
@@ -153,7 +152,7 @@ def test_a_wrong_readback_fails_after_the_reply_window():
 @pytest.mark.parametrize("value", [True, False, "1200", None, [1200.0], {"v": 1}])
 def test_a_parameter_value_over_http_must_be_a_json_number(stack, tmp_path, value):
     options = ConsoleOptions(tile_cache_dir=tmp_path / "tiles", sessions_root=tmp_path / "sessions")
-    with TestClient(create_app(stack.orch, options=options)) as client:
+    with console_client(create_app(stack.orch, options=options)) as client:
         ground_ready(stack)
         assert client.post("/api/params/refresh").status_code == 200
         before = stack.sim.params["RTL_ALT"]

@@ -7,9 +7,9 @@ vehicle. The tile and flight log routes have their own test files.
 import json
 
 import pytest
-from fastapi.testclient import TestClient
 
 from gcs_helpers import WireTap, armed_on_ground, box_mission, fast_stack, ground_ready, latlon, start_mission
+from helpers import console_client
 from x500_companion.battery_profiles import PROFILE_LIION, PROFILE_LIPO, PROFILES
 from x500_companion.console.options import ConsoleOptions
 from x500_companion.console.server import COMMANDS, CommandError, create_app, validate_command
@@ -43,7 +43,7 @@ def options(tmp_path):
 
 @pytest.fixture()
 def client(stack, options):
-    with TestClient(create_app(stack.orch, options=options)) as test_client:
+    with console_client(create_app(stack.orch, options=options)) as test_client:
         yield test_client
 
 

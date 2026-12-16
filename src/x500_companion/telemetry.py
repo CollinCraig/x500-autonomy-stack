@@ -452,14 +452,35 @@ class VehicleState:
         }
 
 
+def _finite(*values: Any) -> bool:
+    try:
+        return all(math.isfinite(float(v)) for v in values)
+    except (TypeError, ValueError):
+        return False
+
+
 class TelemetryStore:
-    """Feeds decoded MAVLink messages into a VehicleState."""
+    """Feeds decoded MAVLink messages into a VehicleState.
+
+    Messages with a non-finite (NaN or infinite) value in a field that feeds
+    the state are dropped and counted in nonfinite_dropped. A NaN position
+    would otherwise pass the geofence and ceiling comparisons.
+    """
 
     def __init__(self) -> None:
         self.state = VehicleState()
         self.pending_ekf_source: int | None = None
         self.message_counts: dict[str, int] = {}
+        self.nonfinite_dropped: dict[str, int] = {}
         self._last_batt_update_t: float | None = None
+
+    def _reject_nonfinite(self, msg: Any, *values: Any) -> bool:
+        """True (and counted) when one of the values is not a finite number."""
+        if _finite(*values):
+            return False
+        kind = msg.get_type()
+        self.nonfinite_dropped[kind] = self.nonfinite_dropped.get(kind, 0) + 1
+        return True
 
     def expect_ekf_source(self, source_set: int) -> None:
         """Record a source-set request so its COMMAND_ACK can be matched."""
@@ -489,6 +510,10 @@ class TelemetryStore:
         s.system_status = int(msg.system_status)
 
     def _on_ekf_status_report(self, msg: Any, now: float) -> None:
+        if self._reject_nonfinite(
+            msg, msg.velocity_variance, msg.pos_horiz_variance, msg.pos_vert_variance, msg.compass_variance, msg.terrain_alt_variance
+        ):
+            return
         s = self.state
         s.ekf_flags = int(msg.flags)
         s.ekf_vel_var = float(msg.velocity_variance)
@@ -521,15 +546,22 @@ class TelemetryStore:
         s.range_t = now
 
     def _on_optical_flow(self, msg: Any, now: float) -> None:
+        if self._reject_nonfinite(msg, msg.flow_comp_m_x, msg.flow_comp_m_y):
+            return
         s = self.state
         s.flow_quality = int(msg.quality)
         s.flow_comp_x_ms = float(msg.flow_comp_m_x)
         s.flow_comp_y_ms = float(msg.flow_comp_m_y)
-        s.flow_rate_x = float(getattr(msg, "flow_rate_x", 0.0) or 0.0)
-        s.flow_rate_y = float(getattr(msg, "flow_rate_y", 0.0) or 0.0)
+        rate_x = float(getattr(msg, "flow_rate_x", 0.0) or 0.0)
+        rate_y = float(getattr(msg, "flow_rate_y", 0.0) or 0.0)
+        # The rate fields are an extension that may be unset: keep them finite.
+        s.flow_rate_x = rate_x if math.isfinite(rate_x) else 0.0
+        s.flow_rate_y = rate_y if math.isfinite(rate_y) else 0.0
         s.flow_t = now
 
     def _on_optical_flow_rad(self, msg: Any, now: float) -> None:
+        if self._reject_nonfinite(msg, msg.integrated_x, msg.integrated_y):
+            return
         s = self.state
         s.flow_quality = int(msg.quality)
         dt = msg.integration_time_us * 1e-6
@@ -539,6 +571,8 @@ class TelemetryStore:
         s.flow_t = now
 
     def _on_local_position_ned(self, msg: Any, now: float) -> None:
+        if self._reject_nonfinite(msg, msg.x, msg.y, msg.z, msg.vx, msg.vy, msg.vz):
+            return
         s = self.state
         s.north, s.east, s.down = float(msg.x), float(msg.y), float(msg.z)
         s.vn, s.ve, s.vd = float(msg.vx), float(msg.vy), float(msg.vz)
@@ -548,6 +582,8 @@ class TelemetryStore:
             self._update_trail(now)
 
     def _on_attitude(self, msg: Any, now: float) -> None:
+        if self._reject_nonfinite(msg, msg.roll, msg.pitch, msg.yaw):
+            return
         s = self.state
         s.roll, s.pitch, s.yaw = float(msg.roll), float(msg.pitch), float(msg.yaw)
         s.attitude_t = now
@@ -563,6 +599,8 @@ class TelemetryStore:
         self._update_trail(now)
 
     def _on_vfr_hud(self, msg: Any, now: float) -> None:
+        if self._reject_nonfinite(msg, msg.airspeed, msg.groundspeed, msg.heading, msg.climb):
+            return
         s = self.state
         s.hud_airspeed_ms = float(msg.airspeed)
         s.hud_groundspeed_ms = float(msg.groundspeed)
@@ -594,6 +632,8 @@ class TelemetryStore:
         s.mission_reached_log.append(int(msg.seq))
 
     def _on_vibration(self, msg: Any, now: float) -> None:
+        if self._reject_nonfinite(msg, msg.vibration_x, msg.vibration_y, msg.vibration_z):
+            return
         s = self.state
         s.vib_x = float(msg.vibration_x)
         s.vib_y = float(msg.vibration_y)
@@ -691,6 +731,8 @@ class TelemetryStore:
         lon_int = int(getattr(msg, "lon_int", 0) or 0)
         lat = lat_int * 1e-7 if lat_int else float(msg.lat)
         lon = lon_int * 1e-7 if lon_int else float(msg.lon)
+        if self._reject_nonfinite(msg, lat, lon, msg.alt, msg.roll, msg.pitch, msg.yaw):
+            return
         s.truth_north, s.truth_east = ne_from_latlon(lat, lon, s.world_origin_lat, s.world_origin_lon)
         s.truth_alt_m = float(msg.alt) - s.world_origin_alt_m
         s.truth_roll, s.truth_pitch, s.truth_yaw = float(msg.roll), float(msg.pitch), float(msg.yaw)

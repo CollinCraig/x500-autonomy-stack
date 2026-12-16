@@ -18,9 +18,8 @@ import math
 import time
 
 import pytest
-from fastapi.testclient import TestClient
 
-from helpers import is_subsequence
+from helpers import console_client, is_subsequence
 from x500_companion.console.server import create_app
 from x500_companion.geometry import latlon_from_ne, ne_from_latlon
 from x500_companion.linkops import LinkOpError
@@ -279,7 +278,7 @@ def test_sitl_goto_inside_and_outside_fence(rig, record):
     first = fly(lambda lat, lon, alt: orch.submit("goto", lat=lat, lon=lon, alt_m=alt), (20.0, -12.0), 10.0)
     assert first["result"]["ok"], first["result"]
 
-    with TestClient(create_app(orch)) as http:
+    with console_client(create_app(orch)) as http:
         # 2. Accepted GoTo through the HTTP API.
         def post(lat, lon, alt):
             response = http.post("/api/command/goto", json={"lat": lat, "lon": lon, "alt_m": alt, "speed_ms": 2.0})
@@ -416,7 +415,7 @@ def test_sitl_param_read_write_guard(rig, record):
     # Armed and airborne: the same safe write is refused and the vehicle keeps its value.
     rig.takeoff(5.0)
     armed_error, armed_sets = refused(lambda: orch.param_write(name, new_value))
-    with TestClient(create_app(orch)) as http:
+    with console_client(create_app(orch)) as http:
         before = rig.wire.snapshot()
         response = http.post("/api/params/set", json={"name": name, "value": new_value})
         http_armed = {"status": response.status_code, **response.json()}

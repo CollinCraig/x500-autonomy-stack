@@ -51,6 +51,12 @@ Offline map tiles (tile_routes.py) and flight logs (log_routes.py):
 
     GET  /api/openapi.json      OpenAPI 3.1 description of the routes above
 
+Access control (security.py): every route except the static shell needs the
+console token, the Host header must name this machine, a foreign Origin is
+refused, and state-changing requests need "X-X500-CSRF: 1" and a JSON
+content type. Opening /?token=<token> once sets an HttpOnly, SameSite=Strict
+cookie, so the bundled console needs nothing else.
+
 HTTP status codes: a refused operator command is a normal operational answer
 (HTTP 200 with ok false). A request that fails validation (a GoTo target or a
 mission outside the envelope, a malformed body, a blocked parameter) is an
@@ -102,6 +108,7 @@ from .models import (
     SurveyRequest,
 )
 from .options import ConsoleOptions
+from .security import ConsoleSecurity, ConsoleSecurityMiddleware
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 BOUNDARY = "x500frame"
@@ -203,6 +210,10 @@ def create_app(orch: Orchestrator, snapshot_hz: float = 10.0, options: ConsoleOp
     )
     app.state.orchestrator = orch
     app.state.options = options
+    security = ConsoleSecurity.build(options.token, options.allowed_hosts)
+    app.state.console_security = security
+    app.state.console_token = security.token
+    app.add_middleware(ConsoleSecurityMiddleware, security=security)
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
     @app.exception_handler(RequestValidationError)

@@ -27,7 +27,8 @@ def test_a_source_is_required_and_exclusive(capsys):
 
 def test_defaults():
     args = parse("--demo-sim")
-    assert args.port == 8080 and args.host == "0.0.0.0"
+    # The console binds loopback unless the operator opens it to the network (X5-1).
+    assert args.port == 8080 and args.host == "127.0.0.1"
     assert args.camera == "auto" and args.detector == "auto" and args.battery == "lipo"
     assert args.connect is None and not args.sitl
 

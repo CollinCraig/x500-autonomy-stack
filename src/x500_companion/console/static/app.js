@@ -130,9 +130,10 @@
         delete pending[message.id];
       }
     };
-    socket.onclose = function () {
+    socket.onclose = function (event) {
       socketOpen = false;
       socket = null;
+      if (event && event.code === 1008) { authLost(); return; }
       Object.keys(pending).forEach(function (id) {
         pending[id]({ ok: false, message: 'connection lost' });
         delete pending[id];
@@ -145,21 +146,42 @@
   function poll() {
     // REST fallback while the WebSocket is down.
     if (socketOpen) { return; }
-    fetch('/api/state', { cache: 'no-store' })
-      .then(function (response) { return response.json(); })
+    fetch('/api/state', { cache: 'no-store', credentials: 'same-origin' })
+      .then(function (response) {
+        if (response.status === 401) { authLost(); throw new Error('unauthorized'); }
+        return response.json();
+      })
       .then(onState)
       .catch(function () { /* console server unreachable */ });
   }
 
+  // The console token lives in an HttpOnly, SameSite=Strict cookie that the
+  // server sets when the console is opened with /?token=... Same-origin
+  // requests, the WebSocket, the video stream and map tiles carry it by
+  // themselves. When it is missing or stale, the server answers 401 (or closes
+  // the WebSocket with 1008) and the page goes back to the sign-in page.
+  var CSRF_HEADER = 'X-X500-CSRF';
+  var authLostOnce = false;
+
+  function authLost() {
+    if (authLostOnce) { return; }
+    authLostOnce = true;
+    location.replace('/');
+  }
+
   // REST helper. Always resolves: { status, ok, body }. Status 0 means the
-  // console server could not be reached.
+  // console server could not be reached. Every request carries the CSRF
+  // header, and every state-changing request a JSON content type, which the
+  // server requires.
   function api(method, path, body) {
-    var options = { method: method, cache: 'no-store', headers: {} };
-    if (body !== undefined) {
+    var options = { method: method, cache: 'no-store', credentials: 'same-origin', headers: {} };
+    options.headers[CSRF_HEADER] = '1';
+    if (method !== 'GET' && method !== 'HEAD') {
       options.headers['Content-Type'] = 'application/json';
-      options.body = JSON.stringify(body);
+      options.body = JSON.stringify(body === undefined ? {} : body);
     }
     return fetch(path, options).then(function (response) {
+      if (response.status === 401) { authLost(); }
       return response.json().catch(function () { return {}; }).then(function (data) {
         return { status: response.status, ok: response.ok, body: data || {} };
       });
@@ -382,7 +404,14 @@
     ui.sessionTag.textContent = (snap.sim.commands ? 'SIMULATION' : 'LIVE VEHICLE') + '  T+' + num(snap.t, 0) + 's';
 
     var showBanner = false;
-    if (a.yielded) {
+    var modeAlarm = snap.safety && snap.safety.mode_alarm;
+    if (modeAlarm) {
+      // A safety RTL or LAND that the vehicle never reported: the hard alarm.
+      showBanner = true;
+      setLevel(ui.banner, 'bad');
+      ui.bannerTitle.textContent = 'SAFETY MODE NOT CONFIRMED';
+      ui.bannerDetail.textContent = modeAlarm + '. Take control with the transmitter.';
+    } else if (a.yielded) {
       showBanner = true;
       setLevel(ui.banner, 'warn');
       ui.bannerTitle.textContent = 'YIELDED TO PILOT';
@@ -1154,8 +1183,11 @@
   }
 
   function openSummary() {
-    fetch('/api/summary', { cache: 'no-store' })
-      .then(function (response) { return response.json(); })
+    fetch('/api/summary', { cache: 'no-store', credentials: 'same-origin' })
+      .then(function (response) {
+        if (response.status === 401) { authLost(); throw new Error('unauthorized'); }
+        return response.json();
+      })
       .then(function (cardData) {
         renderSummary(cardData);
         ui.modal.classList.remove('hidden');

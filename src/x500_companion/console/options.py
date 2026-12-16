@@ -41,6 +41,12 @@ class ConsoleOptions:
     # Path of the binlog-rs command line tool. None looks at X500_BINLOG_RS
     # and then at PATH.
     binlog_path: str | None = None
+    # Shared console token (see console/security.py). None uses
+    # X500_CONSOLE_TOKEN, else a random token generated when the app is made.
+    token: str | None = None
+    # Host names, besides this machine's own names and IP literals, that the
+    # console answers to. "*" disables the Host check.
+    allowed_hosts: tuple[str, ...] = ()
 
     def resolved_tile_cache_dir(self) -> Path:
         return self.tile_cache_dir or default_tile_cache_dir()

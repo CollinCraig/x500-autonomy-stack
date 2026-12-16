@@ -27,9 +27,17 @@ SupplementaryGroups=video dialout
 StateDirectory=x500
 WorkingDirectory=/var/lib/x500
 Environment=PYTHONUNBUFFERED=1
+# The console listens on the field network, so every client needs the console
+# token. It is created on first start in /var/lib/x500/console-token (mode 0600)
+# and kept across restarts: read it once with
+#   sudo cat /var/lib/x500/console-token
+# and open http://<pi address>:8080/?token=<token> on the iPad. Add
+# --allowed-host <name> for any DNS name, other than the Pi host name, that
+# the iPad uses to reach the console.
 ExecStart=/opt/x500-autonomy-stack/.venv/bin/x500-console \
     --connect udpin:127.0.0.1:14551 \
     --host 0.0.0.0 --port 8080 \
+    --token-file /var/lib/x500/console-token \
     --camera auto --detector auto \
     --battery lipo
 Restart=on-failure

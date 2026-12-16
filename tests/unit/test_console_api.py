@@ -7,8 +7,8 @@ from pathlib import Path
 import cv2
 import numpy as np
 import pytest
-from fastapi.testclient import TestClient
 
+from helpers import console_client
 from x500_companion import __version__
 from x500_companion.console.server import BOUNDARY, COMMANDS, STATIC_DIR, CommandError, create_app, validate_command
 
@@ -24,7 +24,7 @@ def flying(stack):
 
 @pytest.fixture()
 def client(flying):
-    with TestClient(create_app(flying.orch)) as test_client:
+    with console_client(create_app(flying.orch)) as test_client:
         yield test_client
 
 
@@ -187,7 +187,7 @@ def test_state_before_the_first_tick_is_a_placeholder(tmp_path):
     from helpers import new_stack
 
     stack = new_stack(tmp_path)
-    with TestClient(create_app(stack.orch)) as fresh:
+    with console_client(create_app(stack.orch)) as fresh:
         assert fresh.get("/api/state").json()["starting"] is True
         assert fresh.get("/api/frame.jpg").status_code == 503
     stack.orch.recorder.close()

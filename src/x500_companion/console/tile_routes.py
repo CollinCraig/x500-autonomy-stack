@@ -6,9 +6,11 @@
     POST /api/tiles/prefetch         fill the cache for a bounding box
     GET  /api/tiles/status           cache size
 
-A tile request never opens a network connection. Only a prefetch request with
-an upstream template (in the request, or configured by the operator when the
-console was started) downloads anything.
+A tile request never opens a network connection. Only a prefetch downloads
+anything, and only from the upstream template the operator configured when
+the console was started (--tile-upstream or X500_TILE_UPSTREAM). A request
+cannot name a URL of its own: that would let any client make the companion
+fetch arbitrary addresses on its networks.
 """
 
 from __future__ import annotations
@@ -54,10 +56,11 @@ def register(app: FastAPI, options: ConsoleOptions) -> None:
         "/api/tiles/prefetch",
         tags=["tiles"],
         summary="Fill the offline tile cache for a bounding box",
-        responses={400: {"description": "Invalid box, zoom range or upstream template, or too many tiles"}},
+        responses={400: {"description": "Invalid box or zoom range, an invalid configured upstream, or too many tiles"}},
     )
     async def tile_prefetch(body: TilePrefetchRequest) -> JSONResponse:
-        upstream = body.upstream or options.resolved_tile_upstream()
+        # Only the operator-configured template, never one from the request.
+        upstream = options.resolved_tile_upstream()
         try:
             result = await run_in_threadpool(
                 prefetch,

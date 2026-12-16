@@ -15,6 +15,11 @@ Rules, in priority order:
 4. Geofence. Leaving the radius commands RTL.
 5. Altitude. Targets are clamped between the floor and the ceiling.
 
+Non-finite numbers (NaN, infinity) fail closed everywhere: a position that is
+not finite is POSITION_INVALID (HOLD, no setpoints), and a setpoint with a
+non-finite field is replaced by a zero-velocity hold. A comparison with NaN
+is always false, so without these checks NaN would pass every clamp and fence.
+
 The autopilot's own fence and failsafes stay enabled underneath this layer.
 """
 
@@ -29,6 +34,35 @@ from .geometry import latlon_from_ne, ne_from_latlon
 from .telemetry import VehicleState
 
 GUIDED_ONLY = frozenset({"GUIDED"})
+# Setpoint fields that each kind uses.
+_SETPOINT_FIELDS = {
+    "position": ("north", "east", "down"),
+    "velocity": ("vn", "ve", "vd"),
+    "posvel": ("north", "east", "down", "vn", "ve", "vd"),
+    "global": ("lat", "lon", "alt_m"),
+}
+
+
+def _finite(*values: object) -> bool:
+    return all(
+        isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) for v in values
+    )
+
+
+def setpoint_finite(sp: "Setpoint") -> bool:
+    """True when every field the setpoint kind uses, and the yaw if given, is a finite number."""
+    fields = _SETPOINT_FIELDS.get(sp.kind)
+    if fields is None:
+        return False
+    values = [getattr(sp, name) for name in fields]
+    if sp.yaw is not None:
+        values.append(sp.yaw)
+    return _finite(*values)
+
+
+def position_valid(state: VehicleState) -> bool:
+    """True when the distance from home and the height above home are finite."""
+    return _finite(state.dist_home_m, state.alt_rel_home_m)
 
 
 class SafetyAction(str, Enum):
@@ -119,6 +153,7 @@ class SafetyVerdict:
     battery_critical: bool = False
     geofence_breach: bool = False
     ceiling_breach: bool = False
+    position_invalid: bool = False
 
 
 class SafetyEnvelope:
@@ -132,6 +167,7 @@ class SafetyEnvelope:
         self._low_since: float | None = None
         self._critical_since: float | None = None
         self.clamp_count = 0
+        self.nonfinite_setpoints = 0
 
     # State evaluation ---------------------------------------------------
 
@@ -196,15 +232,24 @@ class SafetyEnvelope:
             reasons.append("BATTERY_LOW")
             action = SafetyAction.RTL
 
+        # A position that is not finite cannot be checked against the fence
+        # or the ceiling (every comparison with NaN is false): hold, and send
+        # no setpoints that would be computed from it.
+        position_invalid = not position_valid(state)
+        if position_invalid:
+            reasons.append("POSITION_INVALID")
+            if action == SafetyAction.NONE:
+                action = SafetyAction.HOLD
+
         # 4. Geofence.
-        geofence_breach = state.dist_home_m > cfg.geofence_radius_m
+        geofence_breach = not position_invalid and state.dist_home_m > cfg.geofence_radius_m
         if geofence_breach:
             reasons.append("GEOFENCE_BREACH")
             if action == SafetyAction.NONE:
                 action = SafetyAction.RTL
 
         # 5. Altitude ceiling.
-        ceiling_breach = state.alt_rel_home_m > cfg.alt_ceiling_m + cfg.ceiling_breach_margin_m
+        ceiling_breach = not position_invalid and state.alt_rel_home_m > cfg.alt_ceiling_m + cfg.ceiling_breach_margin_m
         if ceiling_breach:
             reasons.append("ALTITUDE_CEILING_BREACH")
             if action == SafetyAction.NONE:
@@ -212,7 +257,7 @@ class SafetyEnvelope:
 
         if not engaged:
             action = SafetyAction.NONE
-        allow = engaged and action in (SafetyAction.NONE, SafetyAction.HOLD)
+        allow = engaged and action in (SafetyAction.NONE, SafetyAction.HOLD) and not position_invalid
         return SafetyVerdict(
             allow,
             action,
@@ -221,12 +266,13 @@ class SafetyEnvelope:
             battery_critical=self.battery_critical,
             geofence_breach=geofence_breach,
             ceiling_breach=ceiling_breach,
+            position_invalid=position_invalid,
         )
 
     def _update_battery(self, state: VehicleState, now: float) -> None:
         cfg = self.config
         voltage = state.batt_voltage
-        if state.batt_t < 0.0 or voltage < 1.0:
+        if state.batt_t < 0.0 or not _finite(voltage) or voltage < 1.0:
             # No valid reading yet.
             self._low_since = None
             self._critical_since = None
@@ -275,6 +321,8 @@ class SafetyEnvelope:
             return False, "vehicle is disarmed"
         if self.battery_critical:
             return False, "battery critical"
+        if not position_valid(state):
+            return False, "position is not valid"
         if state.dist_home_m > self.config.geofence_radius_m:
             return False, "outside the geofence"
         return True, "ok"
@@ -301,6 +349,8 @@ class SafetyEnvelope:
             return TargetCheck(False, "HOME_UNKNOWN", "home position is not known, the geofence cannot be checked", limit_m=limit)
         north, east = ne_from_latlon(lat, lon, state.home_lat, state.home_lon)
         dist = math.hypot(north, east)
+        if not math.isfinite(dist):
+            return TargetCheck(False, "POSITION_INVALID", "home position is not valid, the geofence cannot be checked", limit_m=limit)
         if dist > limit:
             return TargetCheck(
                 False,
@@ -322,8 +372,28 @@ class SafetyEnvelope:
 
     # Setpoint filter ----------------------------------------------------
 
+    def _nonfinite_hold(self) -> tuple[Setpoint, tuple[str, ...]]:
+        self.nonfinite_setpoints += 1
+        self.clamp_count += 1
+        return Setpoint.velocity(0.0, 0.0, 0.0), ("NONFINITE_SETPOINT",)
+
     def filter_setpoint(self, sp: Setpoint, state: VehicleState) -> tuple[Setpoint, tuple[str, ...]]:
-        """Clamp a setpoint into the envelope. Returns the result and clamp notes."""
+        """Clamp a setpoint into the envelope. Returns the result and clamp notes.
+
+        A setpoint with a non-finite field, or one whose clamped result is
+        not finite (a NaN home or vehicle position), becomes a zero-velocity
+        hold with the note NONFINITE_SETPOINT.
+        """
+        if not setpoint_finite(sp):
+            return self._nonfinite_hold()
+        out, notes = self._clamp_setpoint(sp, state)
+        if not setpoint_finite(out):
+            return self._nonfinite_hold()
+        if notes:
+            self.clamp_count += 1
+        return out, notes
+
+    def _clamp_setpoint(self, sp: Setpoint, state: VehicleState) -> tuple[Setpoint, tuple[str, ...]]:
         cfg = self.config
         notes: list[str] = []
         out = sp
@@ -382,11 +452,15 @@ class SafetyEnvelope:
                 notes.append("DESCENT_RATE_CLAMP")
             if sp.kind == "velocity":
                 # A pure velocity target has no position to clamp, so remove
-                # any component that pushes out of the envelope.
+                # any component that pushes out of the envelope. Without a
+                # finite position the direction is unknown: stop instead.
+                if not position_valid(state):
+                    vn = ve = vd = 0.0
+                    notes.append("POSITION_INVALID_STOP")
                 dn = state.north - state.home_north
                 de = state.east - state.home_east
                 dist = math.hypot(dn, de)
-                if dist >= fence and dist > 1e-6:
+                if math.isfinite(dist) and dist >= fence and dist > 1e-6:
                     outward = (vn * dn + ve * de) / dist
                     if outward > 0.0:
                         vn -= outward * dn / dist
@@ -401,6 +475,4 @@ class SafetyEnvelope:
                     notes.append("FLOOR_VELOCITY_CLAMP")
             out = replace(out, vn=vn, ve=ve, vd=vd)
 
-        if notes:
-            self.clamp_count += 1
         return out, tuple(notes)

@@ -14,6 +14,7 @@ component id, so it never feeds the autopilot's ground station failsafe.
 
 from __future__ import annotations
 
+import math
 import os
 import time
 from collections import deque
@@ -135,6 +136,11 @@ class MavlinkClient:
         self._conn = connection
         self.target_system = 1
         self.target_component = 1
+        # Other components of the vehicle system whose messages are accepted
+        # (an onboard rangefinder or gimbal that talks MAVLink itself, for
+        # example). Everything else on a routed link is dropped in poll().
+        self.extra_components: frozenset[int] = frozenset()
+        self.foreign_messages_dropped = 0
         self.params: dict[str, float] = {}
         self.acks: Deque[tuple[float, int, int]] = deque(maxlen=100)
         self.setpoints_sent = 0
@@ -185,8 +191,26 @@ class MavlinkClient:
             self._conn.close()
             self._conn = None
 
+    def from_vehicle(self, msg: Any) -> bool:
+        """True when a message comes from the vehicle this client is connected to.
+
+        Only the autopilot that connect() chose (target_system and
+        target_component), plus any extra_components of the same system, may
+        feed telemetry. A second vehicle, a ground station or a spoofed frame
+        on the routed link must not move the mode, the armed state or the
+        heartbeat watchdog.
+        """
+        try:
+            system = int(msg.get_srcSystem())
+            component = int(msg.get_srcComponent())
+        except (AttributeError, TypeError, ValueError):
+            return False
+        return system == self.target_system and (
+            component == self.target_component or component in self.extra_components
+        )
+
     def poll(self, max_messages: int = 800) -> list[Any]:
-        """Drain pending messages into the telemetry store without blocking."""
+        """Drain pending messages from the vehicle into the telemetry store without blocking."""
         out: list[Any] = []
         now = self.clock()
         for _ in range(max_messages):
@@ -195,6 +219,9 @@ class MavlinkClient:
                 break
             kind = msg.get_type()
             if kind == "BAD_DATA":
+                continue
+            if not self.from_vehicle(msg):
+                self.foreign_messages_dropped += 1
                 continue
             self.telemetry.handle(msg, now)
             if kind == "COMMAND_ACK":
@@ -267,6 +294,11 @@ class MavlinkClient:
         vd: float,
         yaw: float | None,
     ) -> None:
+        # Backstop behind SafetyEnvelope.filter_setpoint: a NaN or infinite
+        # target never reaches the autopilot.
+        values = [north, east, down, vn, ve, vd] + ([] if yaw is None else [yaw])
+        if not all(math.isfinite(v) for v in values):
+            raise ValueError("refusing to send a non-finite %s setpoint" % kind)
         now = self.clock()
         self.connection.mav.set_position_target_local_ned_send(
             int(now * 1000.0) & 0xFFFFFFFF,
@@ -299,6 +331,9 @@ class MavlinkClient:
         frame, position only. yaw is in radians, or None to leave the heading
         to the autopilot.
         """
+        values = [lat, lon, alt_rel_m] + ([] if yaw is None else [yaw])
+        if not all(math.isfinite(v) for v in values):
+            raise ValueError("refusing to send a non-finite global setpoint")
         mask = MASK_POSITION if yaw is None else MASK_POSITION_YAW
         now = self.clock()
         self.connection.mav.set_position_target_global_int_send(

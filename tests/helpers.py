@@ -70,3 +70,25 @@ def new_stack(tmp_path, config=None, world=None):
     from x500_companion.sim.session import SimStack
 
     return SimStack(config=config, session_dir=tmp_path / "session", world=world)
+
+
+def console_client(app, **kwargs):
+    """TestClient for a console app, signed in the way the bundled console is.
+
+    It sends the console token, the CSRF header and a JSON content type, as
+    app.js does. Starlette's TestClient always uses the host name "testserver"
+    for WebSocket connections, so that name is added to the app's host
+    allowlist here. tests/unit/test_mythos_security_regressions.py checks the
+    refusals with clients that do not get this help.
+    """
+    from fastapi.testclient import TestClient
+
+    security = app.state.console_security
+    security.allowed_hosts.add("testserver")
+    headers = {
+        "Authorization": "Bearer %s" % security.token,
+        "X-X500-CSRF": "1",
+        "Content-Type": "application/json",
+    }
+    headers.update(kwargs.pop("headers", None) or {})
+    return TestClient(app, headers=headers, **kwargs)
