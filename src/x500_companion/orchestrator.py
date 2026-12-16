@@ -265,6 +265,8 @@ class Orchestrator:
         # The modes the companion requested in the latched safety episode,
         # with the last time each was sent (see _step_safety_latch).
         self._latch_sent: dict[str, float] = {}
+        # When the vehicle reported the latched mode (see _step_safety_latch).
+        self._latch_confirmed_t = -1.0
         # Recorder faults that _event absorbed, and when one was last shown.
         self.recorder_errors = 0
         self._recorder_error_t = -1e9
@@ -669,16 +671,17 @@ class Orchestrator:
         prior = self._safety_mode
         # Every mode the companion has requested in this safety episode, with
         # the last time it was sent, and the modes a report of which is not a
-        # pilot override while this request is pending.
+        # pilot override while this request is pending: those, and the mode
+        # the vehicle is in now. A mode it was in before an earlier request
+        # of this episode is not carried along: the vehicle has left it, and
+        # a return to it is the pilot's (see _step_safety_mode).
         sent: dict[str, float] = {}
-        tolerated = {mode}
         if prior is not None:
             sent.update(prior["sent"])
-            tolerated |= prior["tolerated"]
         elif self._safety_latch:
             sent.update(self._latch_sent)
         sent[name] = now
-        tolerated |= set(sent)
+        tolerated = {mode} | set(sent)
         self._safety_mode = {
             "mode": name,
             "from_mode": mode,
@@ -707,6 +710,7 @@ class Orchestrator:
         if release_latch:
             self._safety_latch = ""
             self._latch_sent = {}
+            self._latch_confirmed_t = -1.0
 
     def _safety_mode_in_force(self) -> str:
         """The safety RTL or LAND in force, or "".
@@ -795,6 +799,7 @@ class Orchestrator:
             # Reported: the follow-up ends, a safety mode stays in force.
             if not request["operator"]:
                 self._latch_sent = dict(request["sent"])
+                self._latch_confirmed_t = now
             self._clear_safety_mode(release_latch=False)
             if attempts > 1 or request["alarm"]:
                 self._event(
@@ -820,6 +825,14 @@ class Orchestrator:
                 now, "SAFETY_MODE_OVERRIDDEN", "%s request dropped, pilot selected %s" % (name, s.mode), {"mode": s.mode}
             )
             return
+        # The mode the vehicle was in when the request went out (AUTO during a
+        # mission) is tolerated only until the vehicle leaves it. Once it has
+        # (to a delayed RTL, say), going back to it is the pilot's choice.
+        left = request["tolerated"] - set(request["sent"]) - {s.mode}
+        if left:
+            request["tolerated"] = request["tolerated"] - left
+            modes, until = self._mode_grace
+            self._mode_grace = (modes - left, until)
         if self.safety.yielded and not request["yielded"]:
             # The companion stood down after the request: it no longer commands the vehicle.
             self._clear_safety_mode()
@@ -878,9 +891,13 @@ class Orchestrator:
         than a LAND escalation is refused while a safety mode is in force.
 
         One exception: a mode the companion itself requested earlier in this
-        episode, reported within MODE_CHANGE_GRACE_S of its last send (an RTL
-        that LAND replaced, arriving after LAND was confirmed), is that late
-        command and not the pilot. The latched mode is then requested again.
+        episode (an RTL that LAND replaced, arriving after LAND was
+        confirmed), reported within MODE_CHANGE_GRACE_S of its last send or
+        of the confirmation of the latched mode, whichever is later, is that
+        late command and not the pilot. The latched mode is then requested
+        again. The grace runs from the confirmation too because a command
+        held back on the link is delivered after the ones sent before it, and
+        those include every send of the earlier mode.
         """
         latch = self._safety_latch
         if not latch:
@@ -890,7 +907,7 @@ class Orchestrator:
         if not landed and s.mode in SAFETY_MODE_CONFIRMS[latch]:
             return
         sent_t = self._latch_sent.get(s.mode)
-        if not landed and sent_t is not None and now - sent_t <= MODE_CHANGE_GRACE_S:
+        if not landed and sent_t is not None and now - max(sent_t, self._latch_confirmed_t) <= MODE_CHANGE_GRACE_S:
             # The request goes out first. Nothing below can hold it up.
             self._request_safety_mode(latch, now, self._latch_reason)
             self._event(
@@ -902,6 +919,7 @@ class Orchestrator:
             return
         self._safety_latch = ""
         self._latch_sent = {}
+        self._latch_confirmed_t = -1.0
 
     def _raise_mode_alarm(self, request: dict[str, Any], now: float, why: str) -> None:
         request["alarm"] = True
@@ -1263,6 +1281,11 @@ class Orchestrator:
         s = self.state
         if not s.armed:
             return {"ok": False, "message": "already disarmed"}
+        # The altitude below comes from the local position: a stale or
+        # rejected one can still read 0 m while the vehicle climbs.
+        refused = self._refuse_without_position("disarm", now)
+        if refused is not None:
+            return refused
         if s.alt_rel_home_m > 0.5 or s.ground_speed_ms > 0.5:
             return {"ok": False, "message": "vehicle is airborne, disarm is only allowed on the ground"}
         self._abort_active("IDLE", now, "operator disarm")

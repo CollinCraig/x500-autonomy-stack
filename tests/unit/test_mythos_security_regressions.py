@@ -30,6 +30,16 @@ ignored a safety RTL or LAND and an invalid or stale position. The
 reproductions fail on e526afa and pass with the fix; the positive controls
 (the pilot's transmitter still wins, the flow return leg still flies without
 the camera, the demo takeoff still waits for its position) pass on both.
+
+The tests named test_astra3_* reproduce the three P1 findings of the third
+blind review (of 28fba24): a delayed RTL reported within MODE_CHANGE_GRACE_S
+of a confirmed LAND fallback, but more than that after the RTL was last sent,
+ended the safety LAND; the mode the vehicle was in before the safety request
+(AUTO) stayed tolerated after the vehicle had left it, so the pilot's switch
+back to AUTO was overridden by the LAND retries; and a stale local position
+that still read 0 m let the console disarm an airborne vehicle. Each one
+fails on 28fba24 and passes with the fix; the ordinary disarm on the ground
+is a positive control that passes on both.
 """
 
 from __future__ import annotations
@@ -45,7 +55,7 @@ import pytest
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
-from gcs_helpers import WireTap, armed_on_ground, ground_ready, latlon
+from gcs_helpers import WireTap, armed_on_ground, ground_ready, latlon, start_mission
 from helpers import events_of, make_state, new_stack
 from x500_companion import cli
 from x500_companion.cli import build_parser
@@ -1484,3 +1494,117 @@ def test_astra2_x5_4_no_console_command_arms_or_flies_without_a_valid_position(s
     # Positive control: once the position is back, the waiting takeoff goes on.
     restore()
     assert stack.run(30.0, dt=0.1, until=lambda: sim.altitude_m > 4.5)
+
+
+# Third Astra review (of 28fba24) -------------------------------------------------
+
+
+def timed_set_mode(monkeypatch, stack):
+    """Record (time, mode) for every mode the companion requests, and still send it."""
+    sends = []
+    real = stack.client.set_mode
+
+    def set_mode(name):
+        sends.append((stack.t, name))
+        real(name)
+
+    monkeypatch.setattr(stack.client, "set_mode", set_mode)
+    return sends
+
+
+def auto_mission_outside_fence(stack):
+    """An AUTO mission under supervision, then the vehicle is 80 m out (the geofence trips)."""
+    start_mission(stack)
+    assert stack.run(20.0, dt=0.1, until=lambda: stack.sim.altitude_m > 6.0)
+    assert stack.sim.mode_name == "AUTO" and stack.orch.supervisor == "MISSION"
+    stack.sim.north, stack.sim.east = 80.0, 0.0
+
+
+# Finding 1 (P1, X5-3): a delayed RTL right after the LAND fallback was confirmed
+# is the companion's own command, even when the RTL itself was sent more than
+# MODE_CHANGE_GRACE_S earlier.
+
+
+def test_astra3_x5_3_delayed_rtl_soon_after_a_confirmed_land_fallback_keeps_the_land(stack, monkeypatch):
+    hold_outside_fence(stack)
+    orch, sim = stack.orch, stack.sim
+    sends = timed_set_mode(monkeypatch, stack)
+    ctl, release = delayed_rtl(stack)
+    stack.run(0.5)
+    assert safety_request(stack) == "RTL"
+    # RTL is never reported: the automatic fallback escalates to LAND.
+    assert stack.run(5.0, until=lambda: safety_request(stack) == "LAND")
+    assert events_of(stack, "SAFETY_MODE_FALLBACK")
+    last_rtl = max(t for t, name in sends if name == "RTL")
+    # LAND gets through and is confirmed (latched) about 1.1 s after the last RTL send.
+    stack.run(0.6)
+    ctl["drop_land"] = False
+    assert stack.run(2.0, until=lambda: orch.state.mode == "LAND")
+    land_confirmed = stack.t
+    stack.run(0.1)
+    assert safety_request(stack) == "" and orch._safety_mode_in_force() == "LAND"
+    assert 0.5 < land_confirmed - last_rtl < MODE_CHANGE_GRACE_S
+    # The held RTL arrives 3.2 s after LAND was confirmed: more than
+    # MODE_CHANGE_GRACE_S after the RTL was sent, within it of the confirmation.
+    stack.run(land_confirmed + 3.15 - stack.t)
+    release()
+    assert stack.run(1.0, until=lambda: orch.state.mode == "RTL")
+    assert stack.t - last_rtl > MODE_CHANGE_GRACE_S
+    assert stack.t - land_confirmed < MODE_CHANGE_GRACE_S
+    assert stack.run(3.0, until=lambda: sim.mode_name == "LAND"), "the delayed RTL ended the confirmed safety LAND"
+    stack.run(1.0)
+    assert sim.mode_name == "LAND" and orch._safety_mode_in_force() == "LAND"
+    assert not events_of(stack, "SAFETY_MODE_OVERRIDDEN")
+
+
+# Finding 2 (P1, X5-3): the mode the vehicle was in before the safety request is
+# tolerated only until the vehicle leaves it. Back in it afterwards, it is the pilot.
+
+
+def test_astra3_x5_3_pilot_back_to_auto_after_the_vehicle_left_it_cancels_the_land_retries(stack):
+    auto_mission_outside_fence(stack)
+    orch, sim = stack.orch, stack.sim
+    ctl, release = delayed_rtl(stack)
+    assert stack.run(1.0, until=lambda: safety_request(stack) == "RTL")
+    assert events_of(stack, "SAFETY_RTL") and sim.mode_name == "AUTO"
+    assert stack.run(5.0, until=lambda: safety_request(stack) == "LAND")
+    assert events_of(stack, "SAFETY_MODE_FALLBACK") and sim.mode_name == "AUTO"
+    # The delayed RTL takes the vehicle out of AUTO; LAND frames stay lost for 5 s.
+    release()
+    assert stack.run(2.0, until=lambda: orch.state.mode == "RTL")
+    stack.run(5.0)
+    assert sim.mode_name == "RTL" and safety_request(stack) == "LAND"
+    # The pilot flips the transmitter back to AUTO, and LAND delivery returns.
+    sim.set_mode_name("AUTO")
+    ctl["drop_land"] = False
+    stack.run(5.0)
+    assert sim.mode_name == "AUTO", "LAND was forced over the pilot's AUTO"
+    assert safety_request(stack) == "" and orch._safety_mode_in_force() == ""
+    assert events_of(stack, "SAFETY_MODE_OVERRIDDEN")
+
+
+# Finding 3 (P1, X5-4): disarm needs a valid, fresh position.
+
+
+def test_astra3_x5_4_stale_position_cannot_disarm_an_airborne_vehicle(stack, monkeypatch):
+    armed_on_ground(stack)
+    orch, sim = stack.orch, stack.sim
+    assert orch.command("guided_takeoff", alt_m=8.0)["ok"]
+    stop_position_stream(monkeypatch, stack, "missing")
+    stack.run(6.0)
+    assert sim.altitude_m > 5.0, "the bench vehicle did not climb"
+    assert orch.state.alt_rel_home_m <= 0.5 and orch.state.heartbeat_age(stack.t) < 1.5
+    tap = WireTap(stack)
+    result = orch.command("disarm")
+    assert result["ok"] is False and "POSITION_INVALID" in result["message"], result
+    stack.run(1.0)
+    assert sim.armed and tap.command_longs(mavlink2.MAV_CMD_COMPONENT_ARM_DISARM) == []
+
+
+def test_astra3_x5_4_disarm_on_the_ground_with_a_fresh_position_still_works(stack):
+    # Positive control: the position check does not block an ordinary disarm.
+    armed_on_ground(stack)
+    assert stack.orch.command("disarm")["ok"]
+    stack.run(1.0)
+    assert not stack.sim.armed
+    assert stack.orch.command("disarm")["message"] == "already disarmed"
