@@ -216,10 +216,10 @@ drew them: [`docs/console-hazard-abort.png`](console-hazard-abort.png).
   item.
 - **Survey grid:** lawnmower transects over a polygon tapped on the map or
   over a default test box around home, with spacing, direction and height.
-- **Validation** on every change: each item against the usable geofence
-  radius (48 m) and the altitude floor and ceiling, plus the structure of the
-  mission. The bottom bar shows the item count, the path length, and a flight
-  time and battery use estimate for each battery profile.
+- **Validation** on every change: each change is checked against the applicable
+  geofence, altitude and mission structure rules. The bottom bar shows the item
+  count, the path length, and a flight time and battery use estimate for each
+  battery profile.
 - **Upload** validates again on the server, writes the mission to the
   autopilot and reads it back. A mission that does not validate is never
   sent. **Download** reads the vehicle's mission into the editor.
