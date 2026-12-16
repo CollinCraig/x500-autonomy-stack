@@ -110,21 +110,23 @@ Safety envelope rules, in priority order:
 
 The companion acts on the battery and the fence only while it is engaged:
 flying a manoeuvre, or holding, returning or supervising a mission it started.
-Once the pilot has taken over (`YIELDED_TO_PILOT`), after a link loss, or
-while idle, the envelope commands nothing and the autopilot's own failsafes
-cover the battery and the fence. An RTL needs GPS to navigate home, so when
-the EKF is not on source set 1 or there is no 3D GPS fix, the companion
-commands LAND in its place.
+Once the pilot has taken over (`YIELDED_TO_PILOT`), while idle, or after a link
+loss (unless a previously issued unconfirmed RTL/LAND request is still pending
+and retries or escalates to LAND after heartbeat recovery), the envelope
+commands nothing and the autopilot's own failsafes cover the battery and the
+fence. An RTL needs GPS to navigate home, so when the EKF is not on source set
+1 or there is no 3D GPS fix, the companion commands LAND in its place.
 
 Limits are applied in two layers:
 
 - **Refused.** GoTo targets and mission items beyond 48 m from home (the
   50 m radius less a 2 m margin; a loiter circle counts its radius, and a
-  LAND item with a position counts that position) or outside the 0.8 to
-  30 m band are refused before anything is sent. They are never moved to a
-  different destination. ROI items are exempt from both checks: the camera
-  may look at a point outside the fence because the vehicle does not fly
-  there.
+  LAND item with a position counts that position) are refused before anything
+  is sent, never moved to a different destination. The 0.8 to 30 m altitude
+  band is enforced on GoTo targets and on TAKEOFF, WAYPOINT and both LOITER
+  mission commands (LAND and RTL validate at 0 m). ROI items are exempt from
+  both checks: the camera may look at a point outside the fence because the
+  vehicle does not fly there.
 - **Clamped.** Every controller setpoint is clamped into the same 48 m
   radius and 0.8 to 30 m band, and to the speed, climb and descent limits,
   as a second layer behind the controllers. A velocity setpoint loses any
@@ -222,14 +224,18 @@ drew them: [`docs/console-hazard-abort.png`](console-hazard-abort.png).
   autopilot and reads it back. A mission that does not validate is never
   sent. **Download** reads the vehicle's mission into the editor.
 - **Import and export** of QGC WPL 110 files.
-- **Start mission** is a slide. It flies the mission the console last
-  uploaded or downloaded, as cached on the Pi. The server refuses it when
-  there is no cached mission, when that mission does not validate, when the
-  vehicle has since reported a different item count, or when the vehicle is
-  on the ground and the first item is not TAKEOFF. The console also refuses
-  it while the plan in the editor differs from that mission. It does not
-  require the upload readback to have matched: the status line shows
-  VERIFIED or NOT VERIFIED, and checking it is the operator's job.
+- **Start mission** is a slide. Switching to AUTO executes whatever mission is
+  currently onboard the autopilot. Before commanding AUTO, the server checks
+  the mission the console last uploaded or downloaded as cached on the Pi: it
+  refuses when there is no cached mission, when that cached mission does not
+  validate, when the vehicle has since reported a different item count, or
+  when the vehicle is on the ground and the first item is not TAKEOFF. The
+  console also blocks Start when its editor comparison detects unsaved
+  differences against that cached mission; note that the comparison checks
+  command, coordinates and altitude on the loaded snapshot rather than loiter
+  radius, turns, speed, timing or truncated snapshots. The server does not
+  require the upload readback to have matched: the status line shows VERIFIED
+  or NOT VERIFIED, and checking it is the operator's job.
 
 ### SYSTEM
 
@@ -1039,14 +1045,15 @@ the vehicle back to GUIDED by itself.
 The companion also guards its own faults:
 
 - Each tick drains operator commands and runs the safety envelope before it
-  captures a camera frame, so that tick's RTL, LAND or HOLD request goes out
-  before any capture. Capture is synchronous on the loop thread, though: a
-  camera driver that blocks stalls the loop, and the next safety check waits
-  until the capture returns. The autopilot's own failsafes are the backstop
-  for that case. Three camera faults in a row (an exception, or a frame that
-  is due and does not come: no camera, an unplugged cable) stop a vision
-  manoeuvre (safe landing, orbit, and the visual home landing of the
-  GPS-denied return) with a HOLD.
+  captures a camera frame, so that tick's RTL or LAND mode command goes out
+  before any capture and a ceiling HOLD state transition runs before capture
+  (its HOLD position setpoint is sent afterward in the tick). Capture is
+  synchronous on the loop thread, though: a camera driver that blocks stalls
+  the loop, and the next safety check waits until the capture returns. The
+  autopilot's own failsafes are the backstop for that case. Three camera faults
+  in a row (an exception, or a frame that is due and does not come: no camera,
+  an unplugged cable) stop a vision manoeuvre (safe landing, orbit, and the
+  visual home landing of the GPS-denied return) with a HOLD.
 - A failing camera and a pad that cannot be found are handled differently.
   With camera frames arriving but no home pad lock within `lock_timeout_s`
   (20 s by default), the GPS-denied return raises `NO_VISUAL_LOCK` and

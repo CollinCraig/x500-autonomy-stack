@@ -109,17 +109,21 @@ The pilot's transmitter always wins. The envelope rules, in priority order:
 
 The companion acts on the battery and the fence only while it is engaged:
 flying a manoeuvre, or holding, returning or supervising a mission it started.
-Once the pilot has taken over, after a link loss, or while idle, it commands
-nothing and the autopilot's own failsafes cover the battery and the fence.
-When the EKF is not on GPS or there is no 3D GPS fix, RTL can't navigate home,
-so the companion commands LAND instead.
+Once the pilot has taken over, while idle, or after a link loss (unless a
+previously issued unconfirmed RTL/LAND request is still pending and retries or
+escalates to LAND after heartbeat recovery), it commands nothing and the
+autopilot's own failsafes cover the battery and the fence. When the EKF is not
+on GPS or there is no 3D GPS fix, RTL can't navigate home, so the companion
+commands LAND instead.
 
-Limits work in two layers. GoTo targets and mission items past 48 m (the
-fence less a 2 m margin, loiter radius included) or outside 0.8 to 30 m are
-refused before anything is sent, never moved. ROI items are exempt, since the
-camera may look outside the fence without the vehicle flying there. Every
-controller setpoint is then clamped into the same 48 m radius and 0.8 to 30 m
-band, along with speed and climb rate limits.
+Limits work in two layers. GoTo targets and mission items past 48 m (the fence
+less a 2 m margin, loiter radius included) are refused before anything is sent,
+never moved; the 0.8 to 30 m altitude band is enforced on GoTo targets and on
+TAKEOFF, WAYPOINT and both LOITER mission commands (LAND and RTL validate at
+0 m, and ROI items are exempt from both checks since the camera may look
+outside the fence without the vehicle flying there). Every controller setpoint
+is then clamped into the same 48 m radius and 0.8 to 30 m band, along with
+speed and climb rate limits.
 
 The companion also guards its own faults. Each tick runs the safety envelope
 before it captures a camera frame, so that tick's RTL or LAND request goes out
