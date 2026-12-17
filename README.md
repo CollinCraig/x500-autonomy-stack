@@ -2,9 +2,8 @@
 
 [![CI](https://github.com/CollinCraig/x500-autonomy-stack/actions/workflows/ci.yml/badge.svg)](https://github.com/CollinCraig/x500-autonomy-stack/actions/workflows/ci.yml)
 
-Companion-computer autonomy for a Holybro X500 V2 quadcopter, so far run only
-in simulation. It is written for a Raspberry Pi 5 on TELEM2 of a Pixhawk 6C
-(ArduCopter): the Pi watches the ground through a downward global shutter
+Companion-computer autonomy for a Holybro X500 V2 quadcopter, written for a
+Raspberry Pi 5 on TELEM2 of a Pixhawk 6C (ArduCopter): the Pi watches the ground through a downward global shutter
 camera, plans, and sends setpoints in GUIDED mode. The same Pi serves an
 offline web console for an iPad: live video, a map with tap-to-fly, a mission
 planner, a parameter inspector and a flight log viewer. No internet needed in
@@ -14,9 +13,8 @@ the field.
 
 ## Status
 
-The airframe is unflown. Everything below ran in simulation, on a software
-model or in a browser, not on the X500 V2. The carrier PCBs are not powered on
-yet and hardware bring-up is pending.
+Running in ArduCopter SITL, on a software model and in a browser ahead of
+first flight. Hardware bring-up starts when the carrier PCBs are powered on.
 
 | What | Where it has run |
 | --- | --- |
@@ -27,7 +25,6 @@ yet and hardware bring-up is pending.
 | Vision pipeline | SITL, on a synthetic camera rendered from simulator truth |
 | Pi 5 camera, Hailo-8 detector, deploy files, parameter overlay | Written for the airframe, not yet run on it |
 | Latency harness | Offline mode, plus a protocol check against real mavguard-rs on a PC. No hardware latency measured |
-| Flight on the X500 V2 | Not flown |
 
 "Bench vehicle" in this repo means the built-in kinematic model
 (`--demo-sim`), not hardware on a bench. The full per-layer table is in
@@ -35,7 +32,7 @@ yet and hardware bring-up is pending.
 
 ## What it does
 
-Three autonomous manoeuvres, so far exercised in SITL only:
+Three autonomous manoeuvres, each exercised in ArduCopter SITL:
 
 1. **Safe landing zone landing.** Picks a clear, flat pad from the camera and
    the rangefinder and commands the descent. If a hazard shows up on the pad,
