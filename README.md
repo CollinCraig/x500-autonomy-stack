@@ -187,7 +187,7 @@ export ARDUPILOT_HOME=/path/to/ardupilot
 pytest tests/sitl -m sitl                  # live end-to-end suite
 ```
 
-To fly SITL by hand, start a simulator in one terminal and leave it running,
+To fly SITL manually, start a simulator in one terminal and leave it running,
 then connect the console to it from a second terminal:
 
 ```
