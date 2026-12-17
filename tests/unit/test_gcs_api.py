@@ -247,7 +247,9 @@ def test_set_mode_over_rest_validates_the_mode_string(client, flying):
     assert client.post("/api/command/set_mode", json={}).json()["ok"] is False
     flying.run(1.0)
     assert tap.commands() == [] and flying.sim.mode_name == "GUIDED"
-    assert client.post("/api/command/set_mode", json={"mode": "POSHOLD"}).json() == {"ok": True, "message": "POSHOLD requested"}
+    assert client.post("/api/command/set_mode", json={"mode": "POSHOLD"}).json() == {
+        "ok": True, "code": "OK", "ack": "ACCEPTED", "message": "POSHOLD accepted by the autopilot"
+    }
     flying.run(0.5)
     assert flying.sim.mode_name == "POSHOLD"
     flying.run(2.0)
@@ -283,7 +285,9 @@ def test_new_commands_over_the_websocket(client, flying):
         socket.send_text(json.dumps({"id": 4, "cmd": "arm", "params": {}}))
         assert "already armed" in wait_for(socket, "ack")["result"]["message"]
         socket.send_text(json.dumps({"id": 5, "cmd": "set_mode", "params": {"mode": "BRAKE"}}))
-        assert wait_for(socket, "ack")["result"] == {"ok": True, "message": "BRAKE requested"}
+        assert wait_for(socket, "ack")["result"] == {
+            "ok": True, "code": "OK", "ack": "ACCEPTED", "message": "BRAKE accepted by the autopilot"
+        }
         socket.send_text(json.dumps({"id": 6, "cmd": "disarm"}))
         assert wait_for(socket, "ack")["result"]["ok"] is False
     flying.run(0.5)
@@ -483,7 +487,10 @@ def test_mission_start_progress_and_busy_answers(client, stack):
     assert client.post("/api/mission/upload", json={"items": items}).status_code == 200
     started = client.post("/api/mission/start")
     assert started.status_code == 200
-    assert started.json() == {"ok": True, "code": "OK", "message": "mission start requested (5 items)", "items": 5}
+    # The answer comes once the vehicle reports AUTO, not when the start is queued.
+    assert started.json() == {
+        "ok": True, "code": "OK", "message": "mission started: the vehicle is in AUTO (5 items)", "items": 5
+    }
     assert stack.run(5.0, until=lambda: stack.sim.mode_name == "AUTO")
     stack.run(1.0)
     snap = client.get("/api/state").json()

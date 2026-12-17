@@ -73,7 +73,7 @@ from .controllers.gps_denied_return import GpsDeniedReturnController
 from .controllers.slz_landing import SLZLandingController
 from .controllers.standoff_orbit import OrbitPlanError, StandoffOrbitController
 from .geometry import CameraPose, ground_to_pixel
-from .linkops import LinkOpError
+from .linkops import GuardBlocked, LinkOpError
 from .mavlink_client import MavlinkClient
 from .mission import (
     HomePoint,
@@ -122,8 +122,25 @@ SAFETY_MODE_MAX_ATTEMPTS = 10
 # Flight modes that satisfy a safety mode request.
 SAFETY_MODE_CONFIRMS = {"RTL": frozenset({"RTL", "LAND"}), "LAND": frozenset({"LAND"})}
 MAV_CMD_DO_SET_MODE = 176
+MAV_CMD_NAV_TAKEOFF = 22
+MAV_CMD_MISSION_START = 300
+MAV_CMD_COMPONENT_ARM_DISARM = 400
 # MAV_RESULT values that are not a refusal: ACCEPTED and IN_PROGRESS.
 _MODE_ACK_OK = frozenset({0, 5})
+MAV_RESULT_DENIED = 2
+MAV_RESULT_NAMES = {
+    0: "ACCEPTED",
+    1: "TEMPORARILY_REJECTED",
+    2: "DENIED",
+    3: "UNSUPPORTED",
+    4: "FAILED",
+    5: "IN_PROGRESS",
+    6: "CANCELLED",
+}
+# How long submit() waits for the COMMAND_ACK of ARM, TAKEOFF and a mode
+# change. ArduCopter and mavguard-rs both answer at once; no answer at all is
+# reported as NO_ACK, never as a success.
+COMMAND_ACK_WAIT_S = 2.0
 # After an abort of a mission start that was not confirmed yet: how long the
 # hold waits before it trusts a GUIDED report (one heartbeat period and a margin).
 MISSION_ABORT_SETTLE_S = 1.5
@@ -1028,7 +1045,122 @@ class Orchestrator:
                 self._drain_commands(self.clock())
         if not done.wait(timeout_s):
             return {"ok": False, "message": "command timed out in the control loop"}
+        confirm = result.pop("_confirm", None)
+        if confirm is not None and result.get("ok"):
+            result = self._confirm(result, confirm)
         return result
+
+    # Confirmation of sent commands (API threads) ------------------------
+    #
+    # A command the console sends to the autopilot is only reported as a
+    # success when the vehicle says so. Through mavguard-rs a refused ARM or
+    # MISSION_START is answered with COMMAND_ACK DENIED: that answer, a FAILED
+    # arming check or no answer at all comes back as ok false.
+
+    def _wait_for(self, probe: Callable[[], Any], timeout_s: float) -> Any:
+        """Wait until probe() returns something other than None, like wait_event."""
+        value = probe()
+        if value is not None:
+            return value
+        if self.loop_running:
+            deadline = time.monotonic() + timeout_s
+            while time.monotonic() < deadline:
+                time.sleep(0.02)
+                value = probe()
+                if value is not None:
+                    return value
+            return None
+        start = self.clock()
+        real_deadline = time.monotonic() + timeout_s + 5.0
+        while self.clock() - start <= timeout_s and time.monotonic() <= real_deadline:
+            if self.idle_pump is not None:
+                self.idle_pump()
+            else:
+                self.tick()
+                time.sleep(0.002)
+            value = probe()
+            if value is not None:
+                return value
+        return None
+
+    def _ack_since(self, command: int, since: float) -> int | None:
+        """The result of the first COMMAND_ACK for command polled after since, or None.
+
+        A tick polls the link before it runs commands, so an ack polled in the
+        same tick as the command (ack_t == since) answers an earlier one.
+        """
+        for ack_t, acked, result in list(self.client.acks):
+            if acked == command and ack_t > since:
+                return result
+        return None
+
+    def _confirm(self, result: dict[str, Any], confirm: dict[str, Any]) -> dict[str, Any]:
+        if "run" in confirm:
+            return self._confirm_mission_start(result, confirm)
+        command, since, label = confirm["command"], confirm["since"], confirm["label"]
+
+        def probe() -> int | None:
+            with self._lock:
+                return self._ack_since(command, since)
+
+        ack = self._wait_for(probe, COMMAND_ACK_WAIT_S)
+        if ack is None:
+            outcome = {
+                "ok": False,
+                "code": "NO_ACK",
+                "ack": None,
+                "message": "%s sent, but no COMMAND_ACK came back within %.1f s: check the vehicle state "
+                "before trying again" % (label, COMMAND_ACK_WAIT_S),
+            }
+        elif ack in _MODE_ACK_OK:
+            outcome = {"ok": True, "code": "OK", "ack": MAV_RESULT_NAMES[ack], "message": "%s accepted by the autopilot" % label}
+        else:
+            name = MAV_RESULT_NAMES.get(ack, str(ack))
+            hint = confirm.get("hint", "")
+            if ack == MAV_RESULT_DENIED:
+                message = "%s refused: the link answered COMMAND_ACK DENIED (mavguard-rs policy or the autopilot)" % label
+            else:
+                message = "%s refused by the autopilot: COMMAND_ACK %s" % (label, name)
+            outcome = {
+                "ok": False,
+                "code": "COMMAND_" + name,
+                "ack": name,
+                "message": message + (". " + hint if hint else ""),
+            }
+        self._note("COMMAND_ACK", outcome["message"], {"ok": outcome["ok"], "ack": outcome["ack"], "command": command})
+        merged = {key: value for key, value in result.items() if key != "message"}
+        merged.update(outcome)
+        return merged
+
+    def _confirm_mission_start(self, result: dict[str, Any], confirm: dict[str, Any]) -> dict[str, Any]:
+        """A mission start is a success once the vehicle reports AUTO, not when it is queued."""
+        run = confirm["run"]
+
+        def probe() -> dict[str, Any] | None:
+            with self._lock:
+                if run.get("started"):
+                    return {"ok": True, "code": "OK", "message": "mission started: the vehicle is in AUTO (%d items)" % result.get("items", 0)}
+                if self._mission is not run or "late_until" in run or self.supervisor != "MISSION":
+                    denied = run.get("denied")
+                    reason = self.fault_reason or "the vehicle did not enter AUTO"
+                    return {
+                        "ok": False,
+                        "code": "COMMAND_DENIED" if denied else "MISSION_REJECTED",
+                        "ack": denied,
+                        "message": "START MISSION refused: %s" % reason,
+                    }
+                return None
+
+        outcome = self._wait_for(probe, MISSION_START_GRACE_S + 1.0)
+        if outcome is None:
+            outcome = {
+                "ok": False,
+                "code": "MISSION_START_UNCONFIRMED",
+                "message": "mission start sent, but the vehicle has not reported AUTO yet: watch the FLY tab",
+            }
+        merged = {key: value for key, value in result.items() if key != "message"}
+        merged.update(outcome)
+        return merged
 
     def _drain_commands(self, now: float) -> None:
         while True:
@@ -1037,13 +1169,24 @@ class Orchestrator:
             except queue.Empty:
                 return
             try:
-                result.update(self.command(name, now=now, **params))
+                result.update(self._execute(name, now, params))
             except Exception as exc:  # keep the control loop alive
                 result.update({"ok": False, "message": "command failed: %s" % exc})
             done.set()
 
     def command(self, name: str, now: float | None = None, **params: Any) -> dict[str, Any]:
-        """Execute an operator command. Call from the loop thread or a test."""
+        """Execute an operator command. Call from the loop thread or a test.
+
+        This does not wait for the vehicle: a sent ARM, TAKEOFF, mode change or
+        mission start reads ok here as soon as it is sent. The console goes
+        through submit(), which also waits for the COMMAND_ACK (or AUTO) and
+        reports a refusal as ok false.
+        """
+        result = self._execute(name, now, params)
+        result.pop("_confirm", None)
+        return result
+
+    def _execute(self, name: str, now: float | None, params: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
             now = self.clock() if now is None else now
             handler = getattr(self, "_cmd_" + name, None)
@@ -1260,6 +1403,10 @@ class Orchestrator:
 
     def _cmd_arm(self, now: float) -> dict[str, Any]:
         s = self.state
+        if self.config.guard is not None:
+            refused = self.config.guard.refuse_arm()
+            if refused is not None:
+                return refused
         if self.safety.yielded:
             return {"ok": False, "message": "YIELDED_TO_PILOT: the pilot has control"}
         refused = self._refuse_during_safety_mode("arm")
@@ -1275,7 +1422,16 @@ class Orchestrator:
         if refused is not None:
             return refused
         self.client.arm(True)
-        return {"ok": True, "message": "arm requested (the autopilot runs its own arming checks)"}
+        return {
+            "ok": True,
+            "message": "arm requested (the autopilot runs its own arming checks)",
+            "_confirm": {
+                "command": MAV_CMD_COMPONENT_ARM_DISARM,
+                "since": now,
+                "label": "ARM",
+                "hint": "The motors are not armed. Arm with the RC switch",
+            },
+        }
 
     def _cmd_disarm(self, now: float) -> dict[str, Any]:
         s = self.state
@@ -1318,8 +1474,16 @@ class Orchestrator:
         refused = self._refuse_without_position("takeoff", now)
         if refused is not None:
             return refused
+        if self.config.guard is not None:
+            refused = self.config.guard.refuse_takeoff()
+            if refused is not None:
+                return refused
         self.client.takeoff(alt)
-        return {"ok": True, "message": "takeoff to %.1f m requested" % alt}
+        return {
+            "ok": True,
+            "message": "takeoff to %.1f m requested" % alt,
+            "_confirm": {"command": MAV_CMD_NAV_TAKEOFF, "since": now, "label": "TAKEOFF to %.1f m" % alt},
+        }
 
     def _cmd_set_mode(self, now: float, mode: str | None = None) -> dict[str, Any]:
         name = str(mode or "").upper()
@@ -1327,6 +1491,10 @@ class Orchestrator:
             return {"ok": False, "message": "mode must be one of %s" % ", ".join(sorted(OPERATOR_MODES))}
         if self.state.heartbeat_age(now) > self.config.safety.heartbeat_timeout_s:
             return {"ok": False, "message": "no autopilot heartbeat"}
+        if self.config.guard is not None:
+            refused = self.config.guard.refuse_mode(name)
+            if refused is not None:
+                return refused
         if name in SAFETY_MODE_CONFIRMS:
             # An operator RTL or LAND never replaces a safety RTL or LAND.
             decided = self._operator_safety_mode(name, now)
@@ -1350,6 +1518,13 @@ class Orchestrator:
         else:
             self._clear_safety_mode()
             self._request_mode(name, now)
+            # RTL and LAND have their own follow-up and alarm. Every other
+            # mode is reported as set only when the autopilot accepts it.
+            return {
+                "ok": True,
+                "message": "%s requested" % name,
+                "_confirm": {"command": MAV_CMD_DO_SET_MODE, "since": now, "label": name},
+            }
         return {"ok": True, "message": "%s requested" % name}
 
     def _cmd_set_battery_profile(self, now: float, profile: str | None = None) -> dict[str, Any]:
@@ -1368,6 +1543,9 @@ class Orchestrator:
 
     def _cmd_mission_start(self, now: float) -> dict[str, Any]:
         s = self.state
+        if self.config.guard is not None:
+            # MAV_CMD_MISSION_START is on mavguard-rs's permanent block list.
+            return self.config.guard.refuse_mission_start()
         items = self.vehicle_mission
         if not items:
             message = "no mission known on the vehicle: upload or download one first"
@@ -1413,6 +1591,7 @@ class Orchestrator:
             "code": "OK",
             "message": "mission start requested (%d items)" % len(items),
             "items": len(items),
+            "_confirm": {"run": self._mission},
         }
 
     def _step_mission(self, now: float) -> None:
@@ -1443,6 +1622,16 @@ class Orchestrator:
             self._mission = None
             return
         if not run["started"]:
+            denied = self._ack_since(MAV_CMD_MISSION_START, run["t0"])
+            if denied == MAV_RESULT_DENIED and s.mode != "AUTO":
+                # mavguard-rs blocks MISSION_START and answers DENIED. Retrying
+                # or falling back to an AUTO mode request cannot change that.
+                run["denied"] = MAV_RESULT_NAMES[denied]
+                self._mission = None
+                self.supervisor = "IDLE"
+                self.fault_reason = "mission start refused: the link answered COMMAND_ACK DENIED (mavguard-rs policy or the autopilot)"
+                self._event(now, "MISSION_REJECTED", self.fault_reason, {"mode": s.mode, "ack": run["denied"]})
+                return
             if s.mode == "AUTO":
                 run["started"] = True
                 run["auto_t"] = now
@@ -1520,6 +1709,10 @@ class Orchestrator:
 
     def mission_upload(self, items: list[MissionItem], verify: bool = True) -> dict[str, Any]:
         """Validate, upload and read back a mission. Raises LinkOpError on a link failure."""
+        if self.config.guard is not None:
+            refused = self.config.guard.refuse_mission_write("mission upload")
+            self._note("MISSION_REJECTED", refused["message"], {"code": refused["code"]})
+            return refused
         report = self.mission_validate(items)
         validation = report["validation"]
         if not validation["ok"]:
@@ -1599,6 +1792,10 @@ class Orchestrator:
         }
 
     def mission_clear(self) -> dict[str, Any]:
+        if self.config.guard is not None:
+            refused = self.config.guard.refuse_mission_write("mission clear")
+            self._note("MISSION_REJECTED", refused["message"], {"code": refused["code"]})
+            return refused
         with self._lock:
             if self.supervisor == "MISSION":
                 return {"ok": False, "code": "BUSY", "message": "an AUTO mission is running: HOLD first"}
@@ -1612,6 +1809,10 @@ class Orchestrator:
         return {"ok": True, "code": "OK", "message": "mission cleared", "protocol": dict(self.mission.last_op)}
 
     def mission_set_current(self, seq: int) -> dict[str, Any]:
+        if self.config.guard is not None:
+            refused = self.config.guard.refuse_mission_write("set current mission item")
+            self._note("MISSION_REJECTED", refused["message"], {"code": refused["code"]})
+            return refused
         with self._lock:
             count = len(self.vehicle_mission or [])
         if seq < 1 or (count and seq > count):
@@ -1660,6 +1861,11 @@ class Orchestrator:
 
     def param_write(self, name: str, value: Any) -> dict[str, Any]:
         """Guarded parameter write. Raises ParamWriteRejected when it is refused."""
+        if self.config.guard is not None:
+            refused = self.config.guard.refuse_param_write(name)
+            if refused is not None:
+                self._note("PARAM_REJECTED", "%s: %s" % (name, refused["message"]), {"name": name, "code": refused["code"]})
+                raise GuardBlocked(refused)
         try:
             result = self.params.write(name, value, armed_check=lambda: self.state.armed)
         except LinkOpError as exc:

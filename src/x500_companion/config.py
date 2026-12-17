@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 from .geometry import CameraIntrinsics
+
+if TYPE_CHECKING:
+    from .guard_policy import GuardPolicy
 
 # MicoAir MTF-01P rated range window.
 MTF01P_MIN_RANGE_M = 0.08
@@ -169,3 +173,7 @@ class StackConfig:
     # Simulation-only operator commands (takeoff, hazard injection, GPS kill).
     sim_commands: bool = False
     takeoff_alt_m: float = 6.0
+    # The mavguard-rs policy the MAVLink link runs behind (x500-console
+    # --mavguard-config). Commands the guard can only deny are refused up
+    # front with its reason code. None: no guard is declared.
+    guard: GuardPolicy | None = None

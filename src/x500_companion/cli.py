@@ -35,6 +35,7 @@ from . import __version__
 from .battery_profiles import ALIASES, PROFILES, get_profile
 from .config import StackConfig
 from .console.options import ConsoleOptions
+from .guard_policy import GuardPolicyError, load_policy
 from .console.security import TOKEN_ENV, TOKEN_FILE_ENV, TokenError, check_token, generate_token, load_or_create_token_file
 from .mavlink_client import LinkError, MavlinkClient
 from .orchestrator import Orchestrator
@@ -81,6 +82,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--demo-log", action="store_true", help="write a synthetic flight session into the sessions folder at startup")
     parser.add_argument("--tile-cache", metavar="DIR", help="offline map tile cache (default: X500_TILE_CACHE, then the user cache folder)")
     parser.add_argument("--tile-upstream", metavar="TEMPLATE", help="tile URL template with {z}/{x}/{y} for prefetching; without it no tile is ever fetched")
+    parser.add_argument(
+        "--mavguard-config",
+        metavar="TOML",
+        help="the link runs behind mavguard-rs with this configuration (e.g. config/x500_v2.toml): commands its policy "
+        "refuses (ARM, START MISSION, GUIDED/AUTO, mission writes, parameter writes) are refused up front with its reason code",
+    )
     parser.add_argument("--connect-timeout", type=float, default=30.0, help="seconds to wait for the autopilot heartbeat")
     parser.add_argument("--no-auto-takeoff", action="store_true", help="demo only: leave the bench vehicle on the ground")
     parser.add_argument(
@@ -143,9 +150,16 @@ def default_session_dir() -> Path:
 def stack_config(args: argparse.Namespace) -> StackConfig:
     safety = get_profile(args.battery).safety_config()
     simulated = bool(args.demo_sim or args.sitl)
+    guard = None
+    if getattr(args, "mavguard_config", None):
+        try:
+            guard = load_policy(args.mavguard_config)
+        except GuardPolicyError as exc:
+            raise SystemExit("mavguard config error: %s" % exc) from exc
     return StackConfig(
         safety=safety,
         sim_commands=simulated,
+        guard=guard,
         # In SITL the autopilot's simulated rangefinder cannot see obstacles
         # that only exist in the companion-side scene.
         range_profile_overlay=bool(args.sitl and not args.demo_sim),

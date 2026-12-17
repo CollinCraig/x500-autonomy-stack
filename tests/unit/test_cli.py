@@ -1,6 +1,7 @@
 import os
 import subprocess
 import sys
+import time
 
 import pytest
 
@@ -91,7 +92,13 @@ def test_demo_stack_is_built_with_the_bench_vehicle(tmp_path):
     try:
         assert orch.config.sim_commands and orch.world is not None
         assert "bench vehicle" in note and orch.session_dir == tmp_path / "s"
+        # The realtime bench vehicle runs on its own thread: its first
+        # heartbeat can land a moment after the first tick.
+        deadline = time.monotonic() + 5.0
         orch.tick()
+        while not orch.state.connected and time.monotonic() < deadline:
+            time.sleep(0.02)
+            orch.tick()
         assert orch.state.connected
     finally:
         orch.recorder.close()

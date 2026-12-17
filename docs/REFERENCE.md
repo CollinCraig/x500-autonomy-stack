@@ -378,6 +378,36 @@ parameters, so it is treated as a control interface, not a status page.
 Plain HTTP sends the token in clear on the field network. Use `--tls-cert`
 and `--tls-key` where that matters; the cookie is then marked `Secure`.
 
+### Command answers and mavguard-rs
+
+A command the console sends to the autopilot reads `ok: true` only when the
+vehicle confirms it. ARM, TAKEOFF and a mode change other than RTL or LAND
+wait up to 2 s for the `COMMAND_ACK`: `ACCEPTED` is a success, `DENIED`,
+`FAILED` or any other result comes back as `ok: false` with code
+`COMMAND_<RESULT>`, and no answer at all as `NO_ACK`. START MISSION answers
+once the vehicle reports AUTO; a `DENIED` start ends the supervision at once,
+without retries or an AUTO mode request. RTL and LAND keep their own follow-up
+and alarm. The WebSocket answers each command on its own, so a HOLD sent
+while ARM waits for its answer is not held up.
+
+Behind [mavguard-rs](https://github.com/CollinCraig/mavguard-rs), the guard
+answers a refused command with `COMMAND_ACK DENIED`, so ARM and START MISSION
+come back as refusals even without further setup. With
+`--mavguard-config` pointing at the TOML file the guard runs with (for example
+`config/x500_v2.toml`), the console refuses up front, sends nothing, and
+reports the guard's own reason code with `"blocked_by": "mavguard-rs"`:
+
+| Action | Shipped policy | Answer |
+| --- | --- | --- |
+| ARM | `allow_arm = false` | `ok: false`, `arm_not_allowed`: arm with the RC switch |
+| START MISSION | `MISSION_START` is permanently blocked | `ok: false`, `dangerous_command_blocked` |
+| Mode change | only `allowed_modes` (LOITER, RTL, LAND, BRAKE) | `ok: false`, `mode_not_allowed` for GUIDED and the others |
+| Mission upload, clear, set current | mission writes are never forwarded | HTTP 403, `message_not_allowed` |
+| Parameter write | `allow_param_set = false` | HTTP 403, `param_set_disabled` (or `param_not_allowlisted`) |
+
+`GET /api/health` carries the declared policy as `guard` (`null` without
+`--mavguard-config`), so a ground station can tell which buttons can work.
+
 ### iPad installation
 
 Add to Home Screen from Safari gives a full screen app. Browsers only register

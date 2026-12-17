@@ -206,7 +206,7 @@
         socket.send(JSON.stringify({ id: id, cmd: cmd, params: params || {} }));
         setTimeout(function () {
           if (pending[id]) { delete pending[id]; resolve({ ok: false, message: 'command timed out' }); }
-        }, 4000);
+        }, 10000);  // a mission start is answered once the vehicle reports AUTO
         return;
       }
       api('POST', '/api/command/' + cmd, params || {}).then(function (result) {

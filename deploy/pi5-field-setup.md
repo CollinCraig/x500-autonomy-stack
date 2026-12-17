@@ -272,6 +272,19 @@ then says "Partial bench run" and never claims a hardware measurement:
 .venv/bin/x500-latency --mode bench --camera synthetic --detector opencv --frames 200   # guard link only
 ```
 
+To run the field console behind the guard as well, point it at the guard's
+companion port and at the same configuration file. The console then refuses
+what the guard would refuse (ARM, START MISSION, GUIDED and AUTO, mission and
+parameter writes) with the guard's reason code instead of sending it:
+
+```
+.venv/bin/x500-console --connect tcp:127.0.0.1:5770 --mavguard-config /path/to/mavguard-rs/config/x500_v2.toml \
+    --host 0.0.0.0 --token-file /var/lib/x500/console-token
+```
+
+Arm with the RC switch and start a mission with the AUTO switch. HOLD, RTL,
+LAND and disarm go through the guard.
+
 Afterwards stop mavguard-rs and start the services again:
 
 ```

@@ -259,7 +259,15 @@ def create_app(orch: Orchestrator, snapshot_hz: float = 10.0, options: ConsoleOp
     @app.get("/api/health", tags=["status"], summary="Liveness and version")
     async def health() -> dict[str, Any]:
         snap = orch.snapshot()
-        return {"ok": True, "version": __version__, "tick": snap.get("tick", 0), "sim": orch.config.sim_commands}
+        guard = orch.config.guard
+        return {
+            "ok": True,
+            "version": __version__,
+            "tick": snap.get("tick", 0),
+            "sim": orch.config.sim_commands,
+            # The mavguard-rs policy declared with --mavguard-config, or null.
+            "guard": guard.to_dict() if guard is not None else None,
+        }
 
     @app.get("/api/state", tags=["status"], summary="Latest telemetry snapshot (same object as the WebSocket state)")
     async def state() -> JSONResponse:
@@ -349,6 +357,8 @@ def create_app(orch: Orchestrator, snapshot_hz: float = 10.0, options: ConsoleOp
             return _link_error(exc)
         if result["ok"]:
             return _json(result)
+        if result.get("blocked_by"):
+            return _json(result, 403)
         status = {"VALIDATION": 400, "HOME_UNKNOWN": 400, "BUSY": 409}.get(result["code"], 502)
         return _json(result, status)
 
@@ -365,6 +375,8 @@ def create_app(orch: Orchestrator, snapshot_hz: float = 10.0, options: ConsoleOp
             result = await run_in_threadpool(orch.mission_clear)
         except LinkOpError as exc:
             return _link_error(exc)
+        if result.get("blocked_by"):
+            return _json(result, 403)
         return _json(result, 200 if result["ok"] else 409)
 
     @app.post("/api/mission/current", tags=["mission"], summary="Set the current mission item")
@@ -373,6 +385,8 @@ def create_app(orch: Orchestrator, snapshot_hz: float = 10.0, options: ConsoleOp
             result = await run_in_threadpool(orch.mission_set_current, body.seq)
         except LinkOpError as exc:
             return _link_error(exc)
+        if result.get("blocked_by"):
+            return _json(result, 403)
         return _json(result, 200 if result["ok"] else 400)
 
     @app.post("/api/mission/start", tags=["mission"], summary="Start the mission in AUTO")
@@ -555,32 +569,50 @@ def create_app(orch: Orchestrator, snapshot_hz: float = 10.0, options: ConsoleOp
                     await socket.send_text(json.dumps({"type": "state", "data": snap}))
                 await asyncio.sleep(period)
 
+        async def answer(message: dict[str, Any]) -> None:
+            reply: dict[str, Any] = {"type": "ack", "id": message.get("id")}
+            name = str(message.get("cmd", ""))
+            reply["cmd"] = name
+            try:
+                reply["result"] = await run_command(name, message.get("params"))
+            except (ValueError, CommandError) as exc:
+                reply["result"] = {"ok": False, "message": str(exc)}
+            try:
+                await socket.send_text(json.dumps(reply))
+            except (WebSocketDisconnect, RuntimeError):
+                pass
+
         sender = asyncio.create_task(push())
+        # Each command is answered by its own task. ARM, a mode change and a
+        # mission start wait for the vehicle's answer, and a HOLD or RTL sent
+        # meanwhile on the same socket must not queue behind them.
+        commands: set[asyncio.Task[None]] = set()
         try:
             while True:
                 text = await socket.receive_text()
-                reply: dict[str, Any] = {"type": "ack", "id": None}
                 try:
                     message = json.loads(text)
                     if not isinstance(message, dict):
                         raise CommandError("message must be a JSON object")
-                    reply["id"] = message.get("id")
-                    if message.get("type") == "ping":
-                        reply = {"type": "pong", "id": message.get("id")}
-                    else:
-                        name = str(message.get("cmd", ""))
-                        reply["cmd"] = name
-                        reply["result"] = await run_command(name, message.get("params"))
                 except (ValueError, CommandError) as exc:
-                    reply["result"] = {"ok": False, "message": str(exc)}
-                await socket.send_text(json.dumps(reply))
+                    refusal = {"type": "ack", "id": None, "result": {"ok": False, "message": str(exc)}}
+                    await socket.send_text(json.dumps(refusal))
+                    continue
+                if message.get("type") == "ping":
+                    await socket.send_text(json.dumps({"type": "pong", "id": message.get("id")}))
+                    continue
+                task = asyncio.create_task(answer(message))
+                commands.add(task)
+                task.add_done_callback(commands.discard)
         except WebSocketDisconnect:
             pass
         finally:
-            sender.cancel()
-            try:
-                await sender
-            except (asyncio.CancelledError, Exception):
-                pass
+            for task in [sender, *commands]:
+                task.cancel()
+            for task in [sender, *commands]:
+                try:
+                    await task
+                except (asyncio.CancelledError, Exception):
+                    pass
 
     return app

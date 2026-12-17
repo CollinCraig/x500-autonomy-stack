@@ -40,6 +40,25 @@ class LinkOpError(RuntimeError):
         return out
 
 
+class GuardBlocked(LinkOpError):
+    """The mavguard-rs policy the console runs behind refuses this operation.
+
+    Nothing was sent: the guard would drop it without an answer, so it could
+    only time out. status 403 tells the client it is a policy refusal.
+    """
+
+    status = 403
+
+    def __init__(self, refusal: dict[str, Any]) -> None:
+        super().__init__(str(refusal["code"]), str(refusal["message"]))
+        self.blocked_by = str(refusal.get("blocked_by", "mavguard-rs"))
+
+    def to_dict(self) -> dict[str, Any]:
+        out = super().to_dict()
+        out["blocked_by"] = self.blocked_by
+        return out
+
+
 class LinkBusy(LinkOpError):
     def __init__(self, what: str) -> None:
         super().__init__("BUSY", "%s: another operation is still running" % what)

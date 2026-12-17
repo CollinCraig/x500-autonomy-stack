@@ -3,7 +3,7 @@
    companion restart. Live data (REST, map tiles, WebSocket, MJPEG) is never cached here:
    map tiles are cached on the companion, which serves them without internet. */
 
-var CACHE = 'x500-console-v3';
+var CACHE = 'x500-console-v4';
 var SHELL = [
   '/',
   '/static/app.css',
