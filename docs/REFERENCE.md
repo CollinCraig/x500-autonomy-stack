@@ -502,7 +502,7 @@ HEF, guard or autopilot ends the run with its own exit status.
 | 2 | Usage error |
 | 3 | Hardware unavailable: camera, HailoRT, Hailo device or HEF |
 | 4 | Guard unavailable: no link, no autopilot heartbeat, or no mavguard heartbeat |
-| 5 | Safety refusal: the autopilot reports armed, also when it arms while the last frame waits for its reply |
+| 5 | Safety refusal: the autopilot reported armed at any time during the run, even if it is disarmed again |
 | 6 | Run incomplete: the source stalled, the run was interrupted, or no frame was processed |
 
 Useful options: `--fps`, `--frames`, `--duration`, `--seed`, `--histograms`
@@ -1158,9 +1158,16 @@ The companion also guards its own faults:
   mission by the envelope is protected the same way until GUIDED is confirmed:
   HOLD answers ok and changes nothing, an operator RTL or LAND replaces the stop
   and is followed up as a safety request, and a stop still pending when the link
-  is lost becomes RTL or LAND. A mode the
-  operator requests while the pilot has control is retried for at most 4 s,
-  then dropped.
+  is lost becomes RTL or LAND.
+- Requests can arrive late, each copy by itself. A mission start is sent up to
+  a few times, so after its abort every copy is expected for 10 s: each AUTO
+  report that one of them explains is stopped again (a running RTL is requested
+  again). The same can happen once per copy to an AUTO the pilot selects in those
+  10 s. A GUIDED the companion requested shortly before a safety RTL or LAND does
+  not end it for 4 s after the first confirmation. A pilot who wants the vehicle
+  in that time selects another mode, such as LOITER, which wins at once.
+- A mode the operator requests while the pilot has control is retried for at
+  most 4 s, then dropped.
 - GUIDED selected on the console during a mission or an operator RTL ends it
   the way HOLD ends a mission: GUIDED is requested, then the vehicle holds
   under supervision. A command the loop has not taken up before the request
@@ -1172,7 +1179,8 @@ The companion also guards its own faults:
   the preflight checklist turns red. The GPS-denied return also needs an EKF
   report at most 1.5 s old (`EKF_STALE`), and new reports to be verified or to
   resume. The checklist shows a silent EKF as red after 3 s. A landing zone is
-  verified only with at least 6 separate range reports in the last 1.5 s.
+  verified only with at least 6 separate range reports in the last 1.5 s, at
+  the moment it is verified. Clear frames from before a silence do not count.
 - The camera is projected onto the ground only with an attitude report at most
   1 s old. Without one an orbit or a safe landing does not start, a running
   safe landing holds (`ATTITUDE_LOST`), the GPS-denied return enters its
