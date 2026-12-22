@@ -144,6 +144,7 @@ def test_offline_wall_clock_with_the_opencv_detector(capsys):
         (["--mode", "offline", "--duration", "-1"], "--duration must be positive"),
         (["--mode", "offline", "--fps", "nan"], "must be positive"),
         (["--mode", "offline", "--fps", "1e300"], "usable range"),
+        (["--mode", "offline", "--fps", "1e-310"], "too low"),
         (["--mode", "offline", "--height-m", "inf"], "must be positive"),
         (["--mode", "offline", "--ack-timeout-ms", "nan"], "must be positive"),
         (["--mode", "offline", "--duration", "nan"], "--duration must be positive"),

@@ -336,6 +336,7 @@ class StandoffOrbitController(Controller):
                 "frames_with_target_in_view": sum(1 for f in self.frames if f["target_in_view"]),
                 "session_dir": str(self.session_dir),
             }
-            self._write_metadata(self.result)
+            if not self._write_metadata(self.result):
+                out.emit("ORBIT_SAVE_FAILED", "orbit summary could not be saved", file="orbit_metadata.json")
             out.emit("ORBIT_COMPLETE", "orbit complete, holding position", **self.result)
             self._finish(ctx.now, "hovering")

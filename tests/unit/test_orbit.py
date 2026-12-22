@@ -284,3 +284,23 @@ def test_orbit_outside_the_geofence_is_refused(stack):
 def test_tap_outside_the_frame_is_refused(stack):
     stack.airborne(0.0, 0.0, 6.0)
     assert not stack.orch.command("orbit", u=1.4, v=0.5)["ok"]
+
+
+def test_a_summary_that_cannot_be_saved_is_reported(tmp_path, monkeypatch):
+    """The card fills up after the last frame: the orbit completes and says what is missing."""
+    stack = new_stack(tmp_path)
+    stack.airborne(0.0, 0.0, 4.0)
+    real = Path.write_text
+
+    def full_card(path, text, **kwargs):
+        if path.name == "orbit_metadata.json" and json.loads(text)["summary"] is not None:
+            raise OSError(28, "No space left on device")
+        return real(path, text, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", full_card)
+    assert stack.orch.command("orbit", north=8.0, east=0.0, radius_m=5.0, speed_ms=1.5)["ok"]
+    assert stack.run(120.0, dt=0.1, until=lambda: stack.orch.orbit.completed)
+    failed = [event for event in events_of(stack, "ORBIT_SAVE_FAILED")]
+    assert len(failed) == 1 and "summary" in failed[0]["message"]
+    assert events_of(stack, "ORBIT_COMPLETE")
+    stack.orch.recorder.close()

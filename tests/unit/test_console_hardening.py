@@ -2,6 +2,8 @@
 
 import json
 import math
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeout  # its own class on Python 3.10
 
 import pytest
 
@@ -20,6 +22,26 @@ def stack(tmp_path):
     sim_stack.orch.recorder.close()
 
 
+def answers_within(socket, count, timeout_s=10.0):
+    """The next count messages other than state. Fails, never hangs, when one does not come."""
+    answers = []
+
+    def receive():
+        while len(answers) < count:
+            message = json.loads(socket.receive_text())
+            if message["type"] != "state":
+                answers.append(message)
+
+    pool = ThreadPoolExecutor(1)
+    try:
+        pool.submit(receive).result(timeout_s)
+    except FutureTimeout:
+        socket.close()  # ends the pending receive, and with it the thread
+        pytest.fail("only %d of %d answers within %.0f s" % (len(answers), count, timeout_s))
+    finally:
+        pool.shutdown(wait=False)
+    return answers
+
 
 def test_an_integer_beyond_the_float_range_is_refused_with_a_message(stack):
     with pytest.raises(CommandError, match="finite"):
@@ -29,11 +51,7 @@ def test_an_integer_beyond_the_float_range_is_refused_with_a_message(stack):
         socket.send_text('{"id": 1, "cmd": "orbit", "params": {"radius_m": 1%s}}' % ("0" * 400))
         socket.send_text("[" * 100_000)
         socket.send_text(json.dumps({"type": "ping", "id": 9}))
-        answers = []
-        while len(answers) < 3:
-            message = json.loads(socket.receive_text())
-            if message["type"] != "state":
-                answers.append(message)
+        answers = answers_within(socket, 3)
     assert sorted(a["type"] for a in answers) == ["ack", "ack", "pong"]
     assert all(not a["result"]["ok"] for a in answers if a["type"] == "ack")
 

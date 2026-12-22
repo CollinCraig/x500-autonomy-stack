@@ -158,6 +158,9 @@ def resolve(args: argparse.Namespace) -> tuple[str, str, str]:
     # The comparisons are written so that NaN fails them too.
     if not (0.0 < args.fps <= MAX_FPS and 0.0 < args.height_m < math.inf and 0.0 < args.ack_timeout_ms <= MAX_TIMEOUT_MS):
         raise UsageError("--fps, --height-m and --ack-timeout-ms must be positive and in a usable range")
+    # A tiny rate has a frame period that no clock can hold (1 / 1e-310 is infinite).
+    if not 1.0 / args.fps <= MAX_DURATION_S:
+        raise UsageError("--fps is too low: one frame would take more than %.0f s" % MAX_DURATION_S)
     if args.duration is not None and not 0.0 < args.duration <= MAX_DURATION_S:
         raise UsageError("--duration must be positive and at most %.0f s" % MAX_DURATION_S)
     if not offline:
