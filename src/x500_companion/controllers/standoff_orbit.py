@@ -268,8 +268,12 @@ class StandoffOrbitController(Controller):
         name = "orbit_%02d_az%03d.png" % (index, int(round(bearing_deg)) % 360)
         target_px = None
         in_view = False
+        saved = False
         if frame is not None:
-            cv2.imwrite(str(self.session_dir / name), frame.image)
+            try:
+                saved = bool(cv2.imwrite(str(self.session_dir / name), frame.image))
+            except cv2.error:
+                saved = False
             pose = CameraPose(s.north, s.east, ctx.height_m, s.roll, s.pitch, s.yaw)
             pix = ground_to_pixel(ctx.intrinsics, pose, plan.target_north, plan.target_east)
             if pix is not None:
@@ -277,7 +281,7 @@ class StandoffOrbitController(Controller):
                 in_view = 0 <= pix[0] < ctx.intrinsics.width and 0 <= pix[1] < ctx.intrinsics.height
         meta = {
             "index": index,
-            "file": name if frame is not None else None,
+            "file": name if saved else None,
             "frame_seq": frame.seq if frame is not None else None,
             "t": round(ctx.now, 3),
             "progress_deg": round(self.progress_deg, 1),
@@ -295,13 +299,19 @@ class StandoffOrbitController(Controller):
             "range_m": round(s.range_m, 2),
         }
         self.frames.append(meta)
-        self._write_metadata()
+        if not self._write_metadata() or (frame is not None and not saved):
+            out.emit("ORBIT_SAVE_FAILED", "inspection frame could not be saved, the orbit goes on", index=index)
         out.emit("ORBIT_FRAME", "inspection frame captured", index=index, azimuth_deg=meta["azimuth_deg"], file=meta["file"])
 
-    def _write_metadata(self, summary: dict[str, Any] | None = None) -> None:
+    def _write_metadata(self, summary: dict[str, Any] | None = None) -> bool:
+        """Write the metadata file. A full or failing SD card never stops the flight: False then."""
         assert self.plan is not None and self.session_dir is not None
         doc = {"plan": asdict(self.plan), "frames": self.frames, "summary": summary}
-        (self.session_dir / "orbit_metadata.json").write_text(json.dumps(doc, indent=2), encoding="ascii")
+        try:
+            (self.session_dir / "orbit_metadata.json").write_text(json.dumps(doc, indent=2), encoding="ascii")
+        except OSError:
+            return False
+        return True
 
     def _step_exit_hover(self, ctx: ControlContext, out: ControlOutput) -> None:
         plan = self.plan

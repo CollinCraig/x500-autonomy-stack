@@ -143,6 +143,31 @@ def test_battery_status_reports_consumed_charge():
     assert store.state.batt_voltage == pytest.approx(16.2)
 
 
+def battery_status(millivolts, battery_id=0, consumed=100):
+    return m.MAVLink_battery_status_message(battery_id, 0, 1, 32767, [millivolts] + [65535] * 9, 1500, consumed, -1, 70)
+
+
+def test_battery_voltage_keeps_updating_from_battery_status_alone():
+    store = TelemetryStore()
+    unknown = m.MAVLink_sys_status_message(0, 0, 0, 0, 65535, -1, 80, 0, 0, 0, 0, 0, 0)
+    for t, millivolts in enumerate((16200, 15000, 13800)):
+        store.handle(unknown, float(t))
+        store.handle(battery_status(millivolts), float(t))
+        # UINT16_MAX in SYS_STATUS means "not sent", never a 65.5 V pack.
+        assert store.state.batt_voltage == pytest.approx(millivolts / 1000.0) and store.state.batt_t == t
+    # Once SYS_STATUS carries the voltage it is the only source.
+    store.handle(sys_status(13.6, 10.0), 3.0)
+    store.handle(battery_status(16000), 3.1)
+    assert store.state.batt_voltage == pytest.approx(13.6)
+
+
+def test_a_second_battery_monitor_is_not_the_flight_pack():
+    store = TelemetryStore()
+    store.handle(battery_status(14100, consumed=2000), 1.0)
+    store.handle(battery_status(16800, battery_id=1, consumed=3), 1.1)
+    assert store.state.batt_voltage == pytest.approx(14.1) and store.state.batt_consumed_mah == pytest.approx(2000)
+
+
 def test_home_and_origin_give_home_in_the_local_frame():
     store = TelemetryStore()
     lat0, lon0 = -35.363261, 149.165230

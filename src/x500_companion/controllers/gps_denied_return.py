@@ -122,11 +122,12 @@ class GpsDeniedReturnController(Controller):
         s = ctx.state
         cfg = self.cfg
         reasons: list[str] = []
-        if s.flow_stale:
+        # A sensor that stopped reporting keeps its last good numbers.
+        if s.flow_t >= 0.0 and not s.flow_fresh(ctx.now):
             reasons.append("FLOW_STALE")
-        elif s.flow_quality < cfg.min_flow_quality:
+        elif s.flow_t < 0.0 or s.flow_quality < cfg.min_flow_quality:
             reasons.append("FLOW_QUALITY_LOW")
-        if not s.range_valid or s.range_m >= cfg.max_range_m:
+        if not s.range_fresh(ctx.now) or s.range_m >= cfg.max_range_m:
             reasons.append("RANGE_OUT_OF_ENVELOPE")
         if s.ekf_stale:
             reasons.append("EKF_STALE")

@@ -613,7 +613,7 @@
   var EVENT_LEVELS = {
     HAZARD_ABORT: 'bad', PILOT_OVERRIDE: 'warn', LINK_LOST: 'bad', SAFETY_LAND: 'bad', SAFETY_RTL: 'warn',
     SAFETY_HOLD: 'warn', SAFETY_CLAMP: 'warn', DEGRADED_FLOW: 'bad', DEGRADED_FLOW_LAND: 'bad', SLZ_FAILED: 'bad',
-    SRC2_FAILED: 'bad', GPS_KILL: 'warn', NO_VISUAL_LOCK: 'warn', HAZARD_INJECTED: 'warn', PAD_REJECTED: 'warn',
+    SRC2_FAILED: 'bad', GPS_KILL: 'warn', NO_VISUAL_LOCK: 'warn', HAZARD_INJECTED: 'warn', PAD_REJECTED: 'warn', ORBIT_SAVE_FAILED: 'warn',
     LOOP_ERROR: 'bad', TOUCHDOWN: 'ok', GPS_DENIED_TOUCHDOWN: 'ok', ORBIT_COMPLETE: 'ok', HOME_PAD_LOCK: 'ok',
     SLZ_VERIFIED: 'ok', SLZ_SELECTED: 'ok', REPLAN_OFFSET: 'ok', SRC2_ACTIVE: 'ok', SRC1_ACTIVE: 'ok',
     FLOW_NAV_VERIFIED: 'ok', FLOW_RECOVERED: 'ok', STATE: 'state',

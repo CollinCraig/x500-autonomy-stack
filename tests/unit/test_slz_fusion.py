@@ -191,6 +191,19 @@ def test_height_falls_back_to_the_ekf_when_the_range_is_invalid():
     assert engine.update_range(state, 1.0) == pytest.approx(20.0)
 
 
+def test_height_follows_the_descent_when_the_rangefinder_stops_reporting():
+    """A frozen range kept the height constant, so a landing never reached its LAND handoff."""
+    engine = SLZFusionEngine(INTR)
+    for i in range(20):
+        t = 0.1 * i
+        engine.update_range(make_state(t, down=-6.0, range_m=6.0, range_t=t), t)
+    heights = []
+    for i in range(80):  # the last report was at t=1.9
+        t = 2.0 + 0.1 * i
+        heights.append(engine.update_range(make_state(t, down=-6.0 + 0.05 * i, range_m=6.0, range_t=1.9), t))
+    assert heights[-1] == pytest.approx(2.05, abs=0.6)
+
+
 def test_range_override_feeds_the_flatness_monitor():
     engine = SLZFusionEngine(INTR)
     t = 0.0

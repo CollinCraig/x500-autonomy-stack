@@ -210,6 +210,9 @@ class SafetyEnvelope:
 
         # 1. Heartbeat watchdog.
         if state.heartbeat_age(now) > cfg.heartbeat_timeout_s:
+            # The voltage is as old as the link: its debounce starts again.
+            self._low_since = None
+            self._critical_since = None
             if engaged or self.link_lost:
                 self.link_lost = True
             reasons.append("LINK_LOST")
@@ -222,6 +225,10 @@ class SafetyEnvelope:
                 battery_low=self.battery_low,
                 battery_critical=self.battery_critical,
             )
+
+        # The battery is tracked whoever flies, so a re-engage sees its real
+        # state and a debounce never spans the time the pilot had control.
+        self._update_battery(state, now)
 
         # 2. Pilot override.
         if engaged and not self.yielded and state.mode not in expected_modes:
@@ -243,7 +250,6 @@ class SafetyEnvelope:
             return SafetyVerdict(False, SafetyAction.NONE, tuple(reasons), link_lost=True)
 
         # 3. Battery.
-        self._update_battery(state, now)
         if self.battery_critical:
             reasons.append("BATTERY_CRITICAL")
             action = SafetyAction.LAND
@@ -310,6 +316,13 @@ class SafetyEnvelope:
                 self.battery_low = True
         else:
             self._low_since = None
+
+    def reset_battery(self) -> None:
+        """Forget the battery latches. Only for a disarmed vehicle whose thresholds changed."""
+        self.battery_low = False
+        self.battery_critical = False
+        self._low_since = None
+        self._critical_since = None
 
     # Operator re-engage -------------------------------------------------
 
@@ -401,13 +414,24 @@ class SafetyEnvelope:
     ) -> tuple[Setpoint, tuple[str, ...]]:
         """Clamp a setpoint into the envelope. Returns the result and clamp notes.
 
-        A setpoint with a non-finite field, or one whose clamped result is
-        not finite (a NaN home or vehicle position), becomes a zero-velocity
-        hold with the note NONFINITE_SETPOINT. With now given, a velocity
-        target is also stopped when the position is older than
-        position_timeout_s.
+        A setpoint with a non-finite field, one measured against a non-finite
+        home, or one whose clamped result is not finite, becomes a
+        zero-velocity hold with the note NONFINITE_SETPOINT. A global target
+        without a known home cannot be fenced and becomes the same hold with
+        the note HOME_UNKNOWN_STOP. With now given, a velocity target is also
+        stopped when the position is older than position_timeout_s.
         """
         if not setpoint_finite(sp):
+            return self._nonfinite_hold()
+        if sp.kind == "global":
+            if not state.home_known:
+                self.clamp_count += 1
+                return Setpoint.velocity(0.0, 0.0, 0.0), ("HOME_UNKNOWN_STOP",)
+            home = (state.home_lat, state.home_lon)
+        else:
+            home = (state.home_north, state.home_east, state.home_down)
+        if not _finite(*home):
+            # Every comparison with a NaN distance is false: no clamp would act.
             return self._nonfinite_hold()
         out, notes = self._clamp_setpoint(sp, state, now)
         if not setpoint_finite(out):
@@ -428,13 +452,12 @@ class SafetyEnvelope:
             # The command layer has already refused targets outside the envelope.
             # This is the second, independent layer: clamp anything that slips through.
             lat, lon, alt = sp.lat, sp.lon, sp.alt_m
-            if state.home_known:
-                dn, de = ne_from_latlon(lat, lon, state.home_lat, state.home_lon)
-                dist = math.hypot(dn, de)
-                if dist > fence:
-                    scale = fence / dist
-                    lat, lon = latlon_from_ne(dn * scale, de * scale, state.home_lat, state.home_lon)
-                    notes.append("GEOFENCE_CLAMP")
+            dn, de = ne_from_latlon(lat, lon, state.home_lat, state.home_lon)
+            dist = math.hypot(dn, de)
+            if dist > fence:
+                scale = fence / dist
+                lat, lon = latlon_from_ne(dn * scale, de * scale, state.home_lat, state.home_lon)
+                notes.append("GEOFENCE_CLAMP")
             if alt > cfg.alt_ceiling_m:
                 alt = cfg.alt_ceiling_m
                 notes.append("CEILING_CLAMP")
@@ -475,29 +498,29 @@ class SafetyEnvelope:
             elif vd > cfg.max_descent_ms:
                 vd = cfg.max_descent_ms
                 notes.append("DESCENT_RATE_CLAMP")
-            if sp.kind == "velocity":
-                # A pure velocity target has no position to clamp, so remove
-                # any component that pushes out of the envelope. Without a
-                # trusted position the direction is unknown: stop instead.
-                if not position_valid(state, now, cfg.position_timeout_s):
-                    vn = ve = vd = 0.0
-                    notes.append("POSITION_INVALID_STOP")
-                dn = state.north - state.home_north
-                de = state.east - state.home_east
-                dist = math.hypot(dn, de)
-                if math.isfinite(dist) and dist >= fence and dist > 1e-6:
-                    outward = (vn * dn + ve * de) / dist
-                    if outward > 0.0:
-                        vn -= outward * dn / dist
-                        ve -= outward * de / dist
-                        notes.append("GEOFENCE_VELOCITY_CLAMP")
-                alt = state.alt_rel_home_m
-                if alt >= cfg.alt_ceiling_m and vd < 0.0:
-                    vd = 0.0
-                    notes.append("CEILING_VELOCITY_CLAMP")
-                if alt <= cfg.alt_floor_m and vd > 0.0:
-                    vd = 0.0
-                    notes.append("FLOOR_VELOCITY_CLAMP")
+            # Remove any component that pushes the vehicle out of the envelope:
+            # a velocity target has no position to clamp, and the feed-forward
+            # of a posvel target would carry on past its clamped position.
+            # Without a trusted position the direction is unknown: stop instead.
+            if not position_valid(state, now, cfg.position_timeout_s):
+                vn = ve = vd = 0.0
+                notes.append("POSITION_INVALID_STOP")
+            dn = state.north - state.home_north
+            de = state.east - state.home_east
+            dist = math.hypot(dn, de)
+            if math.isfinite(dist) and dist >= fence and dist > 1e-6:
+                outward = (vn * dn + ve * de) / dist
+                if outward > 0.0:
+                    vn -= outward * dn / dist
+                    ve -= outward * de / dist
+                    notes.append("GEOFENCE_VELOCITY_CLAMP")
+            alt = state.alt_rel_home_m
+            if alt >= cfg.alt_ceiling_m and vd < 0.0:
+                vd = 0.0
+                notes.append("CEILING_VELOCITY_CLAMP")
+            if alt <= cfg.alt_floor_m and vd > 0.0:
+                vd = 0.0
+                notes.append("FLOOR_VELOCITY_CLAMP")
             out = replace(out, vn=vn, ve=ve, vd=vd)
 
         return out, tuple(notes)

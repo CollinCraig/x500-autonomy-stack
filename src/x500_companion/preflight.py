@@ -19,7 +19,7 @@ from typing import Any
 
 from .battery_profiles import BatteryProfile
 from .config import GpsDeniedConfig, SafetyConfig
-from .telemetry import VehicleState
+from .telemetry import SENSOR_TIMEOUT_S, VehicleState
 
 GPS_FIX_NAMES = ("NO GPS", "NO FIX", "2D FIX", "3D FIX", "DGPS", "RTK FLOAT", "RTK FIXED")
 MIN_SATS = 6
@@ -77,6 +77,8 @@ def preflight_report(
     gps_text = "%s, %d sats, HDOP %.1f" % (fix, state.gps_sats, state.gps_hdop)
     if state.gps_t < 0.0:
         items.append(_item("gps", "GPS M10", "idle", "no GPS data yet"))
+    elif not state.gps_fresh(now):
+        items.append(_item("gps", "GPS M10", "bad", "no GPS report for %.0f s" % (now - state.gps_t)))
     elif not state.gps_ok:
         status = "warn" if state.ekf_source_set == 2 else "bad"
         items.append(_item("gps", "GPS M10", status, gps_text))
@@ -89,9 +91,16 @@ def preflight_report(
     if state.range_t < 0.0 and state.flow_t < 0.0:
         items.append(_item("mtf01p", "MTF-01P FLOW + LIDAR", "idle", "no flow or range data yet"))
     else:
-        flow_ok = state.flow_t >= 0.0 and state.flow_quality >= flow_cfg.min_flow_quality
+        flow_ok = state.flow_fresh(now) and state.flow_quality >= flow_cfg.min_flow_quality
         detail = "range %.2f m, flow quality %d" % (state.range_m, state.flow_quality)
-        if state.range_valid and flow_ok:
+        silent = [
+            name
+            for name, stamp in (("range", state.range_t), ("flow", state.flow_t))
+            if stamp >= 0.0 and now - stamp > SENSOR_TIMEOUT_S
+        ]
+        if silent:
+            items.append(_item("mtf01p", "MTF-01P FLOW + LIDAR", "bad", "%s reports stopped" % " and ".join(silent)))
+        elif state.range_valid and flow_ok:
             items.append(_item("mtf01p", "MTF-01P FLOW + LIDAR", "ok", detail))
         elif not state.armed and state.range_t >= 0.0:
             # On the ground the lidar sits below its minimum range and flow has no texture to track.

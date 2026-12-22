@@ -171,8 +171,12 @@ class SLZFusionEngine:
 
         agl_m overrides the tilt-corrected range (used in SITL, where the
         companion-side world adds injected obstacles to the range profile).
+
+        A range that is out of its window or stale is left out, and the height
+        follows the EKF over the last known terrain. A frozen range would keep
+        the height constant while the vehicle descends.
         """
-        if state.range_valid and (not self._terrain or state.range_t > self._terrain[-1][0]):
+        if state.range_fresh(now) and (not self._terrain or state.range_t > self._terrain[-1][0]):
             agl = state.agl_m if agl_m is None else agl_m
             terrain = state.alt_rel_home_m - agl
             self.flatness.push(state.range_t, terrain)

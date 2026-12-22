@@ -79,6 +79,12 @@ TRAIL_MIN_STEP_M = 0.5
 TRAIL_MAX_INTERVAL_S = 2.0
 STATUSTEXT_MAX = 200
 
+# A rangefinder or optical flow report older than this is not a measurement of
+# where the vehicle is now. Both streams run at 10 Hz or more.
+SENSOR_TIMEOUT_S = 1.0
+# GPS and RC input are reported at 5 Hz and only shown, so they get longer.
+REPORT_TIMEOUT_S = 3.0
+
 # Resting-voltage estimate decay used for sag tracking, in volts per second.
 REST_VOLTAGE_DECAY_V_S = 0.005
 
@@ -248,6 +254,19 @@ class VehicleState:
         self.flow_stale = self.flow_t >= 0.0 and now - self.flow_t > max_age_s
         self.ekf_stale = self.ekf_t >= 0.0 and now - self.ekf_t > max_age_s
 
+    def range_fresh(self, now: float) -> bool:
+        """True when the last rangefinder report is in its window and recent."""
+        return self.range_valid and now - self.range_t <= SENSOR_TIMEOUT_S
+
+    def flow_fresh(self, now: float) -> bool:
+        return self.flow_t >= 0.0 and now - self.flow_t <= SENSOR_TIMEOUT_S
+
+    def gps_fresh(self, now: float) -> bool:
+        return self.gps_t >= 0.0 and now - self.gps_t <= REPORT_TIMEOUT_S
+
+    def rc_fresh(self, now: float) -> bool:
+        return self.rc_t >= 0.0 and self.rc_chancount > 0 and now - self.rc_t <= REPORT_TIMEOUT_S
+
     @property
     def range_valid(self) -> bool:
         return self.range_t >= 0.0 and not self.range_stale and self.range_min_m <= self.range_m <= self.range_max_m
@@ -390,7 +409,7 @@ class VehicleState:
             },
             "rangefinder": {
                 "range_m": round(self.range_m, 3),
-                "valid": self.range_valid,
+                "valid": self.range_fresh(now),
                 "quality": self.range_quality,
                 "max_m": self.range_max_m,
             },
@@ -456,7 +475,7 @@ class VehicleState:
             "home_alt_m": round(self.home_alt_m, 2),
             "rc_channels": list(self.rc_channels[:RC_CHANNEL_COUNT]),
             "rc_rssi": self.rc_rssi,
-            "rc_valid": self.rc_t >= 0.0 and self.rc_chancount > 0,
+            "rc_valid": self.rc_fresh(now),
             "vibration": {
                 "x": round(self.vib_x, 3),
                 "y": round(self.vib_y, 3),
@@ -503,6 +522,8 @@ class TelemetryStore:
         self.message_counts: dict[str, int] = {}
         self.nonfinite_dropped: dict[str, int] = {}
         self._last_batt_update_t: float | None = None
+        # True once SYS_STATUS has reported a voltage: it then wins over BATTERY_STATUS.
+        self._sys_status_voltage = False
 
     def _reject_nonfinite(self, msg: Any, *values: Any) -> bool:
         """True (and counted) when one of the values is not a finite number."""
@@ -695,16 +716,21 @@ class TelemetryStore:
         s.trail.append((round(lat, 7), round(lon, 7), round(alt, 2), round(now, 2)))
 
     def _on_sys_status(self, msg: Any, now: float) -> None:
+        self.state.batt_remaining_pct = int(msg.battery_remaining)
+        if msg.voltage_battery == 65535:
+            return  # UINT16_MAX: voltage not sent, not a 65.5 V pack
+        self._sys_status_voltage = True
         voltage = msg.voltage_battery / 1000.0
         current = msg.current_battery / 100.0 if msg.current_battery >= 0 else 0.0
-        self.state.batt_remaining_pct = int(msg.battery_remaining)
         self._update_battery(voltage, current, now)
 
     def _on_battery_status(self, msg: Any, now: float) -> None:
         s = self.state
+        if msg.id != 0:
+            return  # another battery monitor, not the flight pack
         if msg.current_consumed >= 0:
             s.batt_consumed_mah = float(msg.current_consumed)
-        if s.batt_t < 0.0:
+        if not self._sys_status_voltage:
             cells = [v for v in msg.voltages if v not in (0, 65535)]
             if cells:
                 current = msg.current_battery / 100.0 if msg.current_battery >= 0 else 0.0

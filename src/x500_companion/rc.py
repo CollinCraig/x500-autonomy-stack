@@ -54,7 +54,7 @@ def _int_param(params: Mapping[str, float] | None, name: str) -> int | None:
         return None
     try:
         return int(round(float(params[name])))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
 
 

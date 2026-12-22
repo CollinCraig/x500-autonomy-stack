@@ -95,8 +95,9 @@ class SLZLandingController(Controller):
         return frozenset({"GUIDED"})
 
     def vision_dependent(self) -> bool:
-        # The landing site is chosen and re-checked from the camera throughout.
-        return True
+        # The landing site is chosen and re-checked from the camera until the
+        # autopilot has the vehicle in LAND for the last metre.
+        return self.state != "TOUCHDOWN"
 
     def detail(self) -> dict[str, Any]:
         return {

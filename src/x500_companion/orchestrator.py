@@ -100,6 +100,8 @@ HOLD_SETPOINT_S = 1.5
 SIM_COMMANDS = frozenset({"takeoff", "inject_hazard", "clear_hazards", "land_now"})
 # Flight modes the operator may select from the console.
 OPERATOR_MODES = frozenset({"GUIDED", "LOITER", "ALT_HOLD", "POSHOLD", "BRAKE", "LAND", "RTL"})
+# Commands that stay queued when submit() gives up waiting for the loop.
+STOPPING_COMMANDS = frozenset({"hold", "rtl", "land_now"})
 # Modes an AUTO mission may be in by itself.
 MISSION_MODES = frozenset({"AUTO"})
 MISSION_START_GRACE_S = 6.0
@@ -245,6 +247,8 @@ class Orchestrator:
         self.tick_count = 0
         self._lock = threading.RLock()
         self._commands: "queue.Queue[tuple[str, dict[str, Any], threading.Event, dict[str, Any]]]" = queue.Queue()
+        # Decides between a command that starts and one submit() withdraws.
+        self._claim_lock = threading.Lock()
         self._last_tick_t: float | None = None
         self._last_frame_t = -1e9
         self._last_heartbeat_t = -1e9
@@ -322,7 +326,9 @@ class Orchestrator:
         return self.supervisor in ("HOLD", "RTL", "MISSION")
 
     def _expected_modes(self) -> frozenset[str]:
-        if self.active is not None and self.active.active:
+        # A controller that only supervises (GPS restore) does not decide the
+        # flight mode: a mission or an RTL under it keeps its own.
+        if self.active is not None and self.active.active and self.active.commands_vehicle:
             return self.active.expected_modes()
         modes, until = self._mode_grace
         # A mode change the companion requested takes a moment to be reported.
@@ -420,7 +426,9 @@ class Orchestrator:
             # The recorder comes after every decision of the tick, and a
             # recorder fault (a full SD card) is logged, never raised.
             self._guarded("recorder", now, self._record, state, now)
-            self._publish(now)
+            # So does the console snapshot: a display fault is not a control
+            # fault and must not trip the loop failsafe.
+            self._guarded("publish", now, self._publish, now)
 
     def _record(self, state: VehicleState, now: float) -> None:
         reason = self.active.reason if self.active is not None else self.fault_reason
@@ -625,7 +633,7 @@ class Orchestrator:
             self.fault_reason = reasons
             self._event(now, "SAFETY_LAND", "safety envelope commanded LAND", {"reasons": verdict.reasons})
         elif action == SafetyAction.RTL:
-            if self.supervisor != "RTL":
+            if self.supervisor != "RTL" or self._operator_rtl_in_progress():
                 reasons = ",".join(verdict.reasons)
                 # Without a GPS position RTL cannot navigate. Land instead.
                 if state.ekf_source_set != 1 or not state.gps_ok:
@@ -647,6 +655,18 @@ class Orchestrator:
                 self._event(now, "SAFETY_HOLD", "safety envelope commanded HOLD", {"reasons": verdict.reasons})
         if self.supervisor == "RTL" and not state.armed and state.last_heartbeat_t >= 0:
             self.supervisor = "IDLE"
+
+    def _operator_rtl_in_progress(self) -> bool:
+        """True while the RTL being flown or requested is the operator's.
+
+        An operator RTL has no LAND fallback and the console may cancel it. A
+        safety RTL verdict takes it over. An RTL the pilot has since left (the
+        vehicle is back in GUIDED with no request pending) is the pilot's
+        decision and is not requested again.
+        """
+        if self._safety_mode_in_force():
+            return False
+        return self._safety_mode is not None or self.state.mode == "RTL"
 
     def _request_mode(self, name: str, now: float) -> None:
         """Request a flight mode and tolerate the current one until the change is reported.
@@ -999,7 +1019,8 @@ class Orchestrator:
         self.active = None
         if controller.state == "HOLD":
             self._enter_hold(now, controller.reason)
-        else:
+        elif controller.commands_vehicle:
+            # A supervise-only controller leaves the supervisor as it was.
             self.supervisor = "IDLE"
             self.fault_reason = ""
         self._save_pending = True
@@ -1053,7 +1074,12 @@ class Orchestrator:
     # Commands -----------------------------------------------------------
 
     def submit(self, name: str, timeout_s: float = 1.5, **params: Any) -> dict[str, Any]:
-        """Queue an operator command and wait for the loop to execute it."""
+        """Queue an operator command and wait for the loop to execute it.
+
+        A command the loop has not taken up in time is withdrawn, so a stalled
+        loop cannot arm or start a manoeuvre long after the operator was told
+        it failed. HOLD, RTL and LAND stay queued: they only make things safer.
+        """
         done = threading.Event()
         result: dict[str, Any] = {}
         self._commands.put((name, params, done, result))
@@ -1061,7 +1087,16 @@ class Orchestrator:
             with self._lock:
                 self._drain_commands(self.clock())
         if not done.wait(timeout_s):
-            return {"ok": False, "message": "command timed out in the control loop"}
+            if name in STOPPING_COMMANDS or str(params.get("mode", "")).upper() in SAFETY_MODE_CONFIRMS:
+                return {"ok": False, "message": "the control loop is not responding: %s stays queued" % name}
+            with self._claim_lock:
+                if "_taken" not in result:
+                    result["_withdrawn"] = True
+                    return {"ok": False, "message": "command timed out in the control loop and was withdrawn"}
+            # The loop took it up at the last moment: report what it did.
+            if not done.wait(timeout_s):
+                return {"ok": False, "message": "command timed out in the control loop"}
+        result.pop("_taken", None)
         confirm = result.pop("_confirm", None)
         if confirm is not None and result.get("ok"):
             result = self._confirm(result, confirm)
@@ -1185,6 +1220,10 @@ class Orchestrator:
                 name, params, done, result = self._commands.get_nowait()
             except queue.Empty:
                 return
+            with self._claim_lock:
+                if "_withdrawn" in result:
+                    continue
+                result["_taken"] = True
             try:
                 result.update(self._execute(name, now, params))
             except Exception as exc:  # keep the control loop alive
@@ -1326,24 +1365,7 @@ class Orchestrator:
         if refused is not None:
             return refused
         if self.supervisor == "MISSION":
-            self._clear_safety_mode()
-            # The companion put the vehicle in AUTO, so it may take it back out.
-            # While the start is not confirmed the vehicle may still report
-            # GUIDED and switch to AUTO a moment later, so the abort is the
-            # same in both cases and the hold waits for the start to settle.
-            confirmed = bool((self._mission or {}).get("started"))
-            self._abort_active("HOLD", now, "operator ABORT")
-            self.supervisor = "HOLD"
-            self.fault_reason = "operator ABORT of the AUTO mission"
-            self._hold_wait_guided = True
-            self._hold_wait_min_t = now if confirmed else now + MISSION_ABORT_SETTLE_S
-            self._hold_target = None
-            self._guided_request_t = now
-            self._mode_grace = (frozenset({s.mode, "AUTO"}), now + MODE_CHANGE_GRACE_S)
-            self.client.set_mode("GUIDED")
-            self._event(
-                now, "MISSION_ABORT", "operator aborted the AUTO mission, GUIDED requested", {"mode": s.mode}
-            )
+            self._take_back_to_guided(now)
             return {"ok": True, "message": "mission aborted, holding position in GUIDED"}
         if s.mode != "GUIDED":
             return {"ok": False, "message": "flight mode is %s, HOLD needs GUIDED" % s.mode}
@@ -1359,8 +1381,34 @@ class Orchestrator:
             }
         return {"ok": True, "message": "holding position"}
 
+    def _take_back_to_guided(self, now: float) -> None:
+        """The operator takes the vehicle out of a mode the companion put it in.
+
+        That is AUTO (a mission), RTL, or the LAND of a touchdown. GUIDED is
+        requested and the position hold starts once the vehicle reports it.
+        While the start of that mode is not confirmed the vehicle may still
+        report GUIDED and switch a moment later, so the abort is the same in
+        both cases and the hold waits for the start to settle.
+        """
+        s = self.state
+        mission = self.supervisor == "MISSION"
+        leaving = {s.mode} | ({"AUTO"} if mission else {"RTL"} if self.supervisor == "RTL" else set())
+        confirmed = bool((self._mission or {}).get("started")) if mission else s.mode != "GUIDED"
+        self._clear_safety_mode()
+        self._abort_active("HOLD", now, "operator ABORT")
+        self.supervisor = "HOLD"
+        self.fault_reason = "operator ABORT of the AUTO mission" if mission else "operator selected GUIDED"
+        self._hold_wait_guided = True
+        self._hold_wait_min_t = now if confirmed else now + MISSION_ABORT_SETTLE_S
+        self._hold_target = None
+        self._guided_request_t = now
+        self._mode_grace = (frozenset(leaving), now + MODE_CHANGE_GRACE_S)
+        self.client.set_mode("GUIDED")
+        if mission:
+            self._event(now, "MISSION_ABORT", "operator aborted the AUTO mission, GUIDED requested", {"mode": s.mode})
+
     def _step_hold_wait(self, now: float) -> None:
-        """After a mission abort: start the position hold once GUIDED is reported."""
+        """After such an abort: start the position hold once GUIDED is reported."""
         if not self._hold_wait_guided:
             return
         if self.supervisor != "HOLD":
@@ -1412,12 +1460,14 @@ class Orchestrator:
         # 2. Authority: the pilot latch, the link, GUIDED and the armed state.
         if self.safety.yielded:
             return {"ok": False, "code": "YIELDED_TO_PILOT", "message": "YIELDED_TO_PILOT: the pilot has control"}
-        if self.active is self.goto and self.goto.active:
-            # A new tap replaces the current GoTo target.
-            self._abort_active("IDLE", now, "new GoTo target")
-        ok, why = self._can_start(now)
+        # A new tap replaces the current GoTo target, but only once it is
+        # accepted: a refused one leaves the running GoTo under supervision.
+        replacing = self.active is self.goto and self.goto.active
+        ok, why = self.safety.can_start(self.state, now) if replacing else self._can_start(now)
         if not ok:
             return {"ok": False, "code": "REFUSED", "message": why}
+        if replacing:
+            self._abort_active("IDLE", now, "new GoTo target")
         yaw = None if yaw_deg is None else math.radians(float(yaw_deg))
         self.goto.start(self._context(now, 0.0, None), float(lat), float(lon), alt, speed, yaw)
         self._activate(self.goto)
@@ -1471,7 +1521,8 @@ class Orchestrator:
         refused = self._refuse_without_position("disarm", now)
         if refused is not None:
             return refused
-        if s.alt_rel_home_m > 0.5 or s.ground_speed_ms > 0.5:
+        # Below home height (a slope, a roof start) is airborne just as well.
+        if abs(s.alt_rel_home_m) > 0.5 or s.ground_speed_ms > 0.5:
             return {"ok": False, "message": "vehicle is airborne, disarm is only allowed on the ground"}
         self._abort_active("IDLE", now, "operator disarm")
         self.client.arm(False)
@@ -1545,8 +1596,13 @@ class Orchestrator:
             # RTL and LAND are followed up until the vehicle reports them.
             self._request_safety_mode(name, now, "operator selected %s" % name, operator=True)
         else:
-            self._clear_safety_mode()
-            self._request_mode(name, now)
+            flying = self.active is not None and self.active.active and self.active.commands_vehicle
+            taken_out = self.supervisor in ("MISSION", "RTL") or (flying and self.state.mode != "GUIDED")
+            if name == "GUIDED" and taken_out and not self.safety.yielded:
+                self._take_back_to_guided(now)
+            else:
+                self._clear_safety_mode()
+                self._request_mode(name, now)
             # RTL and LAND have their own follow-up and alarm. Every other
             # mode is reported as set only when the autopilot accepts it.
             return {
@@ -1566,6 +1622,8 @@ class Orchestrator:
         safety = replace(self.config.safety, batt_low_v=chosen.low_v, batt_critical_v=chosen.critical_v)
         self.config = replace(self.config, safety=safety)
         self.safety.config = safety
+        # A pack judged by the wrong thresholds must not stay latched as empty.
+        self.safety.reset_battery()
         self.fusion.safety = safety
         self.battery_profile = chosen
         return {"ok": True, "message": "battery profile: %s" % chosen.label, "profile": chosen.name}
@@ -1737,6 +1795,16 @@ class Orchestrator:
             "home": home.to_dict() if home else None,
         }
 
+    def _forget_vehicle_mission(self) -> None:
+        """Call with the lock held, before a transfer that changes the stored mission.
+
+        A transfer that fails half way leaves the vehicle with an unknown
+        mission. START MISSION is refused until an upload or a download succeeds.
+        """
+        self.vehicle_mission = None
+        self.vehicle_mission_source = ""
+        self.vehicle_mission_verified = False
+
     def mission_upload(self, items: list[MissionItem], verify: bool = True) -> dict[str, Any]:
         """Validate, upload and read back a mission. Raises LinkOpError on a link failure."""
         if self.config.guard is not None:
@@ -1757,22 +1825,26 @@ class Orchestrator:
             home = self._home_point()
             if self.supervisor == "MISSION":
                 return {"ok": False, "code": "BUSY", "message": "an AUTO mission is running: HOLD first", **report}
-        if home is None:
-            return {"ok": False, "code": "HOME_UNKNOWN", "message": "home position is not known", **report}
+            if home is None:
+                return {"ok": False, "code": "HOME_UNKNOWN", "message": "home position is not known", **report}
+            self._forget_vehicle_mission()
         wire = to_wire(items, home)
-        self._forget_vehicle_mission()
         result = self.mission.upload(wire)
         upload_op = dict(self.mission.last_op)
         differences: list[str] = []
+        stored = list(items)
         if verify:
             fallbacks = self.mission.stats["legacy_fallbacks"]
             _, readback = from_wire(self.mission.download())
             # A readback through the legacy float items carries float32 degrees (about 1.5 m).
             legacy = self.mission.stats["legacy_fallbacks"] > fallbacks
             differences = items_match(items, readback, LEGACY_READBACK_TOLERANCE_DEG if legacy else 0.0)
+            if differences:
+                # What START MISSION validates is what the vehicle holds.
+                stored = readback
         ok = not differences
         with self._lock:
-            self.vehicle_mission = list(items)
+            self.vehicle_mission = stored
             self.vehicle_mission_home = home
             self.vehicle_mission_source = "upload"
             self.vehicle_mission_verified = verify and ok
@@ -1798,13 +1870,6 @@ class Orchestrator:
             "protocol": upload_op,
             **report,
         }
-
-    def _forget_vehicle_mission(self) -> None:
-        """Before a write: if it fails half way, what the vehicle holds is unknown."""
-        with self._lock:
-            self.vehicle_mission = None
-            self.vehicle_mission_source = ""
-            self.vehicle_mission_verified = False
 
     def mission_download(self) -> dict[str, Any]:
         """Read the mission stored on the vehicle. Raises LinkOpError on a link failure."""
@@ -1837,7 +1902,7 @@ class Orchestrator:
         with self._lock:
             if self.supervisor == "MISSION":
                 return {"ok": False, "code": "BUSY", "message": "an AUTO mission is running: HOLD first"}
-        self._forget_vehicle_mission()
+            self._forget_vehicle_mission()
         self.mission.clear()
         with self._lock:
             self.vehicle_mission = []
@@ -1942,6 +2007,8 @@ class Orchestrator:
         refused = self._refuse_during_safety_mode("re-engage")
         if refused is not None:
             return refused
+        if self.supervisor == "MISSION":
+            return {"ok": False, "message": "an AUTO mission is in progress (HOLD first)"}
         ok, why = self.safety.request_engage(self.state, now)
         if ok:
             self._clear_safety_mode()
@@ -2120,7 +2187,7 @@ class Orchestrator:
                 overlay["orbit_target"] = project(plan.target_north, plan.target_east, 0.6)
 
         verdict = self.last_verdict
-        rc = decode_rc(s.rc_channels, self.client.params, self.rc_config, valid=s.rc_t >= 0.0 and s.rc_chancount > 0)
+        rc = decode_rc(s.rc_channels, self.client.params, self.rc_config, valid=s.rc_fresh(now))
         profile = self.battery_profile
         preflight = preflight_report(
             s,
