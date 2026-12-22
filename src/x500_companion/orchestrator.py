@@ -256,8 +256,12 @@ class Orchestrator:
         # When the safety envelope stopped a mission: GUIDED must then be
         # confirmed, or RTL or LAND follows. None for an operator abort.
         self._hold_wait_safety_t: float | None = None
-        # When the last mission start was sent whose AUTO has not been reported.
-        self._start_sent_t = -1e9
+        # Send times of the mission starts (START and its AUTO retries) that no
+        # AUTO report has used up yet: each of them may still arrive.
+        self._starts_sent: list[float] = []
+        # AUTO is reported from a start that no run follows any more.
+        self._late_auto = False
+        self._last_mode = ""
         # Stepped tests and scripts set this to advance the simulated vehicle
         # while a blocking link operation waits (see wait_event).
         self.idle_pump: Callable[[], None] | None = None
@@ -357,13 +361,15 @@ class Orchestrator:
         return self.supervisor in ("HOLD", "RTL", "MISSION")
 
     def _expected_modes(self) -> frozenset[str]:
+        # AUTO from a late start is the companion's own, see _stop_late_auto.
+        late = frozenset({"AUTO"}) if self._late_auto else frozenset()
         # A controller that only supervises (GPS restore) does not decide the
         # flight mode: a mission or an RTL under it keeps its own.
         if self.active is not None and self.active.active and self.active.commands_vehicle:
-            return self.active.expected_modes()
+            return self.active.expected_modes() | late
         modes, until = self._mode_grace
         # A mode change the companion requested takes a moment to be reported.
-        extra = modes if self._last_tick_t is not None and self._last_tick_t < until else frozenset()
+        extra = late | (modes if self._last_tick_t is not None and self._last_tick_t < until else frozenset())
         if self.supervisor == "RTL":
             return frozenset({"GUIDED", "RTL", "LAND"}) | extra
         if self.supervisor == "MISSION":
@@ -434,6 +440,7 @@ class Orchestrator:
             for hook in list(self.pre_tick_hooks):
                 self._guarded("pre_tick_hook", now, hook, now)
             self._guarded("link_poll", now, self.client.poll)
+            self._guarded("mission_starts", now, self._track_starts, now)
             self._guarded("mission_protocol", now, self.mission.step, now)
             self._guarded("param_protocol", now, self.params.step, now)
             self._guarded("housekeeping", now, self._housekeeping, now)
@@ -789,8 +796,8 @@ class Orchestrator:
         the earlier request's modes along: that command may still be in
         flight, and a late report of it is the companion's own request, never
         a pilot override (see _step_safety_mode). The same goes for the AUTO
-        of a mission start that is not confirmed and for a GUIDED requested
-        within MODE_CHANGE_GRACE_S or not confirmed yet.
+        of a mission start that may still arrive (see _track_starts) and for a
+        GUIDED requested within MODE_CHANGE_GRACE_S or not confirmed yet.
 
         Nothing is logged here. The request is stored in memory first, so a
         send that raises is still resent by _step_safety_mode, and the mode
@@ -809,8 +816,8 @@ class Orchestrator:
             sent.update(prior["sent"])
         elif self._safety_latch:
             sent.update(self._latch_sent)
-        if self._start_in_flight(now):
-            sent["AUTO"] = self._start_sent_t
+        if self._start_in_flight(now) or self._late_auto:
+            sent["AUTO"] = now
         if self._hold_wait_guided or now - self._guided_request_t <= MODE_CHANGE_GRACE_S:
             sent["GUIDED"] = self._guided_request_t
         sent[name] = now
@@ -827,7 +834,6 @@ class Orchestrator:
             "alarm": False,
             "operator": operator,
             "yielded": self.safety.yielded,
-            "auto_seen": False,
         }
         self.safety_mode_alarm = ""
         if not operator:
@@ -871,7 +877,24 @@ class Orchestrator:
 
     def _start_in_flight(self, now: float) -> bool:
         """True while a mission start the companion sent may still turn into AUTO."""
-        return now - self._start_sent_t <= MISSION_LATE_START_S
+        return any(now - sent_t <= MISSION_LATE_START_S for sent_t in self._starts_sent)
+
+    def _track_starts(self, now: float) -> None:
+        """Match AUTO reports with the mission starts that were sent.
+
+        A start is sent up to a few times, and on a slow link every copy can
+        arrive by itself, also after the first one was already stopped. So each
+        change to AUTO uses up one start only, and the others are expected for
+        MISSION_LATE_START_S. AUTO without a start left is the pilot's.
+        """
+        mode, before = self.state.mode, self._last_mode
+        self._last_mode = mode
+        self._starts_sent = [sent_t for sent_t in self._starts_sent if now - sent_t <= MISSION_LATE_START_S]
+        if mode != "AUTO":
+            self._late_auto = False
+        elif before != "AUTO" and self._starts_sent:
+            self._starts_sent.pop(0)
+            self._late_auto = self._mission is None
 
     def _safety_reason(self) -> str:
         request = self._safety_mode
@@ -956,10 +979,8 @@ class Orchestrator:
             return
         name = request["mode"]
         attempts = request["attempts"]
-        if s.mode == "AUTO":
-            request["auto_seen"] = True
-        elif request["auto_seen"]:
-            # The late mission start has arrived and is over: AUTO again is the pilot's.
+        if s.mode != "AUTO" and not self._start_in_flight(now):
+            # Every mission start has arrived or is too old: AUTO again is the pilot's.
             request["sent"].pop("AUTO", None)
         if s.mode in SAFETY_MODE_CONFIRMS[name]:
             # Reported: the follow-up ends, a safety mode stays in force.
@@ -1078,7 +1099,7 @@ class Orchestrator:
 
         GUIDED is also a mode the pilot takes over with, so its grace runs from
         the first confirmation only: requesting the latched mode again does not
-        extend it.
+        extend it. AUTO is late when a mission start is left for it.
         """
         latch = self._safety_latch
         if not latch:
@@ -1087,9 +1108,13 @@ class Orchestrator:
         landed = s.last_heartbeat_t >= 0.0 and not s.armed
         if not landed and s.mode in SAFETY_MODE_CONFIRMS[latch]:
             return
-        sent_t = self._latch_sent.get(s.mode)
-        since = self._latch_first_t if s.mode == "GUIDED" else self._latch_confirmed_t
-        if not landed and sent_t is not None and now - max(sent_t, since) <= MODE_CHANGE_GRACE_S:
+        if s.mode == "AUTO":
+            late = self._late_auto
+        else:
+            sent_t = self._latch_sent.get(s.mode)
+            since = self._latch_first_t if s.mode == "GUIDED" else self._latch_confirmed_t
+            late = sent_t is not None and now - max(sent_t, since) <= MODE_CHANGE_GRACE_S
+        if not landed and late:
             if latch == "RTL" and self._safety_fallback_mode(now) == "LAND":
                 self._rtl_to_land(now, self._latch_reason, "without GPS navigation")
                 return
@@ -1599,16 +1624,14 @@ class Orchestrator:
         still says GUIDED while the vehicle is already on its way to AUTO.
         """
         s = self.state
+        if self._late_auto and self._hold_wait_safety_t is None:
+            self._stop_late_auto(now)
         if not self._hold_wait_guided:
-            if self.supervisor == "HOLD" and s.mode == "AUTO" and self._start_in_flight(now):
-                self._stop_late_auto(now)
             return
         if self.supervisor != "HOLD":
             self._hold_wait_guided = False
             self._hold_wait_safety_t = None
             return
-        if s.mode == "AUTO":
-            self._start_sent_t = -1e9  # arrived: AUTO after the abort is the pilot's
         stopped_t = self._hold_wait_safety_t
         if s.mode == "GUIDED" and s.last_heartbeat_t > self._hold_wait_min_t:
             self._hold_wait_guided = False
@@ -1622,13 +1645,27 @@ class Orchestrator:
             self._send_guided(now)
 
     def _stop_late_auto(self, now: float) -> None:
-        """AUTO from a start that was aborted, reported after GUIDED was confirmed.
+        """AUTO from a start that was aborted: nobody asked for it any more.
 
-        It is stopped like a safety stop, because nobody asked for it any more.
-        Past the mode change grace the envelope takes AUTO for the pilot's
-        choice before this runs.
+        It is stopped like a safety stop, whatever the companion was doing in
+        the meantime. An operator RTL goes on. A safety RTL or LAND follows up
+        by itself, and after a fault or a pilot override the companion no longer
+        commands the vehicle.
         """
-        self._start_sent_t = -1e9
+        if self._safety_mode is not None or self._safety_latch:
+            return
+        self._late_auto = False
+        if self.safety.yielded or self.supervisor in ("FAULT", "YIELDED_TO_PILOT") or not self.state.armed:
+            return
+        if self.supervisor == "RTL":
+            self._request_safety_mode("RTL", now, self.fault_reason, operator=True)
+            self._event(now, "MISSION_ABORT", "AUTO reported after the abort of its start, RTL requested again", {"mode": "AUTO"})
+            return
+        if self.active is not None and self.active.active and self.active.commands_vehicle:
+            self._abort_active("HOLD", now, "late mission start")
+        if self.supervisor != "HOLD":
+            self.supervisor = "HOLD"
+            self.fault_reason = "late start of an aborted mission"
         self._hold_wait_guided = True
         self._hold_wait_safety_t = now
         self._hold_wait_min_t = now
@@ -1934,7 +1971,6 @@ class Orchestrator:
                 del run["late_until"]
                 run["started"] = True
                 run["auto_t"] = now
-                self._start_sent_t = -1e9
                 self.supervisor = "MISSION"
                 self.fault_reason = ""
                 self._event(
@@ -1958,7 +1994,7 @@ class Orchestrator:
                 # or falling back to an AUTO mode request cannot change that.
                 run["denied"] = MAV_RESULT_NAMES[denied]
                 self._mission = None
-                self._start_sent_t = -1e9
+                self._starts_sent.clear()
                 self.supervisor = "IDLE"
                 self.fault_reason = "mission start refused: the link answered COMMAND_ACK DENIED (mavguard-rs policy or the autopilot)"
                 self._event(now, "MISSION_REJECTED", self.fault_reason, {"mode": s.mode, "ack": run["denied"]})
@@ -1966,7 +2002,6 @@ class Orchestrator:
             if s.mode == "AUTO":
                 run["started"] = True
                 run["auto_t"] = now
-                self._start_sent_t = -1e9
                 self._event(
                     now, "MISSION_ACTIVE", "vehicle is in AUTO", {"latency_s": round(now - run["t0"], 2)}
                 )
@@ -1978,7 +2013,7 @@ class Orchestrator:
             elif now - run["last_request"] >= 1.0:
                 run["last_request"] = now
                 run["requests"] += 1
-                self._start_sent_t = now
+                self._starts_sent.append(now)
                 if run["requests"] <= 2:
                     self.client.mission_start()
                 else:

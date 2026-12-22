@@ -284,7 +284,82 @@ def test_a_late_auto_does_not_end_a_safety_rtl(stack):
     assert not events_of(stack, "PILOT_OVERRIDE") and not events_of(stack, "SAFETY_MODE_OVERRIDDEN")
 
 
-# GUIDED requests that arrive late ------------------------------------------
+# Starts and GUIDED requests that arrive one by one ------------------------
+
+
+def two_starts_on_the_way(stack):
+    """START and its first retry are sent and held back on the link, then the operator taps HOLD."""
+    faults, _ = pending_start(stack)
+    stack.run(1.0)
+    assert len(faults["held"]) == 2
+    assert stack.orch.command("hold")["ok"]
+    stack.run(2.2)
+    assert stack.orch.supervisor == "HOLD" and not stack.orch._hold_wait_guided
+    return faults
+
+
+def arrives(stack, faults, index):
+    faults["deliver"](faults["held"][index])
+    assert stack.sim.mode_name == "AUTO"
+    assert stack.run(1.5, until=lambda: stack.orch.state.mode == "AUTO")
+
+
+@pytest.mark.parametrize("gap_s", [2.5, 5.5])
+def test_every_start_of_an_invalid_mission_is_stopped(stack, gap_s):
+    amsl_mission(stack)
+    orch, sim = stack.orch, stack.sim
+    stack.airborne(0.0, 0.0, 8.0)
+    faults, _ = link_faults(stack)
+    faults["hold_start"] = True
+    assert orch.command("mission_start")["ok"]
+    stack.run(1.3)
+    assert len(faults["held"]) == 2
+    move_home(stack)
+    faults["ignore"].add("GUIDED")  # not before AUTO has been reported
+    assert stack.run(1.0, until=lambda: orch.supervisor == "HOLD")
+    arrives(stack, faults, 0)
+    faults["ignore"].clear()
+    stack.run(gap_s)
+    assert sim.mode_name == "GUIDED" and orch.supervisor == "HOLD"
+    arrives(stack, faults, 1)
+    stack.run(5.0)
+    assert sim.mode_name == "GUIDED" and orch.supervisor == "HOLD" and not orch.safety.yielded
+    assert not events_of(stack, "PILOT_OVERRIDE") and sim.altitude_m < 12.0
+
+
+def test_a_late_start_stops_the_manoeuvre_that_was_begun_since(stack):
+    faults = two_starts_on_the_way(stack)
+    lat, lon = latlon(stack, 30.0, 0.0)
+    assert stack.orch.command("goto", lat=lat, lon=lon, alt_m=8.0)["ok"]
+    stack.run(1.0)
+    arrives(stack, faults, 0)
+    stack.run(4.0)
+    assert stack.sim.mode_name == "GUIDED" and stack.orch.supervisor == "HOLD" and stack.orch.active is None
+    assert not stack.orch.safety.yielded and stack.sim.north < 20.0
+
+
+@pytest.mark.parametrize("operator", [False, True])
+def test_an_rtl_goes_on_after_every_late_start(stack, operator):
+    faults = two_starts_on_the_way(stack)
+    orch, sim = stack.orch, stack.sim
+    sim.north = 25.0
+    if operator:
+        assert orch.command("rtl")["ok"]
+    else:
+        orch.safety.battery_low = True
+    assert stack.run(3.0, until=lambda: orch.state.mode == "RTL" and orch._safety_mode is None)
+    for index in (0, 1):
+        arrives(stack, faults, index)
+        assert stack.run(3.0, until=lambda: orch.state.mode == "RTL" and orch._safety_mode is None)
+    assert orch.supervisor == "RTL" and not events_of(stack, "PILOT_OVERRIDE")
+
+
+def test_a_start_is_not_expected_for_ever(stack):
+    two_starts_on_the_way(stack)
+    stack.run(9.0)
+    stack.sim.set_mode_name("AUTO")
+    stack.run(3.0)
+    assert stack.orch.safety.yielded and stack.sim.mode_name == "AUTO"
 
 
 def test_a_delayed_guided_does_not_cancel_a_confirmed_land(stack):
