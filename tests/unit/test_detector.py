@@ -101,7 +101,11 @@ def test_detection_is_deterministic():
     detector = OpenCVHazardDetector()
     a = detector.detect(image, 70)
     b = detector.detect(image, 70)
-    assert a.hazards == b.hazards and a.patches == b.patches
+    assert a.hazards == b.hazards and len(a.patches) == len(b.patches)
+    for first, second in zip(a.patches, b.patches):
+        assert (first.cx, first.cy, first.size_px) == (second.cx, second.cy, second.size_px)
+        # OpenCV's threaded filters are only repeatable to the last few bits.
+        assert first.score == pytest.approx(second.score, abs=1e-6)
     assert np.array_equal(a.mask, b.mask)
 
 

@@ -117,7 +117,10 @@ def score_clear_patches(
     centre_dist = np.hypot((cx - width / 2.0) / width, (cy - height / 2.0) / height)
     score = 0.6 * clearance_score + 0.3 * smooth_score + 0.1 * (1.0 - np.clip(centre_dist * 2.0, 0, 1))
     score = np.where(clear, score, -1.0)
-    order = np.argsort(-score, axis=None)
+    # Threaded image filters differ in the last bits from run to run. Rounding
+    # and a stable sort keep the ranking of equal windows the same.
+    score = np.round(score, 9)
+    order = np.argsort(-score, axis=None, kind="stable")
     kept: list[ClearPatch] = []
     min_sep = 0.75 * size
     for flat in order:
