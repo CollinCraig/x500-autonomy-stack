@@ -81,6 +81,16 @@ def test_arming_while_a_lost_ack_settles_is_refused_on_the_last_frame(with_late_
     assert link.counters.timeouts == 1 and link.counters.stray_acks == int(with_late_ack)
 
 
+@pytest.mark.parametrize("armed_s, disarmed_s", [(0.05, 0.1), (0.2, 0.3), (0.3, 0.35), (0.3, 0.45)])
+def test_a_vehicle_that_was_armed_for_a_moment_ends_the_run(armed_s, disarmed_s):
+    # Armed and disarmed again while the ACK is awaited (to 0.25 s) or while it settles (to 0.45 s).
+    link = ScriptedLink([(armed_s, heartbeat(True)), (disarmed_s, heartbeat(False))], ack_timeout_s=0.25)
+    for _ in range(2):
+        with pytest.raises(VehicleArmed):
+            link.submit(TRACK)
+    assert link.counters.setpoints_sent == 1, "nothing is sent after the armed report"
+
+
 def test_a_lost_ack_with_a_disarmed_vehicle_stays_a_timeout():
     link = ScriptedLink([(0.1, heartbeat(False)), (0.3, heartbeat(False))], ack_timeout_s=0.25)
     assert link.submit(TRACK).verdict == "timeout"

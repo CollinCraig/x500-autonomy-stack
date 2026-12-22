@@ -254,6 +254,8 @@ class MavguardLink:
         self.counters = LinkCounters()
         self.vehicle_seen = False
         self.guard_seen = False
+        # Set by the first armed heartbeat and never cleared: a vehicle that was
+        # armed for a moment ends the run, whatever it reports afterwards.
         self.armed = False
         self.vehicle_mode: int | None = None
         self.guard_state = STATE_UNKNOWN
@@ -322,7 +324,8 @@ class MavguardLink:
         component = message.get_srcComponent()
         if component == self.vehicle_compid:
             self.vehicle_seen = True
-            self.armed = bool(message.base_mode & mavlink2.MAV_MODE_FLAG_SAFETY_ARMED)
+            if message.base_mode & mavlink2.MAV_MODE_FLAG_SAFETY_ARMED:
+                self.armed = True
             self.vehicle_mode = int(message.custom_mode)
         elif component == self.guard_compid:
             self.guard_seen = True
@@ -381,7 +384,7 @@ class MavguardLink:
                 "the link does not go through mavguard-rs" % (self.uri, self.guard_compid)
             )
         if self.armed:
-            raise VehicleArmed("the autopilot reports armed, the bench harness only runs disarmed")
+            raise VehicleArmed("the autopilot reported armed, the bench harness only runs disarmed")
 
     def close(self) -> None:
         if self._sock is not None:
@@ -418,13 +421,13 @@ class MavguardLink:
     def submit(self, out: PolicyOutput) -> GuardDecision:
         if self._sock is None:
             raise GuardLinkError("guard link is not open")
-        # Messages that arrived during capture and inference, with the newest
-        # armed flag and guard state.
+        # Messages that arrived during capture and inference, with any armed
+        # report and the newest guard state.
         for message in self._receive(0.0):
             if self._is_probe_ack(message):
                 self.counters.stray_acks += 1
         if self.armed:
-            raise VehicleArmed("the autopilot reports armed, stopping")
+            raise VehicleArmed("the autopilot reported armed, stopping")
         self._heartbeat_if_due()
         sent = False
         if self.send_setpoints:
@@ -475,14 +478,14 @@ class MavguardLink:
         state = self.guard_state
         self.counters.guard_states[state] = self.counters.guard_states.get(state, 0) + 1
         if self.armed:
-            raise VehicleArmed("the autopilot reports armed, stopping")
+            raise VehicleArmed("the autopilot reported armed, stopping")
         if ack is None:
             self.counters.timeouts += 1
             self._settle()
             # The armed heartbeat may have arrived while settling, and after the
             # last frame no further submit() would notice it.
             if self.armed:
-                raise VehicleArmed("the autopilot reports armed, stopping")
+                raise VehicleArmed("the autopilot reported armed, stopping")
             return GuardDecision(VERDICT_TIMEOUT, "no_ack", out.vx, out.vy, out.vz, state, sent)
         self.counters.acks += 1
         if ack.result == mavlink2.MAV_RESULT_ACCEPTED:
