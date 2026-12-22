@@ -1,9 +1,11 @@
+import math
 import sys
 import types
 
 import numpy as np
 import pytest
 
+from helpers import events_of
 from x500_companion.perception import hailo_adapter
 from x500_companion.perception.detector import OpenCVHazardDetector
 from x500_companion.perception.hailo_adapter import (
@@ -236,3 +238,39 @@ def test_invalid_output_format_is_rejected():
     with pytest.raises(ValueError):
         HailoDetectorAdapter("model.hef", output_format="keypoints")
     assert hailo_adapter.HailoDetectorAdapter.name == "hailo"
+
+
+# Nonfinite model output -----------------------------------------------------
+
+
+@pytest.mark.parametrize("channels", [1, 2])
+@pytest.mark.parametrize("value", [math.nan, math.inf])
+def test_a_nonfinite_mask_is_an_error_not_clear_ground(channels, value):
+    _, info = preprocess_mono(np.zeros((400, 640), dtype=np.uint8), 320, 320, 3)
+    tensor = np.zeros((1, 80, 80, channels), dtype=np.float32)
+    decode_mask(tensor, info)
+    tensor[0, 40, 40, 0] = value
+    with pytest.raises(ValueError, match="nonfinite"):
+        decode_mask(tensor, info)
+
+
+@pytest.mark.parametrize("column", range(5))
+def test_a_nonfinite_detection_is_an_error(column):
+    _, info = preprocess_mono(np.zeros((400, 640), dtype=np.uint8), 640, 640, 3)
+    row = np.array([[0.4, 0.4, 0.5, 0.5, 0.8]], dtype=np.float32)
+    row[0, column] = math.nan
+    with pytest.raises(ValueError, match="nonfinite"):
+        decode_nms_by_class([row], info)
+
+
+def test_a_model_that_returns_nan_stops_a_landing(stack, monkeypatch):
+    _install_stub_hailo(monkeypatch)
+    adapter = HailoDetectorAdapter("segmentation.hef", output_format="mask")
+    blank = np.full((1, 80, 80, 1), math.nan, dtype=np.float32)
+    monkeypatch.setattr(adapter._pipeline, "infer", lambda feed: {adapter._output_names[0]: blank}, raising=False)
+    stack.airborne(-14.0, 4.0, 6.0)
+    orch = stack.orch
+    orch.detector = adapter
+    assert orch.command("safe_land")["ok"]
+    assert stack.run(3.0, dt=0.1, until=lambda: orch.supervisor == "HOLD")
+    assert orch.perception_faults >= 3 and not events_of(stack, "SLZ_SELECTED")

@@ -132,6 +132,8 @@ class StandoffOrbitController(Controller):
             raise OrbitPlanError("tap is outside the camera view")
         intr = ctx.intrinsics
         s = ctx.state
+        if not s.attitude_fresh(ctx.now):
+            raise OrbitPlanError("no recent attitude report, the tap cannot be placed on the ground")
         offset = pixel_to_ground_offset(
             intr, ctx.height_m, s.roll, s.pitch, s.yaw, u_norm * (intr.width - 1), v_norm * (intr.height - 1)
         )
@@ -266,6 +268,8 @@ class StandoffOrbitController(Controller):
         index = self._next_capture
         bearing_deg = math.degrees(azimuth) % 360.0
         name = "orbit_%02d_az%03d.png" % (index, int(round(bearing_deg)) % 360)
+        # A stale attitude would put the target at the wrong pixel: leave it out.
+        attitude_ok = s.attitude_fresh(ctx.now)
         target_px = None
         in_view = False
         saved = False
@@ -275,7 +279,7 @@ class StandoffOrbitController(Controller):
             except cv2.error:
                 saved = False
             pose = CameraPose(s.north, s.east, ctx.height_m, s.roll, s.pitch, s.yaw)
-            pix = ground_to_pixel(ctx.intrinsics, pose, plan.target_north, plan.target_east)
+            pix = ground_to_pixel(ctx.intrinsics, pose, plan.target_north, plan.target_east) if attitude_ok else None
             if pix is not None:
                 target_px = (round(pix[0], 1), round(pix[1], 1))
                 in_view = 0 <= pix[0] < ctx.intrinsics.width and 0 <= pix[1] < ctx.intrinsics.height
@@ -289,7 +293,7 @@ class StandoffOrbitController(Controller):
             "radius_m": round(radius, 2),
             "agl_m": round(ctx.height_m, 2),
             "local_ned": [round(s.north, 2), round(s.east, 2), round(s.down, 2)],
-            "attitude_rad": [round(s.roll, 4), round(s.pitch, 4), round(s.yaw, 4)],
+            "attitude_rad": [round(s.roll, 4), round(s.pitch, 4), round(s.yaw, 4)] if attitude_ok else None,
             "target_local_ne": [round(plan.target_north, 2), round(plan.target_east, 2)],
             "target_px": target_px,
             "target_in_view": in_view,

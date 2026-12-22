@@ -19,7 +19,7 @@ from typing import Any
 
 from .battery_profiles import BatteryProfile
 from .config import GpsDeniedConfig, SafetyConfig
-from .telemetry import SENSOR_TIMEOUT_S, VehicleState
+from .telemetry import REPORT_TIMEOUT_S, SENSOR_TIMEOUT_S, VehicleState
 
 GPS_FIX_NAMES = ("NO GPS", "NO FIX", "2D FIX", "3D FIX", "DGPS", "RTK FLOAT", "RTK FIXED")
 MIN_SATS = 6
@@ -63,6 +63,8 @@ def preflight_report(
     # EKF3.
     if state.ekf_t < 0.0:
         items.append(_item("ekf", "EKF3 HEALTH", "idle", "no EKF status yet"))
+    elif now - state.ekf_t > REPORT_TIMEOUT_S:
+        items.append(_item("ekf", "EKF3 HEALTH", "bad", "no EKF report for %.0f s" % (now - state.ekf_t)))
     elif not state.ekf_healthy:
         why = "no position estimate" if not state.ekf_has_position else "variance %.2f" % state.ekf_max_variance
         items.append(_item("ekf", "EKF3 HEALTH", "bad", why))

@@ -9,9 +9,13 @@ and lands.
          -> DESCEND -> TOUCHDOWN -> IDLE
 
 DEGRADED_HOLD is entered from any flight state when the flow quality, the
-rangefinder or the EKF stops being trustworthy. The vehicle stops. If the
-sensors recover it resumes, otherwise it lands where it is. It never keeps
-navigating on a bad estimate.
+rangefinder, the EKF or the attitude stops being trustworthy, which includes
+going silent. The vehicle stops. If the sensors recover it resumes, otherwise
+it lands where it is. It never keeps navigating on a bad estimate.
+
+CENTER descends only when the vehicle is centred. When that takes too long the
+supervisor searches for the pad once more (CENTER_TIMEOUT), and stops with HOLD
+if the second attempt fails too (CENTER_FAILED).
 
 The visual landing (ACQUIRE_PAD, CENTER, DESCEND) needs the camera. When the
 camera or the pad detector keeps failing there, the supervisor stops the
@@ -38,6 +42,13 @@ from .base import Action, ControlContext, ControlOutput, Controller, fly_to
 _FLIGHT_STATES = frozenset({"VERIFY_FLOW", "RETURN", "ACQUIRE_PAD", "CENTER", "DESCEND"})
 # States of the visual home landing, which need camera frames.
 _VISION_STATES = frozenset({"ACQUIRE_PAD", "CENTER", "DESCEND"})
+# An EKF report older than this says nothing about the EKF now. The stream runs
+# at 4 to 5 Hz, so a healthy link can lose several reports in a row.
+EKF_TIMEOUT_S = 1.5
+# How long the vehicle may take to centre over the pad.
+_CENTER_TIMEOUT_S = 15.0
+# A detection further than this from the pad estimate is not the pad.
+_PAD_OUTLIER_M = 1.5
 # Slow box pattern flown around the home estimate while searching for the pad.
 _SEARCH_PATTERN = ((0.0, 0.0), (1.5, 0.0), (1.5, 1.5), (0.0, 1.5), (-1.5, 1.5), (-1.5, 0.0), (-1.5, -1.5), (0.0, -1.5), (1.5, -1.5))
 
@@ -49,8 +60,8 @@ class GpsDeniedReturnController(Controller):
         "SWITCH_SRC2": frozenset({"VERIFY_FLOW", "HOLD"}),
         "VERIFY_FLOW": frozenset({"RETURN", "DEGRADED_HOLD", "HOLD"}),
         "RETURN": frozenset({"ACQUIRE_PAD", "DEGRADED_HOLD"}),
-        "ACQUIRE_PAD": frozenset({"CENTER", "DESCEND", "DEGRADED_HOLD"}),
-        "CENTER": frozenset({"DESCEND", "DEGRADED_HOLD"}),
+        "ACQUIRE_PAD": frozenset({"CENTER", "DESCEND", "DEGRADED_HOLD", "HOLD"}),
+        "CENTER": frozenset({"DESCEND", "ACQUIRE_PAD", "DEGRADED_HOLD", "HOLD"}),
         "DESCEND": frozenset({"TOUCHDOWN", "DEGRADED_HOLD"}),
         "DEGRADED_HOLD": frozenset({"VERIFY_FLOW", "RETURN", "ACQUIRE_PAD", "CENTER", "DESCEND", "TOUCHDOWN"}),
         "TOUCHDOWN": frozenset({"IDLE"}),
@@ -76,6 +87,7 @@ class GpsDeniedReturnController(Controller):
         self._locks: list[tuple[float, float, float]] = []
         self._last_lock_t = -1.0
         self._centered_since: float | None = None
+        self._center_timeouts = 0
         self._descend_agl = 0.0
         self._land_requested_t = 0.0
         self._restore_fix_since: float | None = None
@@ -130,8 +142,11 @@ class GpsDeniedReturnController(Controller):
             reasons.append("FLOW_QUALITY_LOW")
         if not s.range_fresh(ctx.now) or s.range_m >= cfg.max_range_m:
             reasons.append("RANGE_OUT_OF_ENVELOPE")
-        if s.ekf_stale:
+        if s.ekf_t < 0.0 or ctx.now - s.ekf_t > EKF_TIMEOUT_S:
             reasons.append("EKF_STALE")
+        # The height and the pad offsets are corrected for the tilt.
+        if not s.attitude_fresh(ctx.now):
+            reasons.append("ATTITUDE_STALE")
         if not s.ekf_has_position:
             reasons.append("EKF_POSITION_LOST")
         if s.ekf_max_variance > cfg.max_ekf_variance:
@@ -209,7 +224,9 @@ class GpsDeniedReturnController(Controller):
             return
         if self._healthy_since is None:
             self._healthy_since = ctx.now
-        if ctx.now - self._healthy_since >= self.cfg.flow_settle_s:
+        # Up to a report that came in after the settle time: one good report
+        # followed by silence proves nothing.
+        if s.ekf_t - self._healthy_since >= self.cfg.flow_settle_s:
             out.emit(
                 "FLOW_NAV_VERIFIED",
                 "EKF healthy on optical flow and rangefinder",
@@ -284,6 +301,10 @@ class GpsDeniedReturnController(Controller):
             ctx, s.home_north + offset[0], s.home_east + offset[1], self._cruise_down(ctx), 1.0, self.yaw_hold
         )
         if elapsed > self.cfg.lock_timeout_s:
+            if self._center_timeouts:
+                # The pad was seen away from the home estimate: do not land there.
+                self._center_failed(ctx, out, "home pad not found again")
+                return
             self.pad_est = (s.home_north, s.home_east)
             self.visual_lock = False
             self._descend_agl = ctx.height_m
@@ -295,9 +316,9 @@ class GpsDeniedReturnController(Controller):
         if lock is None or self.pad_est is None:
             return
         s = ctx.state
-        self._last_lock_t = ctx.now
         meas = (s.north + lock.north_offset_m, s.east + lock.east_offset_m)
-        if math.hypot(meas[0] - self.pad_est[0], meas[1] - self.pad_est[1]) < 1.5:
+        if math.hypot(meas[0] - self.pad_est[0], meas[1] - self.pad_est[1]) < _PAD_OUTLIER_M:
+            self._last_lock_t = ctx.now
             self.pad_est = (
                 self.pad_est[0] + 0.3 * (meas[0] - self.pad_est[0]),
                 self.pad_est[1] + 0.3 * (meas[1] - self.pad_est[1]),
@@ -315,10 +336,23 @@ class GpsDeniedReturnController(Controller):
         else:
             self._centered_since = None
         centred = self._centered_since is not None and ctx.now - self._centered_since >= 1.0
-        if centred or self.time_in_state(ctx.now) > 15.0:
+        if centred:
             self._descend_agl = ctx.height_m
             out.emit("CENTERED", "centred over the home pad", error_m=round(error, 2))
             self._go("DESCEND", ctx.now, "centred over the pad")
+        elif self.time_in_state(ctx.now) > _CENTER_TIMEOUT_S:
+            self._center_timeouts += 1
+            if self._center_timeouts > 1:
+                self._center_failed(ctx, out, "could not centre over the home pad", error_m=round(error, 2))
+                return
+            out.emit("CENTER_TIMEOUT", "not centred over the home pad, searching for it again", error_m=round(error, 2))
+            self.visual_lock = False
+            self._locks = []
+            self._go("ACQUIRE_PAD", ctx.now, "centring timed out")
+
+    def _center_failed(self, ctx: ControlContext, out: ControlOutput, why: str, **data: Any) -> None:
+        out.emit("CENTER_FAILED", "%s, holding" % why, **data)
+        self._go("HOLD", ctx.now, why)
 
     def _step_descend(self, ctx: ControlContext, out: ControlOutput) -> None:
         cfg = self.cfg
@@ -350,7 +384,8 @@ class GpsDeniedReturnController(Controller):
         if not reasons:
             if self._recovered_since is None:
                 self._recovered_since = ctx.now
-            if ctx.now - self._recovered_since >= 1.0:
+            # Up to an EKF report that came in after the wait, as in VERIFY_FLOW.
+            if s.ekf_t - self._recovered_since >= 1.0:
                 self._degraded_since = None
                 self._hold_ne = (s.north, s.east)
                 self._healthy_since = None

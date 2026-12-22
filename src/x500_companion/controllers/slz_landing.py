@@ -20,6 +20,10 @@ REPLAN_OFFSET  pick the nearest obstacle-free patch inside the geofence and
 TOUCHDOWN      hand the last metre to the autopilot LAND mode and wait for
                the disarm.
 
+The camera cannot be projected onto the ground without a recent attitude. When
+the attitude reports stop before TOUCHDOWN the controller stops with HOLD
+(ATTITUDE_LOST) instead of descending without a hazard check.
+
 The supervisor can force HOLD, RTL, YIELDED_TO_PILOT or FAULT at any time.
 """
 
@@ -38,10 +42,10 @@ class SLZLandingController(Controller):
     name = "slz_landing"
     TRANSITIONS = {
         "IDLE": frozenset({"APPROACH"}),
-        "APPROACH": frozenset({"EVAL_SLZ"}),
+        "APPROACH": frozenset({"EVAL_SLZ", "HOLD"}),
         "EVAL_SLZ": frozenset({"DESCEND", "APPROACH", "REPLAN_OFFSET", "HOLD"}),
         "DESCEND": frozenset({"ABORT_CLIMB", "TOUCHDOWN", "HOLD"}),
-        "ABORT_CLIMB": frozenset({"REPLAN_OFFSET"}),
+        "ABORT_CLIMB": frozenset({"REPLAN_OFFSET", "HOLD"}),
         "REPLAN_OFFSET": frozenset({"EVAL_SLZ", "HOLD"}),
         "TOUCHDOWN": frozenset({"IDLE"}),
     }
@@ -144,6 +148,10 @@ class SLZLandingController(Controller):
 
     def step(self, ctx: ControlContext) -> ControlOutput:
         out = ControlOutput()
+        if self.active and self.vision_dependent() and not ctx.state.attitude_fresh(ctx.now):
+            out.emit("ATTITUDE_LOST", "attitude reports stopped, landing stopped", during=self.state)
+            self._go("HOLD", ctx.now, "attitude reports stopped")
+            return out
         handler = getattr(self, "_step_" + self.state.lower(), None)
         if handler is not None:
             handler(ctx, out)

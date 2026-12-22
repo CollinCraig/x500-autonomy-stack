@@ -171,6 +171,9 @@ _EVENT_SEVERITY = {
     "PERCEPTION_FAULT": 3,
     "SAFETY_MODE_RETRY": 4,
     "HAZARD_ABORT": 3,
+    "ATTITUDE_LOST": 3,
+    "CENTER_FAILED": 3,
+    "CENTER_TIMEOUT": 4,
     "DEGRADED_FLOW": 3,
     "PILOT_OVERRIDE": 4,
     "SAFETY_RTL": 4,
@@ -1365,7 +1368,7 @@ class Orchestrator:
         ctx = self._context(now, 0.0, None)
         reasons = [r for r in self.gps_denied.degraded_reasons(ctx) if r != "EKF_POSITION_LOST"]
         if reasons:
-            return {"ok": False, "message": "MTF-01P not ready for flow navigation: %s" % ",".join(reasons)}
+            return {"ok": False, "message": "not ready for flow navigation: %s" % ",".join(reasons)}
         sim = self.config.sim_commands if simulate is None else (simulate and self.config.sim_commands)
         self.gps_denied.start(ctx, simulate_gps_kill=sim)
         self._activate(self.gps_denied)

@@ -8,7 +8,8 @@ landing controller can act on:
 * hazards are tracked in the local NED frame so they are remembered after they
   leave the field of view,
 * a sliding window over the rangefinder terrain estimate gives a flatness
-  variance (range_variance_m2) that spikes when the beam crosses an obstacle,
+  variance (range_variance_m2) that spikes when the beam crosses an obstacle.
+  Ground counts as flat only with enough recent, distinct range reports,
 * clear patches are filtered against the geofence and ranked.
 """
 
@@ -82,7 +83,7 @@ class SLZSolution:
     hazards: list[GroundHazard] = field(default_factory=list)
     frame_hazards: list[HazardBox] = field(default_factory=list)
     range_variance_m2: float = 0.0
-    flat_ok: bool = True
+    flat_ok: bool = False
     patch_px: int = 0
     backend: str = ""
 
@@ -132,6 +133,13 @@ class RangeFlatnessMonitor:
         self.variance_m2 = float(np.mean(residual**2))
         return self.variance_m2
 
+    def measured(self, now: float) -> bool:
+        """True when the window holds enough recent samples to judge the ground.
+
+        The variance alone cannot tell: it is also zero without any samples.
+        """
+        return sum(1 for t, _ in self._samples if now - t <= self.window_s) >= self.min_samples
+
 
 class SLZFusionEngine:
     def __init__(
@@ -174,14 +182,18 @@ class SLZFusionEngine:
 
         A range that is out of its window or stale is left out, and the height
         follows the EKF over the last known terrain. A frozen range would keep
-        the height constant while the vehicle descends.
+        the height constant while the vehicle descends. The same goes for a
+        stale attitude, which corrects the range for the tilt.
+
+        The loop runs faster than the rangefinder: each report counts once.
         """
-        if state.range_fresh(now) and (not self._terrain or state.range_t > self._terrain[-1][0]):
+        new = not self._terrain or state.range_t > self._terrain[-1][0]
+        if new and state.range_fresh(now) and state.attitude_fresh(now):
             agl = state.agl_m if agl_m is None else agl_m
             terrain = state.alt_rel_home_m - agl
             self.flatness.push(state.range_t, terrain)
             self._terrain.append((state.range_t, terrain))
-            while self._terrain[-1][0] - self._terrain[0][0] > 4.0:
+            while self._terrain and now - self._terrain[0][0] > 4.0:
                 self._terrain.popleft()
             self.terrain_baseline_m = float(np.median([v for _, v in self._terrain]))
         return max(0.05, state.alt_rel_home_m - self.terrain_baseline_m)
@@ -228,7 +240,26 @@ class SLZFusionEngine:
         now: float,
         height_m: float,
     ) -> SLZSolution:
-        """Fuse one detector result. height_m comes from update_range()."""
+        """Fuse one detector result. height_m comes from update_range().
+
+        With a stale attitude nothing can be projected onto the ground: the
+        solution is not valid then, and the tracked hazards stay as they are.
+        """
+        variance = self.flatness.variance_m2
+        flat_ok = self.flatness.measured(now) and variance <= self.slz.range_variance_limit_m2
+        if not state.attitude_fresh(now):
+            self.last = SLZSolution(
+                timestamp=now,
+                valid=False,
+                height_m=height_m,
+                hazards=list(self.tracks),
+                frame_hazards=list(detection.hazards),
+                range_variance_m2=variance,
+                flat_ok=flat_ok,
+                patch_px=detection.patch_px,
+                backend=detection.backend,
+            )
+            return self.last
         observed: list[tuple[float, float, float, float]] = []
         for box in detection.hazards:
             centre = self._project(state, height_m, *box.centre)
@@ -271,7 +302,6 @@ class SLZFusionEngine:
                     patch.size_px,
                 )
             )
-        variance = self.flatness.variance_m2
         self.last = SLZSolution(
             timestamp=now,
             valid=True,
@@ -280,8 +310,7 @@ class SLZFusionEngine:
             hazards=list(self.tracks),
             frame_hazards=list(detection.hazards),
             range_variance_m2=variance,
-            # Without rangefinder samples flatness is unknown, not good.
-            flat_ok=self.flat_now(state, now),
+            flat_ok=flat_ok,
             patch_px=detection.patch_px,
             backend=detection.backend,
         )

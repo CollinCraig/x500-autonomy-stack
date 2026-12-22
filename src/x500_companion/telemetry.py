@@ -266,6 +266,10 @@ class VehicleState:
         """True when the rangefinder reports, in its window or not."""
         return self.range_t >= 0.0 and now - self.range_t <= SENSOR_TIMEOUT_S
 
+    def attitude_fresh(self, now: float) -> bool:
+        """True when the attitude is recent enough to project the camera onto the ground."""
+        return self.attitude_t >= 0.0 and now - self.attitude_t <= SENSOR_TIMEOUT_S
+
     def flow_fresh(self, now: float) -> bool:
         return self.flow_t >= 0.0 and now - self.flow_t <= SENSOR_TIMEOUT_S
 

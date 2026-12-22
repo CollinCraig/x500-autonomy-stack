@@ -13,6 +13,9 @@ produces. Two output layouts are decoded:
 Clear-patch scoring is shared with the OpenCV detector and runs on the hazard
 mask built from the model output.
 
+A NaN or an infinity in the model output is an error, never clear ground: the
+decoders raise ValueError, which the supervisor counts as a perception fault.
+
 Status: the pre-processing and both decoders are unit tested with synthetic
 tensors. The device path follows the HailoRT 4.x API and has not been run on a
 Hailo-8 yet. When the SDK, the device or the HEF is missing the adapter raises
@@ -62,6 +65,14 @@ def preprocess_mono(image: np.ndarray, model_w: int, model_h: int, channels: int
     return np.ascontiguousarray(tensor[None, ...]), info
 
 
+def _finite_tensor(output: Any, dtype: Any = None) -> np.ndarray:
+    """The output as an array. Every comparison with NaN is false, so NaN would read as "no hazard"."""
+    tensor = np.asarray(output, dtype=dtype)
+    if not np.isfinite(tensor).all():
+        raise ValueError("the Hailo model output holds nonfinite values")
+    return tensor
+
+
 def decode_nms_by_class(
     output: Sequence[np.ndarray],
     info: LetterboxInfo,
@@ -70,10 +81,10 @@ def decode_nms_by_class(
 ) -> list[HazardBox]:
     """Decode HailoRT NMS output for one image into boxes in frame pixels."""
     boxes: list[HazardBox] = []
-    for class_id, rows in enumerate(output):
+    per_class = [_finite_tensor(rows, np.float32).reshape(-1, 5) for rows in output]
+    for class_id, rows in enumerate(per_class):
         if hazard_classes is not None and class_id not in hazard_classes:
             continue
-        rows = np.asarray(rows, dtype=np.float32).reshape(-1, 5)
         for y_min, x_min, y_max, x_max, score in rows:
             if score < score_threshold:
                 continue
@@ -97,7 +108,7 @@ def decode_mask(
     threshold: float = 0.5,
 ) -> np.ndarray:
     """Decode a dense (H, W, C) segmentation output into a frame-sized hazard mask."""
-    tensor = np.asarray(output)
+    tensor = _finite_tensor(output)
     if tensor.ndim == 4:
         tensor = tensor[0]
     if tensor.ndim == 2:
