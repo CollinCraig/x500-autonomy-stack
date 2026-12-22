@@ -57,6 +57,7 @@ FRAME_GLOBAL_RELATIVE_ALT = 3
 FRAME_GLOBAL_INT = 5
 FRAME_GLOBAL_RELATIVE_ALT_INT = 6
 RELATIVE_FRAMES = frozenset({FRAME_GLOBAL_RELATIVE_ALT, FRAME_GLOBAL_RELATIVE_ALT_INT})
+ABSOLUTE_FRAMES = frozenset({FRAME_GLOBAL, FRAME_GLOBAL_INT})
 
 # MAV_MISSION_RESULT names.
 MISSION_RESULTS: dict[int, str] = {
@@ -78,6 +79,7 @@ MISSION_RESULTS: dict[int, str] = {
     15: "OPERATION_CANCELLED",
 }
 MISSION_ACCEPTED = 0
+MISSION_INVALID_SEQUENCE = 13
 MISSION_OPERATION_CANCELLED = 15
 
 COMMAND_IDS: dict[str, int] = {
@@ -103,6 +105,11 @@ LOCATION_COMMANDS = frozenset({"WAYPOINT", "LOITER_TURNS", "LOITER_TIME", "ROI"}
 
 MAX_MISSION_ITEMS = 500
 MAX_LOITER_RADIUS_M = 255.0
+# ArduCopter flies a LOITER_TURNS without a radius at CIRCLE_RADIUS_M (default 10 m).
+DEFAULT_CIRCLE_RADIUS_M = 10.0
+# ArduPilot stores turns in one byte and times in 16 bits: more is cut short, not refused.
+MAX_LOITER_TURNS = 255.0
+MAX_WAIT_S = 65535.0
 DEFAULT_ACCEPT_RADIUS_M = 1.0
 # Vertical speeds used for time estimates (the SITL and airframe WP_SPD_UP, WP_SPD_DN).
 CLIMB_SPEED_MS = 1.5
@@ -275,18 +282,23 @@ def item_to_wire(item: MissionItem, seq: int) -> WireItem:
     return WireItem(**base)  # RTL
 
 
-def item_from_wire(wire: WireItem) -> MissionItem:
-    """Decode a MISSION_ITEM_INT into the operator form."""
+def item_from_wire(wire: WireItem, home_alt_m: float | None = None) -> MissionItem:
+    """Decode a MISSION_ITEM_INT into the operator form.
+
+    Operator altitudes are heights above home. An altitude above sea level is
+    converted with home_alt_m. A frame that cannot be converted (terrain) keeps
+    the item as CMD_<id>, which validation refuses, so its number is never
+    taken for a height above home.
+    """
     name = COMMAND_NAMES.get(wire.command)
-    if name is None:
-        return MissionItem(command="CMD_%d" % wire.command, lat=wire.lat, lon=wire.lon, alt_m=wire.z, raw=wire)
-    if name in ALTITUDE_COMMANDS and wire.frame not in RELATIVE_FRAMES:
-        # z is above mean sea level or above terrain. Read as a height above
-        # home it would pass the altitude check with the wrong meaning, so the
-        # item is kept as it is and the validator refuses it.
-        label = "CMD_%d_FRAME_%d" % (wire.command, wire.frame)
-        return MissionItem(command=label, lat=wire.lat, lon=wire.lon, alt_m=wire.z, raw=wire)
     lat, lon, alt = wire.lat, wire.lon, wire.z
+    if name in ALTITUDE_COMMANDS or name == "ROI":
+        if wire.frame in ABSOLUTE_FRAMES and home_alt_m is not None:
+            alt -= home_alt_m
+        elif wire.frame not in RELATIVE_FRAMES:
+            name = None
+    if name is None:
+        return MissionItem(command="CMD_%d" % wire.command, lat=lat, lon=lon, alt_m=alt, raw=wire)
     if name == "TAKEOFF":
         return MissionItem(name, alt_m=alt)
     if name == "WAYPOINT":
@@ -320,7 +332,7 @@ def from_wire(wire: Sequence[WireItem]) -> tuple[HomePoint | None, list[MissionI
         return None, []
     first = wire[0]
     home = HomePoint(first.lat, first.lon, first.z)
-    return home, [item_from_wire(entry) for entry in wire[1:]]
+    return home, [item_from_wire(entry, home.alt_m) for entry in wire[1:]]
 
 
 def items_match(
@@ -427,7 +439,11 @@ def validate_mission(
     for seq, item in enumerate(items, start=1):
         label = "item %d (%s)" % (seq, item.command)
         if item.command not in COMMAND_IDS:
-            error(seq, "UNSUPPORTED_COMMAND", "%s: command is not supported by this planner" % label)
+            if item.raw is not None and item.raw.command in COMMAND_NAMES:
+                name = COMMAND_NAMES[item.raw.command]
+                error(seq, "UNSUPPORTED_FRAME", "item %d (%s): altitude frame %d is not a height above home" % (seq, name, item.raw.frame))
+            else:
+                error(seq, "UNSUPPORTED_COMMAND", "%s: command is not supported by this planner" % label)
             continue
         numbers = (item.lat, item.lon, item.alt_m, item.hold_s, item.radius_m, item.turns, item.time_s, item.speed_ms)
         if not _finite(*numbers):
@@ -439,7 +455,7 @@ def validate_mission(
                 error(seq, "INVALID_COORDINATE", "%s: latitude and longitude are not a valid position" % label)
             elif home is not None and (item.command in FLY_TO_COMMANDS or item.command == "LAND"):
                 dist = distance_from_home_m(item.lat, item.lon, home)
-                reach = dist + (item.radius_m if item.command == "LOITER_TURNS" else 0.0)
+                reach = dist + ((item.radius_m or DEFAULT_CIRCLE_RADIUS_M) if item.command == "LOITER_TURNS" else 0.0)
                 if reach > fence_limit_m(cfg):
                     error(
                         seq,
@@ -466,15 +482,15 @@ def validate_mission(
                     alt_m=round(item.alt_m, 2),
                     limit_m=cfg.alt_floor_m,
                 )
-        if item.command == "WAYPOINT" and item.hold_s < 0.0:
-            error(seq, "INVALID_PARAM", "%s: hold time cannot be negative" % label)
+        if item.command == "WAYPOINT" and not 0.0 <= item.hold_s <= MAX_WAIT_S:
+            error(seq, "INVALID_PARAM", "%s: hold time must be between 0 and %.0f s" % (label, MAX_WAIT_S))
         if item.command == "LOITER_TURNS":
-            if item.turns <= 0.0:
-                error(seq, "INVALID_PARAM", "%s: turns must be greater than zero" % label)
+            if not 0.0 < item.turns <= MAX_LOITER_TURNS:
+                error(seq, "INVALID_PARAM", "%s: turns must be greater than zero and at most %.0f" % (label, MAX_LOITER_TURNS))
             if item.radius_m < 0.0 or item.radius_m > MAX_LOITER_RADIUS_M:
                 error(seq, "INVALID_PARAM", "%s: radius must be between 0 and %.0f m" % (label, MAX_LOITER_RADIUS_M))
-        if item.command == "LOITER_TIME" and item.time_s <= 0.0:
-            error(seq, "INVALID_PARAM", "%s: loiter time must be greater than zero" % label)
+        if item.command == "LOITER_TIME" and not 0.0 < item.time_s <= MAX_WAIT_S:
+            error(seq, "INVALID_PARAM", "%s: loiter time must be greater than zero and at most %.0f s" % (label, MAX_WAIT_S))
         if item.command == "DO_CHANGE_SPEED":
             if item.speed_ms <= 0.0:
                 error(seq, "INVALID_PARAM", "%s: speed must be greater than zero" % label)
@@ -1202,6 +1218,10 @@ class MissionProtocol:
     def _upload_on_mission_ack(self, op: LinkOp, msg: Any, now: float) -> None:
         result = int(msg.type)
         count = len(op.args["items"])
+        if result == MISSION_INVALID_SEQUENCE and op.phase == "ITEMS":
+            # ArduPilot answers a repeated item this way and keeps the upload open.
+            # It asks again for the item it wants. If it does not, the retries run out.
+            return
         if result != MISSION_ACCEPTED:
             name = MISSION_RESULTS.get(result, "RESULT_%d" % result)
             self._fail(op, now, MissionProtocolError("REJECTED", "autopilot rejected the mission: %s" % name, {"result": name, "seq": op.seq}))

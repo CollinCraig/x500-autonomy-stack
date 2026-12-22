@@ -142,6 +142,32 @@ def test_unknown_commands_pass_through_unchanged():
         item_to_wire(MissionItem("FLY_SOMEWHERE"), 1)
 
 
+def test_absolute_altitudes_become_heights_above_home():
+    wire = [
+        home_wire_item(HOME),
+        WireItem(seq=1, frame=0, command=22, z=HOME.alt_m + 10.0),
+        WireItem(seq=2, frame=5, command=16, x=-353632000, y=1491652000, z=HOME.alt_m + 12.5),
+        WireItem(seq=3, frame=0, command=195, x=-353632000, y=1491652000, z=HOME.alt_m),
+        WireItem(seq=4, frame=0, command=20, z=0.0),
+    ]
+    _, items = from_wire(wire)
+    assert [item.command for item in items] == ["TAKEOFF", "WAYPOINT", "ROI", "RTL"]
+    assert [item.alt_m for item in items] == pytest.approx([10.0, 12.5, 0.0, 0.0])
+    assert validate_mission(items, HOME).ok
+    # A few metres above sea level is far below a home at 584 m, not a low hover.
+    _, low = from_wire([home_wire_item(HOME), WireItem(seq=1, frame=0, command=22, z=10.0)])
+    assert codes(validate_mission(low, HOME)) == [(1, "ALTITUDE_FLOOR")]
+
+
+@pytest.mark.parametrize("frame", [10, 11, 1, 2])
+def test_an_altitude_in_a_terrain_or_unknown_frame_is_refused_not_reinterpreted(frame):
+    wire = WireItem(seq=1, frame=frame, command=16, x=-353632000, y=1491652000, z=10.0)
+    _, items = from_wire([home_wire_item(HOME), wire])
+    assert items[0].command == "CMD_16" and items[0].raw == wire
+    result = validate_mission(items, HOME)
+    assert codes(result) == [(1, "UNSUPPORTED_FRAME")] and "altitude frame %d" % frame in result.errors[0]["message"]
+
+
 def test_full_wire_mission_has_home_at_sequence_zero():
     wire = to_wire(ALL_COMMANDS, HOME)
     assert [entry.seq for entry in wire] == list(range(len(ALL_COMMANDS) + 1))
@@ -258,6 +284,9 @@ def test_geofence_counts_the_loiter_radius_and_land_points_but_not_roi():
     assert codes(validate_mission([MissionItem("TAKEOFF", alt_m=10.0), circle, MissionItem("RTL")], HOME)) == [(2, "GEOFENCE")]
     tight = replace(circle, radius_m=7.5)
     assert validate_mission([MissionItem("TAKEOFF", alt_m=10.0), tight, MissionItem("RTL")], HOME).ok
+    # Radius 0 is not a point: the autopilot flies its default 10 m circle.
+    default = replace(circle, radius_m=0.0)
+    assert codes(validate_mission([MissionItem("TAKEOFF", alt_m=10.0), default, MissionItem("RTL")], HOME)) == [(2, "GEOFENCE")]
     far = at(80.0, 0.0)
     land_far = MissionItem("LAND", lat=far[0], lon=far[1])
     assert codes(validate_mission([MissionItem("TAKEOFF", alt_m=10.0), land_far], HOME)) == [(2, "GEOFENCE")]

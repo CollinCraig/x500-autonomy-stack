@@ -523,6 +523,21 @@ def test_set_current_beyond_the_mission_is_rejected_by_the_vehicle(rig):
     assert rig.server.current == 0
 
 
+def test_upload_survives_an_invalid_sequence_answer_to_a_repeated_item(rig):
+    """ArduPilot answers a repeated item with INVALID_SEQUENCE and keeps the upload open."""
+    sent = []
+
+    def answer(msg):
+        if msg.get_type() == "MISSION_ITEM_INT" and msg.seq == 3 and not sent:
+            sent.append(msg.seq)
+            rig.vehicle_mav.mission_ack_send(GCS[0], GCS[1], m.MAV_MISSION_INVALID_SEQUENCE, 0)
+
+    rig.on_vehicle_rx = answer
+    wire = to_wire(sample_items(), HOME)
+    assert rig.proto.upload(wire) == {"count": len(wire)}
+    assert sent == [3] and len(rig.server.items) == len(wire)
+
+
 def test_set_current_rejects_a_negative_sequence_locally(rig):
     with pytest.raises(MissionProtocolError) as caught:
         rig.proto.set_current(-1)
