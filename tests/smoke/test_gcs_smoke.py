@@ -297,7 +297,9 @@ def test_websocket_state_carries_the_ground_station_sections(server):
             await ws.send(json.dumps({"id": "far", "cmd": "goto", "params": {"lat": lat + 0.01, "lon": lon}}))
             await ws.send(json.dumps({"id": "near", "cmd": "goto", "params": {"lat": lat, "lon": lon, "alt_m": 7.0}}))
             deadline = time.time() + 15.0
-            while time.time() < deadline and (len(states) < 15 or len(acks) < 2 or pong is None):
+            while time.time() < deadline and (
+                len(states) < 15 or len(acks) < 2 or pong is None or not any(data["goto"] for data in states)
+            ):
                 message = json.loads(await asyncio.wait_for(ws.recv(), timeout=5.0))
                 if message["type"] == "state":
                     states.append(message["data"])
@@ -323,7 +325,9 @@ def test_websocket_state_carries_the_ground_station_sections(server):
     assert len(last["preflight"]["items"]) == 7
     assert last["mission"]["known"] is True and last["mission"]["mission_count"] == len(server["memo"]["items"])
     assert last["params"]["complete"] is True
-    assert last["goto"] is not None and last["autonomy"]["controller"] == "goto"
+    # The GoTo takes about 3 s. On a busy host it can be over before the last snapshot.
+    flying = [data for data in states if data["goto"] is not None]
+    assert flying and all(data["autonomy"]["controller"] == "goto" for data in flying)
     for field in ("roll_deg", "heading_deg", "groundspeed_ms", "climb_rate_ms", "alt_msl_m", "gps_sats", "gps_hdop"):
         assert field in last["vehicle"], field
     assert command(server["base"], "hold")["ok"] is True
