@@ -147,6 +147,10 @@ COMMAND_ACK_WAIT_S = 2.0
 # hold waits before it trusts a GUIDED report (one heartbeat period and a margin).
 MISSION_ABORT_SETTLE_S = 1.5
 LEGACY_READBACK_TOLERANCE_DEG = 2e-5
+# Disarm: the most a landed vehicle may show in height, ground speed and vertical speed.
+LANDED_MAX_HEIGHT_M = 0.5
+LANDED_MAX_SPEED_MS = 0.5
+LANDED_MAX_VERTICAL_MS = 0.3
 SNAPSHOT_TRAIL_POINTS = 300
 SNAPSHOT_MISSION_ITEMS = 150
 SNAPSHOT_LOG_LINES = 80
@@ -230,6 +234,9 @@ class Orchestrator:
         self._hold_wait_guided = False
         self._hold_wait_min_t = -1e9
         self._guided_request_t = -1e9
+        # When the safety envelope stopped a mission: GUIDED must then be
+        # confirmed, or RTL or LAND follows. None for an operator abort.
+        self._hold_wait_safety_t: float | None = None
         # Stepped tests and scripts set this to advance the simulated vehicle
         # while a blocking link operation waits (see wait_event).
         self.idle_pump: Callable[[], None] | None = None
@@ -410,8 +417,9 @@ class Orchestrator:
             state.age_sensors(now, self.config.safety.sensor_timeout_s)
             self._guarded("height", now, self._update_height, state, now)
             # Operator commands and the safety envelope run before perception,
-            # so a camera or detector fault cannot hold them up.
-            self._drain_commands(now)
+            # so a camera or detector fault cannot hold them up. The pilot
+            # comes before both: see _pilot_took_over.
+            self._drain_commands(now, refuse=self._pilot_took_over(state, now))
             self._guarded("takeoff", now, self._step_takeoff, now)
             self._guarded("mission", now, self._step_mission, now)
             self._guarded("hold_wait", now, self._step_hold_wait, now)
@@ -429,6 +437,22 @@ class Orchestrator:
             # So does the console snapshot: a display fault is not a control
             # fault and must not trip the loop failsafe.
             self._guarded("publish", now, self._publish, now)
+
+    def _pilot_took_over(self, state: VehicleState, now: float) -> bool:
+        """True on the tick in which the pilot's mode change arrived.
+
+        Judged before the queued commands run. A queued GUIDED would
+        otherwise count the pilot's mode as one the vehicle is just leaving,
+        and take the vehicle back.
+        """
+        if self.safety.yielded:
+            return False
+        verdict = self.safety.evaluate(state, now, engaged=self._engaged(), expected_modes=self._expected_modes())
+        if not verdict.yielded:
+            return False
+        self.last_verdict = verdict
+        self._apply_verdict(verdict, now)
+        return True
 
     def _record(self, state: VehicleState, now: float) -> None:
         reason = self.active.reason if self.active is not None else self.fault_reason
@@ -600,6 +624,7 @@ class Orchestrator:
         self._takeoff = None
         self._mission = None
         self._hold_wait_guided = False
+        self._hold_wait_safety_t = None
 
     def _apply_verdict(self, verdict: SafetyVerdict, now: float) -> None:
         state = self.state
@@ -636,7 +661,7 @@ class Orchestrator:
             if self.supervisor != "RTL" or self._operator_rtl_in_progress():
                 reasons = ",".join(verdict.reasons)
                 # Without a GPS position RTL cannot navigate. Land instead.
-                if state.ekf_source_set != 1 or not state.gps_ok:
+                if self._safety_fallback_mode(now) == "LAND":
                     self._request_safety_mode("LAND", now, reasons)
                     self._abort_active("RTL", now, reasons)
                     self.supervisor = "FAULT"
@@ -649,12 +674,36 @@ class Orchestrator:
                     self.fault_reason = reasons
                     self._event(now, "SAFETY_RTL", "safety envelope commanded RTL", {"reasons": verdict.reasons})
         elif action == SafetyAction.HOLD:
-            if self.active is not None and self.active.active:
-                self._abort_active("HOLD", now, ",".join(verdict.reasons))
-                self._enter_hold(now, ",".join(verdict.reasons))
-                self._event(now, "SAFETY_HOLD", "safety envelope commanded HOLD", {"reasons": verdict.reasons})
+            self._apply_hold_verdict(verdict, now)
         if self.supervisor == "RTL" and not state.armed and state.last_heartbeat_t >= 0:
             self.supervisor = "IDLE"
+
+    def _apply_hold_verdict(self, verdict: SafetyVerdict, now: float) -> None:
+        """Stop whatever the companion is flying, by the way out of its flight mode."""
+        reasons = ",".join(verdict.reasons)
+        active = self.active
+        flying = active is not None and active.active and active.commands_vehicle
+        if self.supervisor == "MISSION":
+            # AUTO flies on by itself: it stops only when the mode changes.
+            self._take_back_to_guided(now, reasons)
+            self._event(now, "SAFETY_HOLD", "safety envelope stopped the AUTO mission", {"reasons": verdict.reasons})
+        elif flying and "LAND" in active.expected_modes():
+            # The last metre belongs to LAND, which needs no position. A hold
+            # would take that mode for a pilot override: see the landing through.
+            self._request_safety_mode("LAND", now, reasons)
+            self._abort_active("FAULT", now, reasons)
+            self.supervisor = "FAULT"
+            self.fault_reason = reasons
+            self._event(now, "SAFETY_LAND", "safety envelope completes the landing", {"reasons": verdict.reasons})
+        elif flying:
+            self._abort_active("HOLD", now, reasons)
+            self._enter_hold(now, reasons)
+            self._event(now, "SAFETY_HOLD", "safety envelope commanded HOLD", {"reasons": verdict.reasons})
+        elif self._hold_wait_guided and self._hold_wait_safety_t is None:
+            # An operator abort that GUIDED has not confirmed yet: now it must follow.
+            self._hold_wait_safety_t = now
+            self._mode_grace = (self._mode_grace[0], now + MODE_CHANGE_GRACE_S)
+        # A GPS restore alone flies nothing: an RTL or a hold under it goes on.
 
     def _operator_rtl_in_progress(self) -> bool:
         """True while the RTL being flown or requested is the operator's.
@@ -972,16 +1021,18 @@ class Orchestrator:
             {"mode": request["mode"], "attempts": request["attempts"], "vehicle_mode": self.state.mode},
         )
 
-    def _safety_fallback_mode(self) -> str:
-        """RTL when it can navigate, else LAND."""
+    def _safety_fallback_mode(self, now: float) -> str:
+        """RTL when it can navigate (source set 1 and a fresh GPS fix), else LAND."""
         s = self.state
-        return "RTL" if s.ekf_source_set == 1 and s.gps_ok else "LAND"
+        return "RTL" if s.ekf_source_set == 1 and s.gps_usable(now) else "LAND"
 
     def _enter_hold(self, now: float, reason: str) -> None:
         s = self.state
         self.supervisor = "HOLD"
         self.fault_reason = reason
-        self._hold_target = (s.north, s.east, s.down, s.yaw)
+        # GUIDED holds by itself. A target from an old position would move the vehicle.
+        fresh = position_valid(s, now, self.config.safety.position_timeout_s)
+        self._hold_target = (s.north, s.east, s.down, s.yaw) if fresh else None
         self._hold_until = now + HOLD_SETPOINT_S
 
     # Control ------------------------------------------------------------
@@ -1214,7 +1265,9 @@ class Orchestrator:
         merged.update(outcome)
         return merged
 
-    def _drain_commands(self, now: float) -> None:
+    def _drain_commands(self, now: float, refuse: bool = False) -> None:
+        """Run the queued commands. refuse: the pilot has just taken over, and
+        the operator gave these before the console could show it."""
         while True:
             try:
                 name, params, done, result = self._commands.get_nowait()
@@ -1224,6 +1277,12 @@ class Orchestrator:
                 if "_withdrawn" in result:
                     continue
                 result["_taken"] = True
+            if refuse:
+                message = "YIELDED_TO_PILOT: the pilot has just selected %s, %s was not sent" % (self.state.mode, name)
+                result.update({"ok": False, "code": "YIELDED_TO_PILOT", "message": message})
+                self._event(now, "COMMAND", "%s: %s" % (name, message), {"ok": False})
+                done.set()
+                continue
             try:
                 result.update(self._execute(name, now, params))
             except Exception as exc:  # keep the control loop alive
@@ -1381,7 +1440,7 @@ class Orchestrator:
             }
         return {"ok": True, "message": "holding position"}
 
-    def _take_back_to_guided(self, now: float) -> None:
+    def _take_back_to_guided(self, now: float, safety_reason: str = "") -> None:
         """The operator takes the vehicle out of a mode the companion put it in.
 
         That is AUTO (a mission), RTL, or the LAND of a touchdown. GUIDED is
@@ -1389,23 +1448,31 @@ class Orchestrator:
         While the start of that mode is not confirmed the vehicle may still
         report GUIDED and switch a moment later, so the abort is the same in
         both cases and the hold waits for the start to settle.
+
+        With safety_reason the safety envelope stops a mission the same way.
+        The vehicle must then follow: _step_hold_wait falls back to RTL or
+        LAND when GUIDED is refused or not reported.
         """
         s = self.state
         mission = self.supervisor == "MISSION"
         leaving = {s.mode} | ({"AUTO"} if mission else {"RTL"} if self.supervisor == "RTL" else set())
         confirmed = bool((self._mission or {}).get("started")) if mission else s.mode != "GUIDED"
         self._clear_safety_mode()
-        self._abort_active("HOLD", now, "operator ABORT")
+        self._abort_active("HOLD", now, safety_reason or "operator ABORT")
         self.supervisor = "HOLD"
-        self.fault_reason = "operator ABORT of the AUTO mission" if mission else "operator selected GUIDED"
+        self.fault_reason = safety_reason or (
+            "operator ABORT of the AUTO mission" if mission else "operator selected GUIDED"
+        )
         self._hold_wait_guided = True
+        self._hold_wait_safety_t = now if safety_reason else None
         self._hold_wait_min_t = now if confirmed else now + MISSION_ABORT_SETTLE_S
         self._hold_target = None
         self._guided_request_t = now
         self._mode_grace = (frozenset(leaving), now + MODE_CHANGE_GRACE_S)
         self.client.set_mode("GUIDED")
         if mission:
-            self._event(now, "MISSION_ABORT", "operator aborted the AUTO mission, GUIDED requested", {"mode": s.mode})
+            who = "safety envelope" if safety_reason else "operator"
+            self._event(now, "MISSION_ABORT", "%s aborted the AUTO mission, GUIDED requested" % who, {"mode": s.mode})
 
     def _step_hold_wait(self, now: float) -> None:
         """After such an abort: start the position hold once GUIDED is reported."""
@@ -1414,10 +1481,25 @@ class Orchestrator:
         if self.supervisor != "HOLD":
             self._hold_wait_guided = False
             return
+        stopped_t = self._hold_wait_safety_t
         if self.state.mode == "GUIDED":
             if now >= self._hold_wait_min_t:
                 self._hold_wait_guided = False
+                self._hold_wait_safety_t = None
                 self._enter_hold(now, self.fault_reason)
+        elif stopped_t is not None and (
+            self._mode_refused_since(stopped_t) or now - stopped_t >= SAFETY_RTL_CONFIRM_S
+        ):
+            reason = self.fault_reason
+            mode = self._safety_fallback_mode(now)
+            # The mode request goes out first. Nothing below can hold it up.
+            self._request_safety_mode(mode, now, reason)
+            self._abort_active("FAULT", now, reason)
+            self.supervisor = "RTL" if mode == "RTL" else "FAULT"
+            self.fault_reason = "%s (GUIDED not confirmed: %s)" % (reason, mode)
+            self._event(
+                now, "SAFETY_MODE_FALLBACK", "GUIDED not confirmed after a safety stop, %s requested" % mode, {"reason": reason}
+            )
         elif now - self._guided_request_t >= 1.0 and now < self._mode_grace[1]:
             self._guided_request_t = now
             self.client.set_mode("GUIDED")
@@ -1522,8 +1604,15 @@ class Orchestrator:
         if refused is not None:
             return refused
         # Below home height (a slope, a roof start) is airborne just as well.
-        if abs(s.alt_rel_home_m) > 0.5 or s.ground_speed_ms > 0.5:
+        moving = s.ground_speed_ms > LANDED_MAX_SPEED_MS or abs(s.vd) > LANDED_MAX_VERTICAL_MS
+        # The range counts even beyond the sensor's window, where range_valid is false.
+        high = s.range_recent(now) and s.range_m > LANDED_MAX_HEIGHT_M
+        if abs(s.alt_rel_home_m) > LANDED_MAX_HEIGHT_M or moving or high:
             return {"ok": False, "message": "vehicle is airborne, disarm is only allowed on the ground"}
+        # Nothing above proves a landing: the height drifts and the lidar may be
+        # silent. The autopilot's own landing detector has to say so.
+        if not s.reported_on_ground(now):
+            return {"ok": False, "message": "the autopilot does not report the vehicle as landed, disarm refused"}
         self._abort_active("IDLE", now, "operator disarm")
         self.client.arm(False)
         return {"ok": True, "message": "disarm requested"}
@@ -2379,7 +2468,7 @@ class Orchestrator:
                         and self.state.armed
                         and not self._safety_mode_in_force()
                     ):
-                        self._request_safety_mode(self._safety_fallback_mode(), now, reason)
+                        self._request_safety_mode(self._safety_fallback_mode(now), now, reason)
                 except Exception:
                     pass
             # A safety mode already pending is resent or falls back to LAND

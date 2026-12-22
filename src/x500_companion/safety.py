@@ -185,6 +185,8 @@ class SafetyEnvelope:
         self.battery_critical = False
         self._low_since: float | None = None
         self._critical_since: float | None = None
+        # Time of the last battery measurement the debounce has counted.
+        self._batt_seen_t: float | None = None
         self.clamp_count = 0
         self.nonfinite_setpoints = 0
 
@@ -295,24 +297,33 @@ class SafetyEnvelope:
         )
 
     def _update_battery(self, state: VehicleState, now: float) -> None:
+        """Debounce the battery on measurements, not on the time that passes.
+
+        Both debounces run on the time of the reports, so a single low sample
+        never latches however long the stream then stays silent.
+        """
         cfg = self.config
         voltage = state.batt_voltage
-        if state.batt_t < 0.0 or not _finite(voltage) or voltage < 1.0:
-            # No valid reading yet.
+        if not state.battery_fresh(now) or not _finite(voltage) or voltage < 1.0:
+            # No valid reading, or the stream has stopped: the debounce starts again.
             self._low_since = None
             self._critical_since = None
             return
+        measured = state.batt_t
+        if measured == self._batt_seen_t:
+            return  # the same report again
+        self._batt_seen_t = measured
         if voltage < cfg.batt_critical_v:
             if self._critical_since is None:
-                self._critical_since = now
-            if now - self._critical_since >= cfg.batt_critical_debounce_s:
+                self._critical_since = measured
+            if measured - self._critical_since >= cfg.batt_critical_debounce_s:
                 self.battery_critical = True
         else:
             self._critical_since = None
         if voltage < cfg.batt_low_v:
             if self._low_since is None:
-                self._low_since = now
-            if now - self._low_since >= cfg.batt_low_debounce_s:
+                self._low_since = measured
+            if measured - self._low_since >= cfg.batt_low_debounce_s:
                 self.battery_low = True
         else:
             self._low_since = None

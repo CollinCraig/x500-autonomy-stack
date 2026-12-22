@@ -114,6 +114,8 @@ def preflight_report(
     arm_v = profile.params.get("BATT_ARM_VOLT", safety.batt_low_v)
     if state.batt_t < 0.0 or state.batt_voltage < 1.0:
         items.append(_item("battery", "BATTERY PROFILE", "idle", "%s: no voltage yet" % profile.label))
+    elif not state.battery_fresh(now):
+        items.append(_item("battery", "BATTERY PROFILE", "bad", "no battery report for %.0f s" % (now - state.batt_t)))
     elif state.batt_voltage < safety.batt_low_v:
         items.append(_item("battery", "BATTERY PROFILE", "bad", batt_text + ", below the %.1f V low threshold" % safety.batt_low_v))
     elif not state.armed and state.batt_voltage < arm_v:

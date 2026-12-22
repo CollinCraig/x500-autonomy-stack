@@ -43,6 +43,7 @@ _DEFAULT_RATES_HZ = {
     mavlink2.MAVLINK_MSG_ID_GPS_RAW_INT: 4.0,
     mavlink2.MAVLINK_MSG_ID_SYS_STATUS: 2.0,
     mavlink2.MAVLINK_MSG_ID_BATTERY_STATUS: 2.0,
+    mavlink2.MAVLINK_MSG_ID_EXTENDED_SYS_STATE: 2.0,
     mavlink2.MAVLINK_MSG_ID_HOME_POSITION: 1.0,
     mavlink2.MAVLINK_MSG_ID_GPS_GLOBAL_ORIGIN: 1.0,
     mavlink2.MAVLINK_MSG_ID_SIM_STATE: 10.0,
@@ -669,6 +670,10 @@ class KinematicVehicleSim:
             base = m.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED | (m.MAV_MODE_FLAG_SAFETY_ARMED if self.armed else 0)
             status = m.MAV_STATE_ACTIVE if self.armed else m.MAV_STATE_STANDBY
             mav.heartbeat_send(m.MAV_TYPE_QUADROTOR, m.MAV_AUTOPILOT_ARDUPILOTMEGA, base, self.mode, status)
+        elif mid == m.MAVLINK_MSG_ID_EXTENDED_SYS_STATE:
+            landed = not self.armed or (self.down >= 0.0 and abs(self.vd) < 0.05)
+            state = m.MAV_LANDED_STATE_ON_GROUND if landed else m.MAV_LANDED_STATE_IN_AIR
+            mav.extended_sys_state_send(m.MAV_VTOL_STATE_UNDEFINED, state)
         elif mid == m.MAVLINK_MSG_ID_ATTITUDE:
             mav.attitude_send(boot_ms, self.roll, self.pitch, self.yaw, 0.0, 0.0, 0.0)
         elif mid == m.MAVLINK_MSG_ID_LOCAL_POSITION_NED:

@@ -7,6 +7,7 @@ no longer matched the vehicle.
 """
 
 import math
+import threading
 
 import pytest
 
@@ -15,6 +16,7 @@ from helpers import events_of, make_state, new_stack
 from x500_companion.linkops import LinkOpError
 from x500_companion.safety import SafetyAction, SafetyEnvelope, Setpoint
 from x500_companion.sim.loopback import mavlink2
+from x500_companion.telemetry import MAV_LANDED_STATE_ON_GROUND, TelemetryStore
 
 LOW_V = 14.2  # below the LiPo low threshold, above the critical one
 CRITICAL_V = 13.0
@@ -25,6 +27,14 @@ def stack(tmp_path):
     sim_stack = fast_stack(tmp_path / "session")
     yield sim_stack
     sim_stack.orch.recorder.close()
+
+
+def silence(stack, monkeypatch, *kinds):
+    """These messages stop arriving, whatever rates the companion asks for. Returns the undo."""
+    store = stack.client.telemetry
+    real = store.handle
+    monkeypatch.setattr(store, "handle", lambda msg, now: None if msg.get_type() in kinds else real(msg, now))
+    return lambda: monkeypatch.setattr(store, "handle", real)
 
 
 # Safety envelope ----------------------------------------------------------
@@ -167,9 +177,11 @@ class StalledLoop:
         return True
 
 
-def test_a_command_that_timed_out_never_runs_later(stack):
+def test_a_command_that_timed_out_never_runs_later(stack, monkeypatch):
     stack.airborne(0.0, 0.0, 8.0)
     orch = stack.orch
+    ran = []
+    monkeypatch.setattr(orch, "_cmd_safe_land", lambda now, **params: ran.append(now) or {"ok": True})
     orch._run_thread = StalledLoop()
     late = orch.submit("safe_land", timeout_s=0.02)
     stop = orch.submit("rtl", timeout_s=0.02)
@@ -177,7 +189,8 @@ def test_a_command_that_timed_out_never_runs_later(stack):
     assert not late["ok"] and "withdrawn" in late["message"]
     assert not stop["ok"] and "stays queued" in stop["message"]
     stack.run(1.0)
-    assert orch.active is None and stack.sim.mode_name == "RTL"
+    assert ran == [], "the withdrawn landing ran"
+    assert stack.sim.mode_name == "RTL"
 
 
 def test_a_profile_change_clears_a_latch_set_by_the_old_thresholds(stack):
@@ -268,3 +281,183 @@ def test_flow_navigation_is_degraded_when_the_sensors_stop_reporting(stack):
     stack.run(2.0)
     reasons = orch.gps_denied.degraded_reasons(orch._context(stack.t, 0.1, None))
     assert {"FLOW_QUALITY_LOW", "RANGE_OUT_OF_ENVELOPE"} <= set(reasons)
+
+
+# Pilot authority ----------------------------------------------------------
+
+
+@pytest.mark.parametrize("name, params", [("set_mode", {"mode": "GUIDED"}), ("rtl", {}), ("hold", {})])
+def test_the_pilot_wins_over_a_command_queued_for_the_same_tick(stack, name, params):
+    stack.airborne(0.0, 0.0, 8.0)
+    lat, lon = latlon(stack, 30.0, 0.0)
+    assert stack.orch.command("goto", lat=lat, lon=lon, alt_m=8.0)["ok"]
+    stack.run(1.0)
+    stack.sim.set_mode_name("LOITER")
+    stack.sim._last_sent.pop(mavlink2.MAVLINK_MSG_ID_HEARTBEAT)  # reported in the next tick
+    result = {}
+    stack.orch._commands.put((name, params, threading.Event(), result))
+    stack.run(0.05)
+    assert stack.orch.safety.yielded and stack.orch.safety.yield_mode == "LOITER"
+    assert not result["ok"] and result["code"] == "YIELDED_TO_PILOT"
+    stack.run(3.0)
+    assert stack.sim.mode_name == "LOITER" and len(events_of(stack, "PILOT_OVERRIDE")) == 1
+
+
+# Disarm -------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "landed, reported",
+    [
+        (True, {"range_m": 8.0}),  # the lidar sees the ground 8 m below
+        (True, {"range_m": 13.0}),  # out of its window is high, not unknown
+        (True, {"range_t": -1.0, "vd": 1.0}),
+        (False, {"range_t": -1.0}),  # nothing says airborne, nothing says landed
+    ],
+)
+def test_disarm_needs_a_landing_report_that_nothing_contradicts(stack, landed, reported):
+    stack.airborne(0.0, 0.0, 8.0)
+    state = stack.orch.state
+    state.home_down = state.down  # the height above home has drifted to 0 m
+    state.landed_state, state.landed_t = MAV_LANDED_STATE_ON_GROUND if landed else 0, stack.t
+    for name, value in reported.items():
+        setattr(state, name, value)
+    assert state.alt_rel_home_m == 0.0 and state.ground_speed_ms < 0.1
+    assert not stack.orch.command("disarm")["ok"]
+    stack.run(0.5)
+    assert stack.sim.armed
+
+
+# HOLD verdicts under another flight mode ----------------------------------
+
+
+def test_a_ceiling_breach_stops_an_auto_mission(stack):
+    start_mission(stack)
+    stack.run(4.0)
+    stack.sim.down = -34.0
+    stack.run(1.0)
+    assert stack.sim.mode_name == "GUIDED" and stack.orch.supervisor == "HOLD"
+    assert events_of(stack, "SAFETY_HOLD") and events_of(stack, "MISSION_ABORT")
+    stack.run(6.0)  # and it comes back under the ceiling
+    assert stack.sim.altitude_m <= 30.5 and not events_of(stack, "PILOT_OVERRIDE")
+
+
+def test_a_lost_position_stops_a_mission_with_a_gps_restore_running(stack, monkeypatch):
+    start_mission(stack)
+    stack.run(4.0)
+    silence(stack, monkeypatch, "LOCAL_POSITION_NED", "GPS_RAW_INT")
+    assert stack.orch.command("gps_restore")["ok"]
+    stack.run(6.0)
+    assert stack.sim.mode_name == "GUIDED" and stack.orch.supervisor == "HOLD"
+    assert not events_of(stack, "PILOT_OVERRIDE") and not stack.orch.safety.yielded
+
+
+def test_a_lost_position_does_not_end_an_rtl_under_a_gps_restore(stack, monkeypatch):
+    stack.airborne(30.0, 0.0, 8.0)
+    assert stack.orch.command("rtl")["ok"]
+    stack.run(1.0)
+    silence(stack, monkeypatch, "LOCAL_POSITION_NED", "GPS_RAW_INT")
+    assert stack.orch.command("gps_restore")["ok"]
+    stack.run(6.0)
+    assert stack.sim.mode_name == "RTL" and stack.orch.supervisor == "RTL"
+    assert not events_of(stack, "PILOT_OVERRIDE")
+
+
+@pytest.mark.parametrize("gps, mode", [(True, "RTL"), (False, "LAND")])
+def test_a_mission_that_does_not_leave_auto_is_brought_down(stack, monkeypatch, gps, mode):
+    start_mission(stack, box_mission(stack, size_m=30.0))
+    stack.run(4.0)
+    send = stack.client.set_mode
+    monkeypatch.setattr(stack.client, "set_mode", lambda name: None if name == "GUIDED" else send(name))
+    silence(stack, monkeypatch, "LOCAL_POSITION_NED", *([] if gps else ["GPS_RAW_INT"]))
+    assert stack.run(8.0, until=lambda: stack.sim.mode_name == mode)
+    stack.run(3.0)
+    assert stack.sim.mode_name == mode and events_of(stack, "SAFETY_MODE_FALLBACK")
+    assert not events_of(stack, "PILOT_OVERRIDE")
+
+
+def test_a_position_lost_in_the_last_metre_leaves_the_landing_to_land(tmp_path, monkeypatch):
+    stack = new_stack(tmp_path)
+    stack.airborne(-14.0, 4.0, 6.0)
+    assert stack.orch.command("safe_land")["ok"]
+    assert stack.run(90.0, dt=0.1, until=lambda: stack.orch.slz.state == "TOUCHDOWN")
+    silence(stack, monkeypatch, "LOCAL_POSITION_NED")
+    stack.sim.down = -4.0  # high enough for the position to time out on the way down
+    assert stack.run(20.0, dt=0.1, until=lambda: not stack.sim.armed)
+    assert not events_of(stack, "PILOT_OVERRIDE") and events_of(stack, "SAFETY_LAND")
+    stack.orch.recorder.close()
+
+
+# Stale GPS ----------------------------------------------------------------
+
+
+def test_a_gps_restore_waits_for_reports_that_keep_coming(stack, monkeypatch):
+    stack.airborne(5.0, 0.0, 4.0)
+    assert stack.orch.command("gps_restore")["ok"]
+    stack.run(1.0)
+    resume = silence(stack, monkeypatch, "GPS_RAW_INT")
+    stack.run(8.0)
+    assert stack.orch.state.gps_ok, "the last fix still reads good"
+    assert not events_of(stack, "EKF_SOURCE_REQUEST")
+    resume()
+    assert stack.run(6.0, until=lambda: stack.orch.gps_denied.completed)
+    assert len(events_of(stack, "SRC1_ACTIVE")) == 1
+
+
+def test_a_gps_lost_after_the_switch_request_is_not_a_restored_gps(stack, monkeypatch):
+    stack.airborne(5.0, 0.0, 4.0)
+    monkeypatch.setattr(stack.client, "set_ekf_source_set", lambda source_set: None)  # no answer yet
+    assert stack.orch.command("gps_restore")["ok"]
+    assert stack.run(6.0, until=lambda: bool(events_of(stack, "EKF_SOURCE_REQUEST")))
+    silence(stack, monkeypatch, "GPS_RAW_INT")
+    stack.run(5.0)
+    stack.orch.state.ekf_source_set, stack.orch.state.ekf_source_confirmed = 1, True  # the late answer
+    stack.run(1.0)
+    assert not events_of(stack, "SRC1_ACTIVE") and events_of(stack, "GPS_RESTORE_WAIT")
+
+
+def test_a_low_battery_lands_when_the_gps_fix_is_old(stack, monkeypatch):
+    stack.airborne(20.0, 0.0, 8.0)
+    assert stack.orch.command("hold")["ok"]
+    silence(stack, monkeypatch, "GPS_RAW_INT")
+    stack.run(6.0)
+    stack.sim.battery_voltage_override = LOW_V
+    assert stack.run(10.0, until=lambda: stack.sim.mode_name in ("RTL", "LAND"))
+    assert stack.sim.mode_name == "LAND"
+
+
+# Battery reports ----------------------------------------------------------
+
+
+@pytest.mark.parametrize("sys_millivolts", [65535, 0, None])
+def test_battery_status_takes_over_when_sys_status_has_no_voltage(sys_millivolts):
+    """After one good reading SYS_STATUS reports no voltage, or stops (None)."""
+    store = TelemetryStore()
+
+    def sys_status(millivolts, now):
+        store.handle(mavlink2.MAVLink_sys_status_message(0, 0, 0, 0, millivolts, 1000, 50, 0, 0, 0, 0, 0, 0), now)
+
+    sys_status(16000, 0.0)
+    for tick in range(1, 23):
+        now = tick * 0.5
+        if sys_millivolts is not None:
+            sys_status(sys_millivolts, now)
+        cells = [13000] + [65535] * 9
+        store.handle(mavlink2.MAVLink_battery_status_message(0, 0, 1, 32767, cells, 1000, 100, -1, 50), now)
+    assert store.state.batt_voltage == pytest.approx(13.0) and store.state.batt_t == 11.0
+    sys_status(12900, 11.1)  # and SYS_STATUS wins again once it has a voltage
+    assert store.state.batt_voltage == pytest.approx(12.9)
+
+
+@pytest.mark.parametrize("last_age_s", [0.0, 60.0])
+def test_one_critical_sample_never_lands_the_vehicle(last_age_s):
+    env = SafetyEnvelope()
+    for tick in range(0, 200):
+        now = 100.0 + 0.05 * tick
+        env.evaluate(make_state(now, batt_voltage=CRITICAL_V, batt_t=100.0 - last_age_s), now, engaged=True)
+    assert not env.battery_critical and not env.battery_low
+    # Fresh reports of the same voltage do.
+    for tick in range(0, 4):
+        now = 120.0 + 0.5 * tick
+        verdict = env.evaluate(make_state(now, batt_voltage=CRITICAL_V), now, engaged=True)
+    assert verdict.action == SafetyAction.LAND

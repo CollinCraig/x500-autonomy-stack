@@ -150,7 +150,7 @@ def test_request_streams_covers_every_message_the_stack_reads(link):
     ids = {int(msg.param1) for msg in sent(conn) if msg.command == m.MAV_CMD_SET_MESSAGE_INTERVAL}
     for name in (
         "HEARTBEAT", "ATTITUDE", "LOCAL_POSITION_NED", "DISTANCE_SENSOR", "OPTICAL_FLOW", "EKF_STATUS_REPORT",
-        "GPS_RAW_INT", "SYS_STATUS", "BATTERY_STATUS", "HOME_POSITION", "SIM_STATE",
+        "GPS_RAW_INT", "SYS_STATUS", "BATTERY_STATUS", "HOME_POSITION", "SIM_STATE", "EXTENDED_SYS_STATE",
     ):
         assert getattr(m, "MAVLINK_MSG_ID_" + name) in ids
     assert STREAM_RATES_HZ[m.MAVLINK_MSG_ID_HEARTBEAT] >= 4.0

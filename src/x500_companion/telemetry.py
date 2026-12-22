@@ -62,6 +62,7 @@ MAV_AUTOPILOT_INVALID = 8
 MAV_SENSOR_ROTATION_PITCH_270 = 25
 MAV_CMD_SET_EKF_SOURCE_SET = 42007
 MAV_RESULT_ACCEPTED = 0
+MAV_LANDED_STATE_ON_GROUND = 1
 
 # MISSION_CURRENT.mission_state values (MISSION_STATE enum).
 MISSION_STATES: dict[int, str] = {
@@ -82,7 +83,7 @@ STATUSTEXT_MAX = 200
 # A rangefinder or optical flow report older than this is not a measurement of
 # where the vehicle is now. Both streams run at 10 Hz or more.
 SENSOR_TIMEOUT_S = 1.0
-# GPS and RC input are reported at 5 Hz and only shown, so they get longer.
+# Slower streams get longer: GPS and RC input at 5 Hz, battery and landed state at 2 Hz.
 REPORT_TIMEOUT_S = 3.0
 
 # Resting-voltage estimate decay used for sag tracking, in volts per second.
@@ -95,6 +96,9 @@ class VehicleState:
     connected: bool = False
     last_heartbeat_t: float = -1.0
     system_status: int = 0
+    # The autopilot's own landing detector (EXTENDED_SYS_STATE, MAV_LANDED_STATE).
+    landed_state: int = 0
+    landed_t: float = -1.0
     # Flight mode
     mode: str = "UNKNOWN"
     custom_mode: int = -1
@@ -256,13 +260,29 @@ class VehicleState:
 
     def range_fresh(self, now: float) -> bool:
         """True when the last rangefinder report is in its window and recent."""
-        return self.range_valid and now - self.range_t <= SENSOR_TIMEOUT_S
+        return self.range_valid and self.range_recent(now)
+
+    def range_recent(self, now: float) -> bool:
+        """True when the rangefinder reports, in its window or not."""
+        return self.range_t >= 0.0 and now - self.range_t <= SENSOR_TIMEOUT_S
 
     def flow_fresh(self, now: float) -> bool:
         return self.flow_t >= 0.0 and now - self.flow_t <= SENSOR_TIMEOUT_S
 
     def gps_fresh(self, now: float) -> bool:
         return self.gps_t >= 0.0 and now - self.gps_t <= REPORT_TIMEOUT_S
+
+    def gps_usable(self, now: float) -> bool:
+        """True when a recent GPS report shows a 3D fix. A silent GPS keeps its last fix."""
+        return self.gps_ok and self.gps_fresh(now)
+
+    def battery_fresh(self, now: float) -> bool:
+        return self.batt_t >= 0.0 and now - self.batt_t <= REPORT_TIMEOUT_S
+
+    def reported_on_ground(self, now: float) -> bool:
+        """True when a recent report of the autopilot's landing detector says landed."""
+        fresh = self.landed_t >= 0.0 and now - self.landed_t <= REPORT_TIMEOUT_S
+        return fresh and self.landed_state == MAV_LANDED_STATE_ON_GROUND
 
     def rc_fresh(self, now: float) -> bool:
         return self.rc_t >= 0.0 and self.rc_chancount > 0 and now - self.rc_t <= REPORT_TIMEOUT_S
@@ -522,8 +542,8 @@ class TelemetryStore:
         self.message_counts: dict[str, int] = {}
         self.nonfinite_dropped: dict[str, int] = {}
         self._last_batt_update_t: float | None = None
-        # True once SYS_STATUS has reported a voltage: it then wins over BATTERY_STATUS.
-        self._sys_status_voltage = False
+        # When SYS_STATUS last carried a voltage. It wins over BATTERY_STATUS while it does.
+        self._sys_voltage_t: float | None = None
 
     def _reject_nonfinite(self, msg: Any, *values: Any) -> bool:
         """True (and counted) when one of the values is not a finite number."""
@@ -559,6 +579,10 @@ class TelemetryStore:
         s.mode = COPTER_MODES.get(s.custom_mode, "MODE_%d" % s.custom_mode)
         s.armed = bool(msg.base_mode & MAV_MODE_FLAG_SAFETY_ARMED)
         s.system_status = int(msg.system_status)
+
+    def _on_extended_sys_state(self, msg: Any, now: float) -> None:
+        self.state.landed_state = int(msg.landed_state)
+        self.state.landed_t = now
 
     def _on_ekf_status_report(self, msg: Any, now: float) -> None:
         if self._reject_nonfinite(
@@ -717,9 +741,11 @@ class TelemetryStore:
 
     def _on_sys_status(self, msg: Any, now: float) -> None:
         self.state.batt_remaining_pct = int(msg.battery_remaining)
-        if msg.voltage_battery == 65535:
-            return  # UINT16_MAX: voltage not sent, not a 65.5 V pack
-        self._sys_status_voltage = True
+        if msg.voltage_battery in (0, 65535):
+            # No reading (UINT16_MAX is not a 65.5 V pack): BATTERY_STATUS takes over.
+            self._sys_voltage_t = None
+            return
+        self._sys_voltage_t = now
         voltage = msg.voltage_battery / 1000.0
         current = msg.current_battery / 100.0 if msg.current_battery >= 0 else 0.0
         self._update_battery(voltage, current, now)
@@ -730,7 +756,7 @@ class TelemetryStore:
             return  # another battery monitor, not the flight pack
         if msg.current_consumed >= 0:
             s.batt_consumed_mah = float(msg.current_consumed)
-        if not self._sys_status_voltage:
+        if self._sys_voltage_t is None or now - self._sys_voltage_t > REPORT_TIMEOUT_S:
             cells = [v for v in msg.voltages if v not in (0, 65535)]
             if cells:
                 current = msg.current_battery / 100.0 if msg.current_battery >= 0 else 0.0

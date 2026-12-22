@@ -19,7 +19,8 @@ manoeuvre with HOLD, as it does for the other vision manoeuvres, instead of
 descending blind on the drifting flow estimate. The flow return leg does not
 need the camera and carries on.
 
-RESTORE_GPS waits for a solid GPS fix and switches back to source set 1.
+RESTORE_GPS waits for a solid GPS fix and switches back to source set 1. Only
+fresh GPS reports count, from the first good fix to the acknowledged switch.
 
 In SITL test mode the supervisor also disables the simulated GPS, after the
 source switch has been acknowledged, so the EKF never sits on a dead source.
@@ -390,6 +391,12 @@ class GpsDeniedReturnController(Controller):
         if self.time_in_state(ctx.now) < ctx.dt * 1.5 and self.simulate_gps_kill:
             out.actions.append(Action("sim_gps", True))
             out.emit("GPS_RESTORE", "simulated GPS enabled")
+        if not s.gps_usable(ctx.now) or s.gps_sats < cfg.restore_min_sats:
+            if self._restore_switch_sent:
+                out.emit("GPS_RESTORE_WAIT", "GPS fix lost during the restore, waiting for a new one")
+            self._restore_fix_since = None
+            self._restore_switch_sent = False
+            return
         if self._restore_switch_sent:
             if s.ekf_source_set == 1 and s.ekf_source_confirmed:
                 out.emit("SRC1_ACTIVE", "EKF source set 1 restored", gps_fix_type=s.gps_fix_type, sats=s.gps_sats)
@@ -399,12 +406,10 @@ class GpsDeniedReturnController(Controller):
                 out.actions.append(Action("set_ekf_source", 1))
                 self._src_request_t = ctx.now
             return
-        if s.gps_ok and s.gps_sats >= cfg.restore_min_sats:
-            if self._restore_fix_since is None:
-                self._restore_fix_since = ctx.now
-            if ctx.now - self._restore_fix_since >= cfg.restore_fix_hold_s:
-                out.actions.append(Action("set_ekf_source", 1))
-                self._src_request_t = ctx.now
-                self._restore_switch_sent = True
-        else:
-            self._restore_fix_since = None
+        if self._restore_fix_since is None:
+            self._restore_fix_since = s.gps_t
+        # Measured between reports: one good report followed by silence proves nothing.
+        if s.gps_t - self._restore_fix_since >= cfg.restore_fix_hold_s:
+            out.actions.append(Action("set_ekf_source", 1))
+            self._src_request_t = ctx.now
+            self._restore_switch_sent = True
