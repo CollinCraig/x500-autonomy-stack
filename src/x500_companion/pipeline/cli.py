@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import signal
 import sys
 from typing import Any, Sequence
@@ -60,6 +61,9 @@ from .selftest import render_selftest, run_selftest
 from .sources import ReplayError, ReplayFrameSource, SyntheticFrameSource
 
 DEFAULT_GUARD_URI = "tcp:127.0.0.1:5770"
+MAX_FPS = 1000.0
+MAX_TIMEOUT_MS = 60_000.0
+MAX_DURATION_S = 86_400.0
 
 
 class UsageError(Exception):
@@ -82,7 +86,7 @@ def parse_budget(text: str) -> tuple[str, float]:
         limit = float(value)
     except ValueError:
         limit = -1.0
-    if not sep or stage not in STAGES or limit <= 0.0:
+    if not sep or stage not in STAGES or not 0.0 < limit < math.inf:
         raise argparse.ArgumentTypeError(
             "budget must look like STAGE=MILLISECONDS with STAGE one of %s" % ", ".join(STAGES)
         )
@@ -151,10 +155,11 @@ def resolve(args: argparse.Namespace) -> tuple[str, str, str]:
         raise UsageError("--detector hailo needs --hef PATH (bench mode uses the Hailo-8 unless --detector says otherwise)")
     if args.frames is not None and args.frames <= 0:
         raise UsageError("--frames must be positive")
-    if args.fps <= 0.0 or args.height_m <= 0.0 or args.ack_timeout_ms <= 0.0:
-        raise UsageError("--fps, --height-m and --ack-timeout-ms must be positive")
-    if args.duration is not None and args.duration <= 0.0:
-        raise UsageError("--duration must be positive")
+    # The comparisons are written so that NaN fails them too.
+    if not (0.0 < args.fps <= MAX_FPS and 0.0 < args.height_m < math.inf and 0.0 < args.ack_timeout_ms <= MAX_TIMEOUT_MS):
+        raise UsageError("--fps, --height-m and --ack-timeout-ms must be positive and in a usable range")
+    if args.duration is not None and not 0.0 < args.duration <= MAX_DURATION_S:
+        raise UsageError("--duration must be positive and at most %.0f s" % MAX_DURATION_S)
     if not offline:
         try:
             parse_guard_uri(args.guard)
@@ -279,13 +284,20 @@ def execute(args: argparse.Namespace) -> dict[str, Any]:
                 pass
 
 
-def emit(document: dict[str, Any], text: str, args: argparse.Namespace) -> None:
+def emit(document: dict[str, Any], text: str, args: argparse.Namespace) -> int:
+    """Print the report and write --out. Returns the exit status of the command."""
     encoded = json.dumps(document, indent=2)
-    if args.out:
-        with open(args.out, "w", encoding="ascii") as handle:
-            handle.write(encoded + "\n")
+    # Print first: a bench run must not be lost to a bad --out path.
     print(encoded if args.json else text)
     sys.stdout.flush()
+    if args.out:
+        try:
+            with open(args.out, "w", encoding="ascii") as handle:
+                handle.write(encoded + "\n")
+        except OSError as exc:
+            print("x500-latency: cannot write --out %s: %s" % (args.out, exc.strerror or exc), file=sys.stderr)
+            return EXIT_USAGE
+    return int(document["exit_code"])
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -293,21 +305,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.command == "selftest":
         document = run_selftest()
-        emit(document, render_selftest(document), args)
-        return int(document["exit_code"])
+        return emit(document, render_selftest(document), args)
     if args.mode is None:
         parser.error("--mode offline or --mode bench is required (or use the selftest command)")
     try:
         report = execute(args)
     except UsageError as exc:
         if args.json:
-            emit(error_report(args.mode, EXIT_USAGE, str(exc)), "", args)
-            return EXIT_USAGE
+            return emit(error_report(args.mode, EXIT_USAGE, str(exc)), "", args)
         parser.error(str(exc))
     except StageUnavailable as exc:
         report = error_report(args.mode, exc.code, str(exc))
-    emit(report, render_text(report, args.histograms), args)
-    return int(report["exit_code"])
+    return emit(report, render_text(report, args.histograms), args)
 
 
 if __name__ == "__main__":

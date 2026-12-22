@@ -83,6 +83,14 @@ def test_out_file_matches_stdout(capsys, tmp_path):
     assert json.loads(target.read_text(encoding="ascii")) == report
 
 
+def test_an_unwritable_out_file_keeps_the_report_on_stdout(capsys, tmp_path):
+    target = tmp_path / "missing" / "report.json"
+    assert main(["--mode", "offline", "--frames", "10", "--json", "--out", str(target)]) == 2
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)["frames"]["processed"] == 10
+    assert "cannot write --out" in captured.err
+
+
 def test_replay_run_uses_the_whole_recording(capsys, tmp_path):
     generator = SyntheticFrameSource(VirtualClock(), seed=1)
     frames = np.stack([generator.render(i) for i in range(45)])
@@ -134,6 +142,11 @@ def test_offline_wall_clock_with_the_opencv_detector(capsys):
         (["--mode", "offline", "--frames", "0"], "--frames must be positive"),
         (["--mode", "offline", "--fps", "0"], "must be positive"),
         (["--mode", "offline", "--duration", "-1"], "--duration must be positive"),
+        (["--mode", "offline", "--fps", "nan"], "must be positive"),
+        (["--mode", "offline", "--fps", "1e300"], "usable range"),
+        (["--mode", "offline", "--height-m", "inf"], "must be positive"),
+        (["--mode", "offline", "--ack-timeout-ms", "nan"], "must be positive"),
+        (["--mode", "offline", "--duration", "nan"], "--duration must be positive"),
         (["--mode", "bench", "--detector", "mock", "--guard", "serial:/dev/ttyAMA0"], "guard link must look like"),
         (["--mode", "offline", "--replay", "does-not-exist.npz"], "recording not found"),
         (["--mode", "offline", "--detections", "does-not-exist.json"], "could not read detections"),
@@ -161,7 +174,7 @@ def test_argparse_errors_exit_2(capsys, argv):
 def test_budget_parsing():
     assert parse_budget("total=50") == ("total", 50.0)
     assert parse_budget("t_mavguard_rtt=2.5") == ("mavguard_rtt", 2.5)
-    for bad in ("total", "total=", "total=0", "total=-3", "nope=5"):
+    for bad in ("total", "total=", "total=0", "total=-3", "nope=5", "total=nan", "total=inf"):
         with pytest.raises(Exception):
             parse_budget(bad)
 
