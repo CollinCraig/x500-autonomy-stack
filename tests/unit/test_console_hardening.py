@@ -22,25 +22,30 @@ def stack(tmp_path):
     sim_stack.orch.recorder.close()
 
 
-def answers_within(socket, count, timeout_s=10.0):
-    """The next count messages other than state. Fails, never hangs, when one does not come."""
-    answers = []
+def messages_within(socket, count, wanted=lambda text: True, timeout_s=10.0):
+    """The next count wanted messages, as text. Fails, never hangs, when one does not come."""
+    messages = []
 
     def receive():
-        while len(answers) < count:
-            message = json.loads(socket.receive_text())
-            if message["type"] != "state":
-                answers.append(message)
+        while len(messages) < count:
+            text = socket.receive_text()
+            if wanted(text):
+                messages.append(text)
 
     pool = ThreadPoolExecutor(1)
     try:
         pool.submit(receive).result(timeout_s)
     except FutureTimeout:
         socket.close()  # ends the pending receive, and with it the thread
-        pytest.fail("only %d of %d answers within %.0f s" % (len(answers), count, timeout_s))
+        pytest.fail("only %d of %d messages within %.0f s" % (len(messages), count, timeout_s))
     finally:
         pool.shutdown(wait=False)
-    return answers
+    return messages
+
+
+def answers_within(socket, count):
+    """The next count messages other than state."""
+    return [json.loads(text) for text in messages_within(socket, count, lambda text: json.loads(text)["type"] != "state")]
 
 
 def test_an_integer_beyond_the_float_range_is_refused_with_a_message(stack):
@@ -70,7 +75,8 @@ def test_a_nan_in_the_telemetry_does_not_blank_the_console(stack):
         response = client.get("/api/state")
         assert response.status_code == 200 and strict(response.text)["vehicle"]["mode"] == "GUIDED"
         with client.websocket_connect("/ws") as socket:
-            assert strict(socket.receive_text())["data"]["vehicle"]["mode"] == "GUIDED"
+            first = messages_within(socket, 1)[0]
+            assert strict(first)["data"]["vehicle"]["mode"] == "GUIDED"
 
 
 @pytest.mark.parametrize("foreign", ['prefs={"a":[1,2]}', "bad[name]=1", "novalue"])

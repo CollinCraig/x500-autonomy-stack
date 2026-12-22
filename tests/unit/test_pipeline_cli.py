@@ -1,5 +1,6 @@
 """x500-latency command line: offline runs, selftest, exit codes, JSON."""
 
+import argparse
 import json
 import os
 import subprocess
@@ -176,7 +177,7 @@ def test_budget_parsing():
     assert parse_budget("total=50") == ("total", 50.0)
     assert parse_budget("t_mavguard_rtt=2.5") == ("mavguard_rtt", 2.5)
     for bad in ("total", "total=", "total=0", "total=-3", "nope=5", "total=nan", "total=inf"):
-        with pytest.raises(Exception):
+        with pytest.raises(argparse.ArgumentTypeError, match="STAGE=MILLISECONDS"):
             parse_budget(bad)
 
 

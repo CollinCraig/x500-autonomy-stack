@@ -508,28 +508,58 @@ def test_two_missions_that_are_not_numbers_do_not_match():
     assert items_match(broken, broken) == ["item 1: a field is not a finite number"]
 
 
+class WatchedLock:
+    """Wraps a lock and calls on_wait before a caller blocks on it."""
+
+    def __init__(self, lock, on_wait):
+        self._lock, self._on_wait = lock, on_wait
+        self.release, self.locked = lock.release, lock.locked
+
+    def acquire(self, timeout=-1):
+        if self._lock.acquire(blocking=False):
+            return True
+        self._on_wait()
+        return self._lock.acquire(timeout=timeout)
+
+
 def test_a_slow_download_cannot_overwrite_a_newer_upload(stack, monkeypatch):
     orch = stack.orch
     ground_ready(stack)
     assert orch.mission_upload(box_mission(stack, alt_m=8.0))["ok"]
-    read, resume = threading.Event(), threading.Event()
+    # The deadlines only bound a failure. The upload settles when it waits for the download or is done.
+    read, resume, settled = threading.Event(), threading.Event(), threading.Event()
+    outcome = []
     transfer = orch.mission.download
 
     def paused_after_the_transfer():
         wire = transfer()
         if not read.is_set():
             read.set()
-            assert resume.wait(20.0)
+            assert resume.wait(60.0)
         return wire
 
+    def settle(how):
+        outcome.append(how)
+        settled.set()
+
+    def upload_newer():
+        try:
+            orch.mission_upload(box_mission(stack, alt_m=22.0))
+        finally:
+            settle("done")
+
+    gate = orch._mission_gate
+    monkeypatch.setattr(gate, "_lock", WatchedLock(gate._lock, lambda: settle("waiting")))
     monkeypatch.setattr(orch.mission, "download", paused_after_the_transfer)
     download = threading.Thread(target=orch.mission_download, daemon=True)
-    upload = threading.Thread(target=orch.mission_upload, args=(box_mission(stack, alt_m=22.0),), daemon=True)
+    upload = threading.Thread(target=upload_newer, daemon=True)
     download.start()
-    assert read.wait(20.0)
-    upload.start()
-    upload.join(2.0)  # an upload that does not wait for the download is done by now
-    resume.set()
+    try:
+        assert read.wait(20.0)
+        upload.start()
+        assert settled.wait(20.0) and outcome[0] == "waiting", "the upload did not wait for the download"
+    finally:
+        resume.set()
     download.join(20.0)
     upload.join(20.0)
     assert not download.is_alive() and not upload.is_alive()
@@ -569,10 +599,10 @@ def test_a_loiter_without_a_radius_is_estimated_on_the_circle_it_flies(stack):
     assert metrics == mission_metrics([given], home)
     assert metrics["horizontal_distance_m"] > 6000.0 and metrics["max_distance_from_home_m"] == pytest.approx(22.0, abs=0.1)
     assert not any(pack["within_endurance"] for pack in metrics["batteries"].values())
-    # The fence counts the same circle.
+    # The fence measures the same circle (test_mission_planning.py covers when it refuses one).
     far = latlon(stack, 40.0, 0.0)
-    errors = validate_mission([replace(default, lat=far[0], lon=far[1])], home).errors
-    assert [(error["code"], error["distance_m"]) for error in errors] == [("GEOFENCE", pytest.approx(50.0, abs=0.1))]
+    (error,) = validate_mission([replace(default, lat=far[0], lon=far[1])], home).errors
+    assert error["distance_m"] == pytest.approx(50.0, abs=0.1)
 
 
 def test_the_bench_vehicle_flies_a_loiter_without_a_radius(stack):
