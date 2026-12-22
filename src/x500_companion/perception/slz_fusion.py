@@ -246,7 +246,7 @@ class SLZFusionEngine:
         solution is not valid then, and the tracked hazards stay as they are.
         """
         variance = self.flatness.variance_m2
-        flat_ok = self.flatness.measured(now) and variance <= self.slz.range_variance_limit_m2
+        flat_ok = self.flat_now(state, now)
         if not state.attitude_fresh(now):
             self.last = SLZSolution(
                 timestamp=now,

@@ -207,6 +207,30 @@ def test_a_pad_is_not_verified_without_range_reports(stack, monkeypatch):
     assert not events_of(stack, "SLZ_VERIFIED") and "DESCEND" not in state_sequence(stack)
 
 
+@pytest.mark.parametrize("comes_back", [False, True])
+def test_a_pad_is_not_verified_on_range_reports_from_before_a_silence(stack, monkeypatch, comes_back):
+    """The rangefinder stops 0.4 s into the verification: the clear frames seen until then are history."""
+    stack.airborne(-14.0, 4.0, 6.0)
+    stack.run(2.0)
+    orch = stack.orch
+    assert orch.command("safe_land")["ok"]
+    assert stack.run(30.0, until=lambda: orch.slz.pad is not None and orch.slz.state == "EVAL_SLZ")
+    stack.run(0.4)
+    store = stack.client.telemetry
+    real = store.handle
+    silence(stack, monkeypatch, "DISTANCE_SENSOR")
+    stack.run(4.0)
+    assert orch.slz._verify_clear / orch.slz._verify_frames > 0.0
+    assert not events_of(stack, "SLZ_VERIFIED") and orch.slz.state == "EVAL_SLZ"
+    if comes_back:
+        monkeypatch.setattr(store, "handle", real)
+        assert stack.run(8.0, until=lambda: bool(events_of(stack, "SLZ_VERIFIED")))
+        assert orch.fusion.flat_now(orch.state, stack.t)
+    else:
+        assert stack.run(10.0, until=lambda: orch.supervisor == "HOLD")
+        assert events_of(stack, "SLZ_FAILED") and not events_of(stack, "SLZ_VERIFIED")
+
+
 def test_the_console_does_not_show_unmeasured_ground_as_flat(stack, monkeypatch):
     stack.airborne(0.0, 0.0, 4.0)
     stack.run(2.0)
