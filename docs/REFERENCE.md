@@ -91,10 +91,10 @@ time. While a transfer is in progress the loop runs faster than 20 Hz.
 
 A mission flies in the autopilot's AUTO mode, not on companion setpoints. The
 companion uploads it, reads it back, starts it and then supervises it: it
-follows `MISSION_CURRENT`, records the items, and HOLD takes the vehicle back
-to GUIDED and stops it. A flight mode the companion did not ask for during a
-mission is a pilot override, as in any other manoeuvre. AUTO that somebody
-else started is not supervised.
+follows `MISSION_CURRENT`, records the items, and HOLD (or GUIDED selected on
+the console) takes the vehicle back to GUIDED and stops it. A flight mode the
+companion did not ask for during a mission is a pilot override, as in any other
+manoeuvre. AUTO that somebody else started is not supervised.
 
 Safety envelope rules, in priority order:
 
@@ -129,8 +129,10 @@ Limits are applied in two layers:
   vehicle does not fly there.
 - **Clamped.** Every controller setpoint is clamped into the same 48 m
   radius and 0.8 to 30 m band, and to the speed, climb and descent limits,
-  as a second layer behind the controllers. A velocity setpoint loses any
-  component that would push the vehicle out of the envelope.
+  as a second layer behind the controllers. A velocity, alone or as the
+  feed-forward of a position target, loses any component that would push the
+  vehicle out of the envelope. A global target is replaced by a stop while
+  home is not known, because it cannot be checked.
 
 The autopilot's own fence and failsafes stay enabled underneath.
 
@@ -217,25 +219,30 @@ drew them: [`docs/console-hazard-abort.png`](console-hazard-abort.png).
 - **Survey grid:** lawnmower transects over a polygon tapped on the map or
   over a default test box around home, with spacing, direction and height.
 - **Validation** on every change: each change is checked against the applicable
-  geofence, altitude and mission structure rules. The bottom bar shows the item
+  geofence, altitude and mission structure rules. A LOITER_TURNS without a
+  radius counts as the autopilot's default 10 m circle. The bottom bar shows the item
   count, the path length, and a flight time and battery use estimate for each
   battery profile.
 - **Upload** validates again on the server, writes the mission to the
   autopilot and reads it back. A mission that does not validate is never
-  sent. **Download** reads the vehicle's mission into the editor.
+  sent. **Download** reads the vehicle's mission into the editor. Altitudes
+  above sea level are converted to heights above home. An altitude in another
+  frame (terrain) is shown as `CMD_<id>` and does not validate.
 - **Import and export** of QGC WPL 110 files.
 - **Start mission** is a slide. Switching to AUTO executes whatever mission is
   currently onboard the autopilot. Before commanding AUTO, the server checks
-  the mission the console last uploaded or downloaded as cached on the Pi: it
-  refuses when there is no cached mission, when that cached mission does not
-  validate, when the vehicle has since reported a different item count, or
-  when the vehicle is on the ground and the first item is not TAKEOFF. The
-  console also blocks Start when its editor comparison detects unsaved
-  differences against that cached mission; note that the comparison checks
-  command, coordinates and altitude on the loaded snapshot rather than loiter
-  radius, turns, speed, timing or truncated snapshots. The server does not
-  require the upload readback to have matched: the status line shows VERIFIED
-  or NOT VERIFIED, and checking it is the operator's job.
+  the mission the console last uploaded or downloaded as cached on the Pi. A
+  transfer that starts to change the vehicle's mission empties that cache
+  until it succeeds, and a readback that differs is cached as the vehicle
+  returned it. Start is refused when there is no cached mission, when that
+  cached mission does not validate, when the vehicle has since reported a
+  different item count, or when the vehicle is on the ground and the first item
+  is not TAKEOFF. The console also blocks Start when its editor comparison
+  detects unsaved differences against that cached mission; note that the
+  comparison checks command, coordinates and altitude on the loaded snapshot
+  rather than loiter radius, turns, speed, timing or truncated snapshots. The
+  server does not require the upload readback to have matched: the status line
+  shows VERIFIED or NOT VERIFIED, and checking it is the operator's job.
 
 ### SYSTEM
 
@@ -575,12 +582,13 @@ pip install -e ".[dev]"
 x500-console --demo-sim --demo-log
 ```
 
-Open the URL it prints (`http://localhost:8080/?token=...`) in a browser. The built-in bench vehicle takes
-off and every console control works against it: it answers the mission and
-parameter protocols, flies an uploaded mission in AUTO and accepts GoTo
-targets. `--demo-log` writes one synthetic flight session so the LOGS tab has
-something to show. The bench vehicle is a kinematic model for previewing the
-console and for fast unit tests. It is not a flight dynamics model.
+Open the URL it prints (`http://localhost:8080/?token=...`) in a browser. The
+built-in bench vehicle takes off and every console control works against it: it
+answers the mission and parameter protocols, flies an uploaded mission in AUTO
+and accepts GoTo targets. `--demo-log` writes one synthetic flight session so
+the LOGS tab has something to show. The bench vehicle is a kinematic model for
+previewing the console and for fast unit tests. It is not a flight dynamics
+model.
 
 Options of the ground station:
 
@@ -884,16 +892,17 @@ and then the pilot link moves the flight mode switch to Loiter.
 
 Repeatability: the complete suite of ten was run once on the code of
 2026-12-08, and that run is the one reported here. The latency harness
-(2026-12-14) and the control loop and console hardening (2026-12-16) came
-later. They are covered by the unit suite and have not been re-run in SITL. Before the last changes to the mission
-start supervision and the parameter readback check, the six autonomy tests
-(6 of 6) and the four ground station tests (4 of 4) had each passed as a
-group on the same day. The run reported here is the only live run made after
-those changes. Earlier, for the first release, the six autonomy tests were run
-in full three times: two runs passed 6 of 6, and in one the orbit test lost
-its TCP links to the simulator while an unrelated simulator job was running on
-the same host. The harness gives each simulator a private instance number and
-keeps a failure report since then.
+(2026-12-14) and the control loop and console hardening (2026-12-16 and
+2026-12-22) came later. They are covered by the unit suite and have not been
+re-run in SITL. Before the last changes to the mission start supervision and
+the parameter readback check, the six autonomy tests (6 of 6) and the four
+ground station tests (4 of 4) had each passed as a group on the same day. The
+run reported here is the only live run made after those changes. Earlier, for
+the first release, the six autonomy tests were run in full three times: two
+runs passed 6 of 6, and in one the orbit test lost its TCP links to the
+simulator while an unrelated simulator job was running on the same host. The
+harness gives each simulator a private instance number and keeps a failure
+report since then.
 
 What these SITL results do not show:
 
@@ -914,13 +923,13 @@ What these SITL results do not show:
   a local TCP link with no retries needed. Retries, timeouts and a mission
   start that the autopilot accepts late are covered by unit tests only.
 
-### Unit and API suite: 1507 tests passed, 13 skipped
+### Unit and API suite
 
-`pytest` runs 1520 tests. On 2026-12-16 (Windows, Python 3.12) 1507 passed
-and 13 were skipped. Twelve of the skips use a shell-script stand-in for the
-binlog-rs tool, which only runs on POSIX. The thirteenth compares the
-binlog-rs adapter with the built-in DataFlash reader and needs the real
-binlog-rs tool, which was not installed on the test host. The suite covers
+The counts of the last recorded run are in
+[RESULTS.md](RESULTS.md#unit-api-and-smoke-suites). On Windows twelve tests
+are skipped because they use a shell-script stand-in for the binlog-rs tool,
+which only runs on POSIX. One more compares the binlog-rs adapter with the
+built-in DataFlash reader and needs the real binlog-rs tool. The suite covers
 the first release (geometry, telemetry parsing, the MAVLink client against an
 in-memory loopback, every safety rule, the detector, Hailo output decoders,
 SLZ fusion, the home pad tracker, each controller's transition table and full
@@ -931,9 +940,9 @@ time and battery estimates, GoTo, the parameter inspector and its write
 guard, battery profiles, RC decoding, the preflight checklist, map tiles and
 the tile cache, flight log reports, every new API route with its error codes,
 the API schema file, and the structure of the console pages (every asset
-local, no external address, element ids that the scripts use). 128 of the
-tests cover the latency harness, described under
-[Latency harness](#latency-harness) below.
+local, no external address, element ids that the scripts use). The tests of
+the latency harness are described under [Latency harness](#latency-harness)
+below.
 
 Scenarios run on the kinematic bench vehicle with a stepped clock. They test
 the logic. They are not evidence of flight behaviour.
@@ -942,13 +951,10 @@ the logic. They are not evidence of flight behaviour.
 console server process and drive it over real sockets: page and assets, a
 request without the token refused, MJPEG, WebSocket commands, HOLD and SAFE
 LAND, and for the ground station a parameter read, diff and write, a survey
-planned, uploaded and verified, arm and takeoff, the parameter lock while armed, a GoTo inside the fence and a
-rejection outside it, a mission started and aborted with HOLD, the WebSocket
-state, and the session files staying in the session folder.
-
-Unit and smoke suites together: 1381 passed, 1 skipped, in 437 s, in the run
-before the 2026-12-16 hardening added unit tests. The smoke suite was re-run
-on its own after the hardening: 15 passed.
+planned, uploaded and verified, arm and takeoff, the parameter lock while
+armed, a GoTo inside the fence and a rejection outside it, a mission started
+and aborted with HOLD, the WebSocket state, and the session files staying in
+the session folder.
 
 The four screenshots in this file come from one run of
 `scripts/capture_screenshots.cjs` against the bench vehicle. That run drove
@@ -960,7 +966,7 @@ images were inspected by eye.
 
 What has been checked, and on what:
 
-- **Unit suite (128 tests, included in the count above).** The clocks and the
+- **Unit suite.** The clocks and the
   seeded latency model, nearest-rank percentiles and histogram bucket edges
   against hand-worked values, the synthetic and replay frame sources, the
   stand-in detectors, the target policy geometry, the guard model, the
@@ -969,7 +975,7 @@ What has been checked, and on what:
   status, and the selftest. A known-answer test pins the SHA-256 digests of a
   120 frame reference run. The pinned values were reproduced on Linux with
   Python 3.10 and on Windows with Python 3.12.
-- **Guard link against a protocol double.** 17 of those tests exercise the
+- **Guard link against a protocol double.** Part of those tests exercise the
   guard link and bench mode, nearly all of them over a real TCP socket
   against a small server that speaks MAVLink 2 like mavguard-rs with an
   autopilot behind it: heartbeats, the probe and its `COMMAND_ACK`, lost and
@@ -1114,7 +1120,9 @@ The companion also guards its own faults:
   vehicle reports it. A refused or unconfirmed RTL falls back to LAND after
   3 s, and a mode that is still not reported after 10 requests raises
   `SAFETY_MODE_UNCONFIRMED` on the console banner. Operator RTL and LAND are
-  resent and alarmed the same way, without the LAND fallback.
+  resent and alarmed the same way, without the LAND fallback. When the
+  envelope calls for RTL while an operator RTL is flying or pending, it takes
+  the RTL over, LAND fallback included.
 - Safety outranks the console. While a safety RTL or LAND is pending or in
   force, every console mode change (GUIDED, LOITER and the rest), HOLD,
   re-engage, arm, takeoff, GPS restore and new manoeuvre is refused, so its
@@ -1124,6 +1132,18 @@ The companion also guards its own faults:
   replaced) is not taken for the pilot, so the LAND is kept. A mode the
   operator requests while the pilot has control is retried for at most 4 s,
   then dropped.
+- GUIDED selected on the console during a mission or an operator RTL ends it
+  the way HOLD ends a mission: GUIDED is requested, then the vehicle holds
+  under supervision. A command the loop has not taken up before the request
+  times out is withdrawn, so it cannot run later. HOLD, RTL and LAND stay
+  queued.
+- A sensor that goes silent keeps its last good numbers, so age is checked
+  too. A range or flow report older than 1 s counts as lost: a safe landing
+  follows the EKF height, the GPS-denied return enters its degraded hold, and
+  the preflight checklist turns red.
+- The battery is tracked while the pilot flies, so a re-engage sees its real
+  state. Selecting another battery profile clears the latches that the old
+  thresholds set.
 - Logging never delays a failsafe. Every safety mode request, the loop
   failsafe's included, is sent before its event is recorded, and a full or
   failing SD card is counted and shown on the console instead of stopping

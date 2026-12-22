@@ -24,14 +24,14 @@ Every number was measured on the wire or from simulator truth.
 | Guarded parameter write | Safe write confirmed by readback, protected and armed writes refused with 0 `PARAM_SET` |
 
 That run predates the latency harness (2026-12-14) and the control loop and
-console hardening of 2026-12-16. Those changes are covered by the unit suite
-and have not been re-run in SITL yet.
+console hardening of 2026-12-16 and 2026-12-22. Those changes are covered by
+the unit suite and have not been re-run in SITL yet.
 
-## Unit, API and smoke suites, 2026-12-16
+## Unit, API and smoke suites
 
-Windows, Python 3.12.
+Run of 2026-12-22 on Windows, Python 3.12.
 
-- `pytest`: 1,507 passed, 13 skipped. Twelve skips use a shell-script
+- `pytest`: 1,571 passed, 13 skipped. Twelve skips use a shell-script
   stand-in for binlog-rs that only runs on POSIX, and one needs the real
   binlog-rs tool.
 - `pytest tests/smoke -m smoke`: 15 of 15 passed against the real console

@@ -2,12 +2,13 @@
 
 [![CI](https://github.com/CollinCraig/x500-autonomy-stack/actions/workflows/ci.yml/badge.svg)](https://github.com/CollinCraig/x500-autonomy-stack/actions/workflows/ci.yml)
 
-Companion-computer autonomy for a Holybro X500 V2 quadcopter, written for a
-Raspberry Pi 5 on TELEM2 of a Pixhawk 6C (ArduCopter): the Pi watches the ground through a downward global shutter
-camera, plans, and sends setpoints in GUIDED mode. The same Pi serves an
-offline web console for an iPad: live video, a map with tap-to-fly, a mission
-planner, a parameter inspector and a flight log viewer. No internet needed in
-the field.
+Vision-guided autonomy for a Holybro X500 V2 quadcopter, with a safety
+envelope between every decision and the autopilot. A Raspberry Pi 5 on TELEM2
+of a Pixhawk 6C (ArduCopter) watches the ground through a downward global
+shutter camera, picks where to land or what to orbit, and sends setpoints in
+GUIDED mode. The same Pi serves an offline web console for an iPad: live
+video, a map with tap-to-fly, a mission planner, a parameter inspector and a
+flight log viewer. No internet needed in the field.
 
 ![X500 autonomy stack overview: safety envelope and SITL scenarios](docs/assets/x500-autonomy-preview.png)
 
@@ -94,7 +95,7 @@ starts and supervises them.
 Wiring, adapters and fallbacks, and the full architecture diagram are in
 [docs/REFERENCE.md](docs/REFERENCE.md#architecture).
 
-## Safety guarantees
+## Safety envelope
 
 The pilot's transmitter always wins. The envelope rules, in priority order:
 
@@ -136,8 +137,9 @@ found: the GPS-denied return searches for the home pad and, with no lock after
 20 s by default, descends on the optical flow estimate, carrying its drift
 into the landing. Safety RTL and LAND are resent until the vehicle reports
 them, with a LAND fallback. NaN and infinity never pass the envelope, and a
-stale position blocks setpoints, arm and takeoff. The autopilot's own fence
-and failsafes stay enabled underneath.
+stale position blocks setpoints, arm and takeoff. A rangefinder or flow sensor
+that stops reporting counts as lost, not as its last good value. The
+autopilot's own fence and failsafes stay enabled underneath.
 
 The console is treated as a control interface, not a status page. It binds to
 `127.0.0.1` unless `--host` says otherwise, and every route except the static
@@ -226,20 +228,17 @@ detector on real imagery. The measured results are in
 [docs/RESULTS.md](docs/RESULTS.md) and
 [`docs/sitl-verification-summary.json`](docs/sitl-verification-summary.json).
 
-That SITL run predates the latency harness (2026-12-14) and the control loop
-and console hardening of 2026-12-16. Those changes are covered by the unit
-suite and have not been re-run in SITL yet.
+That run predates the latency harness (2026-12-14) and the control loop and
+console hardening of 2026-12-16 and 2026-12-22. The unit suite covers those
+changes, and they have not been re-run in SITL yet.
 
 **Unit and API suite.** `pytest` runs the scenarios on the bench vehicle
 with a stepped clock. It tests the logic, not flight behaviour. On Windows a
 few tests are skipped because they need a POSIX shell or the real binlog-rs
 tool. Counts per run are in [docs/RESULTS.md](docs/RESULTS.md).
 
-**Not verified yet:** any flight; the OV9281 and Hailo-8 on the Pi 5; the
-detector on real imagery; the deploy files and parameter overlays on real
-hardware; the console on an iPad with real touch input; any hardware latency.
-The full list, per-test tables and known limitations are in
-[docs/REFERENCE.md](docs/REFERENCE.md#verification).
+Per-test tables, what is left to verify on hardware and the known limitations
+are in [docs/REFERENCE.md](docs/REFERENCE.md#verification).
 
 ## Reference
 

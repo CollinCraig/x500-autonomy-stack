@@ -50,7 +50,7 @@ Under [`src/x500_companion/`](src/x500_companion/):
 ## Verification
 
 - The live ArduCopter V4.8.0-dev SITL tests passed in the 2026-12-08 recorded run
-  (not yet re-run after later latency-harness and security-hardening changes).
+  (not yet re-run after the later latency harness and hardening changes).
   See [SITL verification summary](docs/sitl-verification-summary.json) and
   [results](docs/RESULTS.md).
 - The unit, API and bench smoke suites pass. On Windows a few tests that need a POSIX
