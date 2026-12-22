@@ -14,6 +14,9 @@ it lists every field the console receives. The field types come from that
 snapshot, the descriptions and the types of fields that are empty on the
 bench come from the tables below. A unit test regenerates the document and
 compares it with the committed file.
+
+The server sends NaN and infinity as null (server._dumps), so a measured
+number is nullable. Only the sections in FINITE are plain numbers.
 """
 
 from __future__ import annotations
@@ -23,14 +26,28 @@ from typing import Any
 SCHEMA_FILE = "docs/ipad-api-schema.json"
 
 _NUMBER = {"type": "number"}
+# A measured or computed value: null when it is not a finite number.
+_MEASURED = {"type": ["number", "null"]}
 _STRING = {"type": "string"}
-_NUMBER_LIST = {"type": "array", "items": _NUMBER}
+_MEASURED_LIST = {"type": "array", "items": _MEASURED}
 _OPTIONAL_PIXEL = {
     "type": ["object", "null"],
-    "properties": {"u": _NUMBER, "v": _NUMBER, "r": _NUMBER},
+    "properties": {"u": _MEASURED, "v": _MEASURED, "r": _MEASURED},
     "description": "Normalised image position (u, v) and radius r, null when there is none",
 }
-_OPTIONAL_POINT = {"type": ["array", "null"], "items": _NUMBER, "description": "[north_m, east_m] from home, or null"}
+_OPTIONAL_POINT = {"type": ["array", "null"], "items": _MEASURED, "description": "[north_m, east_m] from home, or null"}
+
+# Sections and fields whose numbers come from the configuration, the companion
+# clock or integer PWM values, so they are always finite.
+FINITE = (
+    "t",
+    "battery_profile",
+    "limits",
+    "perception.range_variance_limit_m2",
+    "radar.fence_radius_m",
+    "rc",
+    "safety",
+)
 
 # Schemas that cannot be read from a bench snapshot: values that are null or
 # lists that are empty there. Keys are dotted paths below the snapshot.
@@ -60,27 +77,27 @@ HINTS: dict[str, dict[str, Any]] = {
     "mission.mission_items": {
         "type": "array",
         "description": "Compact mission items: [seq, command, lat, lon, alt_m]",
-        "items": {"type": "array", "prefixItems": [_NUMBER, _STRING, _NUMBER, _NUMBER, _NUMBER]},
+        "items": {"type": "array", "prefixItems": [_NUMBER, _STRING, _MEASURED, _MEASURED, _MEASURED]},
     },
     "overlay.candidates": {
         "type": "array",
         "description": "Landing zone candidates: [u, v, w, h, score], normalised",
-        "items": _NUMBER_LIST,
+        "items": _MEASURED_LIST,
     },
-    "overlay.hazards": {"type": "array", "description": "Hazard boxes: [x, y, w, h], normalised", "items": _NUMBER_LIST},
+    "overlay.hazards": {"type": "array", "description": "Hazard boxes: [x, y, w, h], normalised", "items": _MEASURED_LIST},
     "overlay.home_lock": {
         "type": ["object", "null"],
         "description": "Home pad lock in the image, null when not locked",
-        "properties": {"u": _NUMBER, "v": _NUMBER, "r": _NUMBER, "score": _NUMBER},
+        "properties": {"u": _MEASURED, "v": _MEASURED, "r": _MEASURED, "score": _MEASURED},
     },
     "overlay.orbit_target": _OPTIONAL_PIXEL,
     "overlay.target": _OPTIONAL_PIXEL,
     "perception.latency_ms": {"type": ["number", "null"]},
     "radar.aborted_pad": _OPTIONAL_POINT,
-    "radar.hazards": {"type": "array", "description": "[north_m, east_m, radius_m] from home", "items": _NUMBER_LIST},
+    "radar.hazards": {"type": "array", "description": "[north_m, east_m, radius_m] from home", "items": _MEASURED_LIST},
     "radar.orbit": {
         "type": ["object", "null"],
-        "properties": {"target": _NUMBER_LIST, "radius_m": _NUMBER, "progress_deg": _NUMBER},
+        "properties": {"target": _MEASURED_LIST, "radius_m": _MEASURED, "progress_deg": _MEASURED},
     },
     "radar.pad": _OPTIONAL_POINT,
     "rc.mode_switch.mode": {
@@ -105,10 +122,15 @@ HINTS: dict[str, dict[str, Any]] = {
     "trail": {
         "type": "array",
         "description": "Breadcrumb trail, oldest first: [lat, lon, alt_m, t]. At most 300 points",
-        "items": _NUMBER_LIST,
+        "items": _MEASURED_LIST,
     },
     "vehicle.rangefinder.quality": {"type": ["number", "null"], "description": "Signal quality, null when not reported"},
     "vehicle.rc_channels": {"type": "array", "items": _NUMBER, "description": "RC input PWM, channels 1 to 8"},
+    "vehicle.truth": {
+        "type": ["object", "null"],
+        "description": "Simulator ground truth in metres, null when the vehicle sends none (always on hardware)",
+        "properties": {"north": _MEASURED, "east": _MEASURED, "alt_m": _MEASURED},
+    },
 }
 
 DESCRIPTIONS: dict[str, str] = {
@@ -166,6 +188,10 @@ DESCRIPTIONS: dict[str, str] = {
 }
 
 
+def _is_finite(path: str) -> bool:
+    return any(path == name or path.startswith(name + ".") for name in FINITE)
+
+
 def _infer(value: Any, path: str) -> dict[str, Any]:
     """JSON Schema of a snapshot value. Hints win over what the value shows."""
     if path in HINTS:
@@ -177,6 +203,8 @@ def _infer(value: Any, path: str) -> dict[str, Any]:
         }
     elif isinstance(value, bool):
         schema = {"type": "boolean"}
+    elif isinstance(value, float) and not _is_finite(path):
+        schema = dict(_MEASURED)
     elif isinstance(value, (int, float)):
         schema = {"type": "number"}
     elif isinstance(value, str):
@@ -195,7 +223,10 @@ def _infer(value: Any, path: str) -> dict[str, Any]:
 def snapshot_schema(snapshot: dict[str, Any]) -> dict[str, Any]:
     schema = _infer(snapshot, "")
     schema["title"] = "StateSnapshot"
-    schema["description"] = "Telemetry snapshot pushed on the WebSocket and returned by GET /api/state."
+    schema["description"] = (
+        "Telemetry snapshot pushed on the WebSocket and returned by GET /api/state. "
+        "A measured number that is not finite is sent as null."
+    )
     return schema
 
 
@@ -208,6 +239,97 @@ def unresolved_paths(schema: dict[str, Any], path: str = "") -> list[str]:
     for key, child in schema.get("properties", {}).items():
         found.extend(unresolved_paths(child, "%s.%s" % (path, key) if path else key))
     return found
+
+
+# Error answers -----------------------------------------------------------
+
+_API_ERROR = {"$ref": "#/components/schemas/ApiError"}
+_HTTP_ERROR = {"$ref": "#/components/schemas/HttpError"}
+ERROR_SCHEMAS: dict[str, dict[str, Any]] = {
+    "ApiError": {
+        "title": "ApiError",
+        "type": "object",
+        "description": "A refused or failed request. Some answers carry more fields with the details",
+        "required": ["ok", "message"],
+        "properties": {
+            "ok": {"const": False},
+            "code": {"type": "string", "description": "Stable error code"},
+            "message": _STRING,
+            "errors": {
+                "type": "array",
+                "description": "INVALID_REQUEST: one entry per invalid field",
+                "items": {"type": "object", "properties": {"field": _STRING, "message": _STRING}},
+            },
+            "blocked_by": {"type": "string", "description": "mavguard-rs when its policy refuses the request"},
+        },
+        "additionalProperties": True,
+    },
+    "HttpError": {
+        "title": "HttpError",
+        "type": "object",
+        "required": ["detail"],
+        "properties": {"detail": _STRING},
+    },
+}
+# What the access control answers before a route runs (security.py).
+_BAD_HOST = "The Host header does not name this console"
+_BAD_TOKEN = "The console token is missing or wrong"
+_BAD_ORIGIN = "The Origin is not this console"
+_BAD_WRITE = "The Origin is not this console, or the X-X500-CSRF: 1 header is missing"
+_BAD_MEDIA = "The Content-Type is not application/json"
+_BAD_FIELDS = "A parameter or the body is not valid (INVALID_REQUEST)"
+
+
+def error_response(description: str, *schemas: dict[str, Any]) -> dict[str, Any]:
+    """An OpenAPI response with a JSON error body, one of the given schemas."""
+    schema = schemas[0] if len(schemas) == 1 else {"anyOf": list(schemas)}
+    return {"description": description, "content": {"application/json": {"schema": schema}}}
+
+
+# Routes that raise HTTPException answer {"detail": ...}. A 400 can also come from the access control.
+COMMAND_ERRORS: dict[int | str, dict[str, Any]] = {
+    400: error_response("The body is not JSON, or a parameter is not valid for this command", _HTTP_ERROR, _API_ERROR),
+    404: error_response("Unknown command", _HTTP_ERROR),
+}
+FRAME_ERRORS: dict[int | str, dict[str, Any]] = {503: error_response("No camera frame yet", _HTTP_ERROR)}
+
+
+def _add_error(responses: dict[str, Any], status: str, description: str) -> None:
+    known = responses.get(status)
+    if known is None:
+        responses[status] = error_response(description, _API_ERROR)
+    else:
+        known["description"] = "%s. Also: %s" % (known["description"], description)
+
+
+def complete_errors(document: dict[str, Any]) -> dict[str, Any]:
+    """Add the error answers FastAPI does not know about to its OpenAPI document, in place.
+
+    FastAPI lists 422 for a request that fails validation, but this console
+    answers those with 400 and its own body. The access control answers
+    before any route does.
+    """
+    for item in document["paths"].values():
+        for method, operation in item.items():
+            responses = operation["responses"]
+            if "HTTPValidationError" in str(responses.get("422")):
+                del responses["422"]
+                _add_error(responses, "400", _BAD_FIELDS)
+            _add_error(responses, "400", _BAD_HOST)
+            _add_error(responses, "401", _BAD_TOKEN)
+            if method == "get":
+                _add_error(responses, "403", _BAD_ORIGIN)
+            else:
+                _add_error(responses, "403", _BAD_WRITE)
+                _add_error(responses, "415", _BAD_MEDIA)
+            for status, response in responses.items():
+                if int(status) >= 400 and "content" not in response:
+                    response.update(error_response(response["description"], _API_ERROR))
+    schemas = document.setdefault("components", {}).setdefault("schemas", {})
+    for name in ("HTTPValidationError", "ValidationError"):
+        schemas.pop(name, None)
+    schemas.update(ERROR_SCHEMAS)
+    return document
 
 
 def websocket_schema() -> dict[str, Any]:
@@ -304,11 +426,9 @@ def build_schema(app: Any, snapshot: dict[str, Any] | None = None) -> dict[str, 
     paths = document.get("paths", {})
     state = paths.get("/api/state", {}).get("get")
     if state is not None:
-        state["responses"] = {
-            "200": {
-                "description": "Latest snapshot",
-                "content": {"application/json": {"schema": {"$ref": "#/components/schemas/StateSnapshot"}}},
-            }
+        state["responses"]["200"] = {
+            "description": "Latest snapshot",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/StateSnapshot"}}},
         }
     return document
 

@@ -108,6 +108,7 @@ from .models import (
     SurveyRequest,
 )
 from .options import ConsoleOptions
+from .schema import COMMAND_ERRORS, FRAME_ERRORS, complete_errors
 from .security import ConsoleSecurity, ConsoleSecurityMiddleware
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -140,6 +141,12 @@ NO_CACHE = {"Cache-Control": "no-cache, no-store, must-revalidate"}
 _NAME_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,31}")
 # HTTP status for link operation failures that carry no status of their own.
 _LINK_STATUS = {"BUSY": 409, "TIMEOUT": 504}
+
+# Error answers of the mission and parameter routes, for the API description.
+_BUSY = {409: {"description": "Another transfer is running"}}
+_TIMEOUT = {504: {"description": "The vehicle did not answer in time"}}
+_REFUSED = {502: {"description": "The vehicle refused the request"}}
+_GUARDED = {403: {"description": "The mavguard-rs policy does not allow mission writes"}}
 
 
 class CommandError(ValueError):
@@ -179,6 +186,37 @@ def validate_command(name: str, params: Any) -> dict[str, Any]:
             raise CommandError("%s must be a finite number" % key)
         clean[key] = number
     return clean
+
+
+def _command_body() -> dict[str, Any]:
+    """OpenAPI request body of POST /api/command/{name}. validate_command() checks the real one."""
+    users: dict[str, list[str]] = {}
+    for name in sorted(COMMANDS):
+        if name != "goto":  # has a route of its own
+            for key in COMMANDS[name]:
+                users.setdefault(key, []).append(name)
+    properties: dict[str, Any] = {}
+    for key in sorted(users):
+        schema: dict[str, Any] = {"type": ["number", "null"]}
+        if key in BOOL_PARAMS:
+            schema = {"type": ["boolean", "null"]}
+        elif key in STRING_PARAMS:
+            schema = {"type": ["string", "null"], "pattern": "^%s$" % _NAME_RE.pattern}
+        properties[key] = {**schema, "description": "Accepted by: %s" % ", ".join(users[key])}
+    return {
+        "required": False,
+        "description": "Command parameters. A command refuses the parameters of another one. null means not given",
+        "content": {
+            "application/json": {
+                "schema": {
+                    "title": "CommandParameters",
+                    "type": ["object", "null"],
+                    "properties": properties,
+                    "additionalProperties": False,
+                }
+            }
+        },
+    }
 
 
 def _mission_items(models: list[MissionItemModel]) -> list[MissionItem]:
@@ -238,6 +276,14 @@ def create_app(orch: Orchestrator, snapshot_hz: float = 10.0, options: ConsoleOp
         redoc_url=None,
         openapi_url="/api/openapi.json",
     )
+    fastapi_document = app.openapi
+
+    def openapi() -> dict[str, Any]:
+        if app.openapi_schema is None:
+            app.openapi_schema = complete_errors(fastapi_document())
+        return app.openapi_schema
+
+    app.openapi = openapi  # type: ignore[method-assign]
     app.state.orchestrator = orch
     app.state.options = options
     security = ConsoleSecurity.build(options.token, options.allowed_hosts)
@@ -330,7 +376,13 @@ def create_app(orch: Orchestrator, snapshot_hz: float = 10.0, options: ConsoleOp
         # operational reason (pilot has control, not GUIDED) stays HTTP 200.
         return _json(result, 400 if result.get("rejected") else 200)
 
-    @app.post("/api/command/{name}", tags=["commands"], summary="Operator command")
+    @app.post(
+        "/api/command/{name}",
+        tags=["commands"],
+        summary="Operator command",
+        responses=COMMAND_ERRORS,
+        openapi_extra={"requestBody": _command_body()},
+    )
     async def command(name: str, request: Request) -> JSONResponse:
         body = await request.body()
         params: Any = None
@@ -374,6 +426,7 @@ def create_app(orch: Orchestrator, snapshot_hz: float = 10.0, options: ConsoleOp
         summary="Validate, upload and read back a mission",
         responses={
             400: {"description": "Mission refused by the validator, nothing was sent"},
+            **_GUARDED,
             409: {"description": "Another transfer or an AUTO mission is running"},
             502: {"description": "The vehicle refused the mission"},
             504: {"description": "The transfer timed out"},
@@ -392,14 +445,29 @@ def create_app(orch: Orchestrator, snapshot_hz: float = 10.0, options: ConsoleOp
         status = {"VALIDATION": 400, "HOME_UNKNOWN": 400, "BUSY": 409}.get(result["code"], 502)
         return _json(result, status)
 
-    @app.post("/api/mission/download", tags=["mission"], summary="Read the mission from the vehicle")
+    @app.post(
+        "/api/mission/download",
+        tags=["mission"],
+        summary="Read the mission from the vehicle",
+        responses={**_BUSY, **_REFUSED, **_TIMEOUT},
+    )
     async def mission_download() -> JSONResponse:
         try:
             return _json(await run_in_threadpool(orch.mission_download))
         except LinkOpError as exc:
             return _link_error(exc)
 
-    @app.post("/api/mission/clear", tags=["mission"], summary="Clear the mission on the vehicle")
+    @app.post(
+        "/api/mission/clear",
+        tags=["mission"],
+        summary="Clear the mission on the vehicle",
+        responses={
+            **_GUARDED,
+            409: {"description": "Another transfer or an AUTO mission is running"},
+            **_REFUSED,
+            **_TIMEOUT,
+        },
+    )
     async def mission_clear() -> JSONResponse:
         try:
             result = await run_in_threadpool(orch.mission_clear)
@@ -409,7 +477,18 @@ def create_app(orch: Orchestrator, snapshot_hz: float = 10.0, options: ConsoleOp
             return _json(result, 403)
         return _json(result, 200 if result["ok"] else 409)
 
-    @app.post("/api/mission/current", tags=["mission"], summary="Set the current mission item")
+    @app.post(
+        "/api/mission/current",
+        tags=["mission"],
+        summary="Set the current mission item",
+        responses={
+            400: {"description": "The mission has no such item"},
+            **_GUARDED,
+            **_BUSY,
+            **_REFUSED,
+            **_TIMEOUT,
+        },
+    )
     async def mission_current(body: MissionCurrentRequest) -> JSONResponse:
         try:
             result = await run_in_threadpool(orch.mission_set_current, body.seq)
@@ -460,7 +539,12 @@ def create_app(orch: Orchestrator, snapshot_hz: float = 10.0, options: ConsoleOp
         result = await run_in_threadpool(planned, items, file_home=home.to_dict() if home else None)
         return _json(result)
 
-    @app.post("/api/mission/export", tags=["mission"], summary="Write a QGC WPL 110 .waypoints file")
+    @app.post(
+        "/api/mission/export",
+        tags=["mission"],
+        summary="Write a QGC WPL 110 .waypoints file",
+        responses={400: {"description": "The home position is not known and the request names none"}},
+    )
     async def mission_export(body: MissionExportRequest) -> JSONResponse:
         if body.home is not None:
             home = HomePoint(body.home.lat, body.home.lon, body.home.alt_m)
@@ -479,6 +563,7 @@ def create_app(orch: Orchestrator, snapshot_hz: float = 10.0, options: ConsoleOp
         "/api/params",
         tags=["params"],
         summary="Parameter inspector: live values against the battery profile and the autonomy overlay",
+        responses={400: {"description": "Unknown battery profile"}, **_BUSY, **_TIMEOUT},
     )
     async def params(
         q: str | None = None, profile: str | None = None, diff_only: bool = False, refresh: bool = False
@@ -492,7 +577,12 @@ def create_app(orch: Orchestrator, snapshot_hz: float = 10.0, options: ConsoleOp
                 return _link_error(exc)
         return _json(await run_in_threadpool(orch.param_table, profile, q, diff_only))
 
-    @app.post("/api/params/refresh", tags=["params"], summary="Read the whole parameter table from the vehicle")
+    @app.post(
+        "/api/params/refresh",
+        tags=["params"],
+        summary="Read the whole parameter table from the vehicle",
+        responses={**_BUSY, **_TIMEOUT},
+    )
     async def params_refresh() -> JSONResponse:
         try:
             result = await run_in_threadpool(orch.params_refresh)
@@ -508,9 +598,9 @@ def create_app(orch: Orchestrator, snapshot_hz: float = 10.0, options: ConsoleOp
 
     param_errors: dict[int | str, dict[str, Any]] = {
         400: {"description": "Invalid name or value, or the value is out of range"},
-        403: {"description": "The parameter is protected and cannot be written from the console"},
+        403: {"description": "The parameter is protected, or the mavguard-rs policy does not allow the write"},
         404: {"description": "The parameter has not been read from the vehicle"},
-        409: {"description": "The vehicle is ARMED: parameter writes are locked"},
+        409: {"description": "The vehicle is ARMED: parameter writes are locked. Or another transfer is running"},
         502: {"description": "The readback does not match the written value"},
         504: {"description": "The vehicle did not answer"},
     }
@@ -543,7 +633,7 @@ def create_app(orch: Orchestrator, snapshot_hz: float = 10.0, options: ConsoleOp
 
     # Video --------------------------------------------------------------
 
-    @app.get("/api/frame.jpg", tags=["video"], summary="Latest camera frame")
+    @app.get("/api/frame.jpg", tags=["video"], summary="Latest camera frame", responses=FRAME_ERRORS)
     async def frame() -> Response:
         data, seq = orch.latest_jpeg()
         if not data:

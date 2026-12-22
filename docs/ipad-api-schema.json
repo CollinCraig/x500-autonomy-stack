@@ -1,6 +1,47 @@
 {
   "components": {
     "schemas": {
+      "ApiError": {
+        "additionalProperties": true,
+        "description": "A refused or failed request. Some answers carry more fields with the details",
+        "properties": {
+          "blocked_by": {
+            "description": "mavguard-rs when its policy refuses the request",
+            "type": "string"
+          },
+          "code": {
+            "description": "Stable error code",
+            "type": "string"
+          },
+          "errors": {
+            "description": "INVALID_REQUEST: one entry per invalid field",
+            "items": {
+              "properties": {
+                "field": {
+                  "type": "string"
+                },
+                "message": {
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "message": {
+            "type": "string"
+          },
+          "ok": {
+            "const": false
+          }
+        },
+        "required": [
+          "ok",
+          "message"
+        ],
+        "title": "ApiError",
+        "type": "object"
+      },
       "DemoLogRequest": {
         "additionalProperties": false,
         "properties": {
@@ -80,19 +121,6 @@
         "title": "GotoRequest",
         "type": "object"
       },
-      "HTTPValidationError": {
-        "properties": {
-          "detail": {
-            "items": {
-              "$ref": "#/components/schemas/ValidationError"
-            },
-            "title": "Detail",
-            "type": "array"
-          }
-        },
-        "title": "HTTPValidationError",
-        "type": "object"
-      },
       "HomeModel": {
         "additionalProperties": false,
         "properties": {
@@ -115,6 +143,18 @@
           "lon"
         ],
         "title": "HomeModel",
+        "type": "object"
+      },
+      "HttpError": {
+        "properties": {
+          "detail": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "detail"
+        ],
+        "title": "HttpError",
         "type": "object"
       },
       "MissionCurrentRequest": {
@@ -343,7 +383,7 @@
         "type": "object"
       },
       "StateSnapshot": {
-        "description": "Telemetry snapshot pushed on the WebSocket and returned by GET /api/state.",
+        "description": "Telemetry snapshot pushed on the WebSocket and returned by GET /api/state. A measured number that is not finite is sent as null.",
         "properties": {
           "autonomy": {
             "description": "Autonomy state machine",
@@ -527,13 +567,22 @@
                       "type": "string"
                     },
                     {
-                      "type": "number"
+                      "type": [
+                        "number",
+                        "null"
+                      ]
                     },
                     {
-                      "type": "number"
+                      "type": [
+                        "number",
+                        "null"
+                      ]
                     },
                     {
-                      "type": "number"
+                      "type": [
+                        "number",
+                        "null"
+                      ]
                     }
                   ],
                   "type": "array"
@@ -573,7 +622,10 @@
                 "description": "Landing zone candidates: [u, v, w, h, score], normalised",
                 "items": {
                   "items": {
-                    "type": "number"
+                    "type": [
+                      "number",
+                      "null"
+                    ]
                   },
                   "type": "array"
                 },
@@ -583,7 +635,10 @@
                 "description": "Hazard boxes: [x, y, w, h], normalised",
                 "items": {
                   "items": {
-                    "type": "number"
+                    "type": [
+                      "number",
+                      "null"
+                    ]
                   },
                   "type": "array"
                 },
@@ -593,16 +648,28 @@
                 "description": "Home pad lock in the image, null when not locked",
                 "properties": {
                   "r": {
-                    "type": "number"
+                    "type": [
+                      "number",
+                      "null"
+                    ]
                   },
                   "score": {
-                    "type": "number"
+                    "type": [
+                      "number",
+                      "null"
+                    ]
                   },
                   "u": {
-                    "type": "number"
+                    "type": [
+                      "number",
+                      "null"
+                    ]
                   },
                   "v": {
-                    "type": "number"
+                    "type": [
+                      "number",
+                      "null"
+                    ]
                   }
                 },
                 "type": [
@@ -614,13 +681,22 @@
                 "description": "Normalised image position (u, v) and radius r, null when there is none",
                 "properties": {
                   "r": {
-                    "type": "number"
+                    "type": [
+                      "number",
+                      "null"
+                    ]
                   },
                   "u": {
-                    "type": "number"
+                    "type": [
+                      "number",
+                      "null"
+                    ]
                   },
                   "v": {
-                    "type": "number"
+                    "type": [
+                      "number",
+                      "null"
+                    ]
                   }
                 },
                 "type": [
@@ -632,13 +708,22 @@
                 "description": "Normalised image position (u, v) and radius r, null when there is none",
                 "properties": {
                   "r": {
-                    "type": "number"
+                    "type": [
+                      "number",
+                      "null"
+                    ]
                   },
                   "u": {
-                    "type": "number"
+                    "type": [
+                      "number",
+                      "null"
+                    ]
                   },
                   "v": {
-                    "type": "number"
+                    "type": [
+                      "number",
+                      "null"
+                    ]
                   }
                 },
                 "type": [
@@ -686,13 +771,19 @@
                 "type": "number"
               },
               "height_m": {
-                "type": "number"
+                "type": [
+                  "number",
+                  "null"
+                ]
               },
               "home_lock": {
                 "type": "boolean"
               },
               "home_lock_score": {
-                "type": "number"
+                "type": [
+                  "number",
+                  "null"
+                ]
               },
               "latency_ms": {
                 "type": [
@@ -701,13 +792,19 @@
                 ]
               },
               "range_agl_m": {
-                "type": "number"
+                "type": [
+                  "number",
+                  "null"
+                ]
               },
               "range_variance_limit_m2": {
                 "type": "number"
               },
               "range_variance_m2": {
-                "type": "number"
+                "type": [
+                  "number",
+                  "null"
+                ]
               }
             },
             "type": "object"
@@ -757,7 +854,10 @@
               "aborted_pad": {
                 "description": "[north_m, east_m] from home, or null",
                 "items": {
-                  "type": "number"
+                  "type": [
+                    "number",
+                    "null"
+                  ]
                 },
                 "type": [
                   "array",
@@ -771,7 +871,10 @@
                 "description": "[north_m, east_m, radius_m] from home",
                 "items": {
                   "items": {
-                    "type": "number"
+                    "type": [
+                      "number",
+                      "null"
+                    ]
                   },
                   "type": "array"
                 },
@@ -780,14 +883,23 @@
               "orbit": {
                 "properties": {
                   "progress_deg": {
-                    "type": "number"
+                    "type": [
+                      "number",
+                      "null"
+                    ]
                   },
                   "radius_m": {
-                    "type": "number"
+                    "type": [
+                      "number",
+                      "null"
+                    ]
                   },
                   "target": {
                     "items": {
-                      "type": "number"
+                      "type": [
+                        "number",
+                        "null"
+                      ]
                     },
                     "type": "array"
                   }
@@ -800,7 +912,10 @@
               "pad": {
                 "description": "[north_m, east_m] from home, or null",
                 "items": {
-                  "type": "number"
+                  "type": [
+                    "number",
+                    "null"
+                  ]
                 },
                 "type": [
                   "array",
@@ -809,12 +924,18 @@
               },
               "vehicle": {
                 "items": {
-                  "type": "number"
+                  "type": [
+                    "number",
+                    "null"
+                  ]
                 },
                 "type": "array"
               },
               "yaw": {
-                "type": "number"
+                "type": [
+                  "number",
+                  "null"
+                ]
               }
             },
             "type": "object"
@@ -1011,7 +1132,10 @@
             "description": "Breadcrumb trail, oldest first: [lat, lon, alt_m, t]. At most 300 points",
             "items": {
               "items": {
-                "type": "number"
+                "type": [
+                  "number",
+                  "null"
+                ]
               },
               "type": "array"
             },
@@ -1021,22 +1145,37 @@
             "description": "Vehicle telemetry",
             "properties": {
               "agl_m": {
-                "type": "number"
+                "type": [
+                  "number",
+                  "null"
+                ]
               },
               "airspeed_ms": {
                 "description": "Airspeed from VFR_HUD, m/s",
-                "type": "number"
+                "type": [
+                  "number",
+                  "null"
+                ]
               },
               "alt_msl_m": {
                 "description": "Altitude above mean sea level, m",
-                "type": "number"
+                "type": [
+                  "number",
+                  "null"
+                ]
               },
               "alt_rel_home_m": {
-                "type": "number"
+                "type": [
+                  "number",
+                  "null"
+                ]
               },
               "alt_rel_m": {
                 "description": "Height above home, m",
-                "type": "number"
+                "type": [
+                  "number",
+                  "null"
+                ]
               },
               "armed": {
                 "type": "boolean"
@@ -1044,13 +1183,22 @@
               "attitude": {
                 "properties": {
                   "pitch": {
-                    "type": "number"
+                    "type": [
+                      "number",
+                      "null"
+                    ]
                   },
                   "roll": {
-                    "type": "number"
+                    "type": [
+                      "number",
+                      "null"
+                    ]
                   },
                   "yaw": {
-                    "type": "number"
+                    "type": [
+                      "number",
+                      "null"
+                    ]
                   }
                 },
                 "type": "object"
@@ -1058,32 +1206,53 @@
               "battery": {
                 "properties": {
                   "consumed_mah": {
-                    "type": "number"
+                    "type": [
+                      "number",
+                      "null"
+                    ]
                   },
                   "current": {
-                    "type": "number"
+                    "type": [
+                      "number",
+                      "null"
+                    ]
                   },
                   "max_sag": {
-                    "type": "number"
+                    "type": [
+                      "number",
+                      "null"
+                    ]
                   },
                   "min_voltage": {
-                    "type": "number"
+                    "type": [
+                      "number",
+                      "null"
+                    ]
                   },
                   "remaining_pct": {
                     "type": "number"
                   },
                   "sag": {
-                    "type": "number"
+                    "type": [
+                      "number",
+                      "null"
+                    ]
                   },
                   "voltage": {
-                    "type": "number"
+                    "type": [
+                      "number",
+                      "null"
+                    ]
                   }
                 },
                 "type": "object"
               },
               "climb_rate_ms": {
                 "description": "Climb rate, m/s, positive up",
-                "type": "number"
+                "type": [
+                  "number",
+                  "null"
+                ]
               },
               "connected": {
                 "type": "boolean"
@@ -1091,7 +1260,10 @@
               "ekf": {
                 "properties": {
                   "compass_var": {
-                    "type": "number"
+                    "type": [
+                      "number",
+                      "null"
+                    ]
                   },
                   "flags": {
                     "type": "number"
@@ -1106,13 +1278,19 @@
                     "type": "boolean"
                   },
                   "pos_horiz_var": {
-                    "type": "number"
+                    "type": [
+                      "number",
+                      "null"
+                    ]
                   },
                   "pos_rel": {
                     "type": "boolean"
                   },
                   "pos_vert_var": {
-                    "type": "number"
+                    "type": [
+                      "number",
+                      "null"
+                    ]
                   },
                   "source_confirmed": {
                     "type": "boolean"
@@ -1121,10 +1299,16 @@
                     "type": "number"
                   },
                   "terrain_var": {
-                    "type": "number"
+                    "type": [
+                      "number",
+                      "null"
+                    ]
                   },
                   "vel_var": {
-                    "type": "number"
+                    "type": [
+                      "number",
+                      "null"
+                    ]
                   }
                 },
                 "type": "object"
@@ -1132,19 +1316,31 @@
               "flow": {
                 "properties": {
                   "comp_x_ms": {
-                    "type": "number"
+                    "type": [
+                      "number",
+                      "null"
+                    ]
                   },
                   "comp_y_ms": {
-                    "type": "number"
+                    "type": [
+                      "number",
+                      "null"
+                    ]
                   },
                   "quality": {
                     "type": "number"
                   },
                   "rate_x": {
-                    "type": "number"
+                    "type": [
+                      "number",
+                      "null"
+                    ]
                   },
                   "rate_y": {
-                    "type": "number"
+                    "type": [
+                      "number",
+                      "null"
+                    ]
                   }
                 },
                 "type": "object"
@@ -1155,7 +1351,10 @@
                     "type": "number"
                   },
                   "hdop": {
-                    "type": "number"
+                    "type": [
+                      "number",
+                      "null"
+                    ]
                   },
                   "sats": {
                     "type": "number"
@@ -1169,7 +1368,10 @@
               },
               "gps_hdop": {
                 "description": "Horizontal dilution of precision",
-                "type": "number"
+                "type": [
+                  "number",
+                  "null"
+                ]
               },
               "gps_sats": {
                 "description": "Satellites in view",
@@ -1177,83 +1379,143 @@
               },
               "groundspeed_ms": {
                 "description": "Ground speed, m/s",
-                "type": "number"
+                "type": [
+                  "number",
+                  "null"
+                ]
               },
               "heading_deg": {
                 "description": "Compass heading, 0 to 360 degrees",
-                "type": "number"
+                "type": [
+                  "number",
+                  "null"
+                ]
               },
               "heartbeat_age_s": {
-                "type": "number"
+                "type": [
+                  "number",
+                  "null"
+                ]
               },
               "home": {
                 "properties": {
                   "alt_m": {
-                    "type": "number"
+                    "type": [
+                      "number",
+                      "null"
+                    ]
                   },
                   "dist_m": {
-                    "type": "number"
+                    "type": [
+                      "number",
+                      "null"
+                    ]
                   },
                   "east": {
-                    "type": "number"
+                    "type": [
+                      "number",
+                      "null"
+                    ]
                   },
                   "known": {
                     "type": "boolean"
                   },
                   "lat": {
-                    "type": "number"
+                    "type": [
+                      "number",
+                      "null"
+                    ]
                   },
                   "lon": {
-                    "type": "number"
+                    "type": [
+                      "number",
+                      "null"
+                    ]
                   },
                   "north": {
-                    "type": "number"
+                    "type": [
+                      "number",
+                      "null"
+                    ]
                   }
                 },
                 "type": "object"
               },
               "home_alt_m": {
                 "description": "Home altitude above mean sea level, m",
-                "type": "number"
+                "type": [
+                  "number",
+                  "null"
+                ]
               },
               "home_lat": {
                 "description": "Home latitude, degrees",
-                "type": "number"
+                "type": [
+                  "number",
+                  "null"
+                ]
               },
               "home_lon": {
                 "description": "Home longitude, degrees",
-                "type": "number"
+                "type": [
+                  "number",
+                  "null"
+                ]
               },
               "lat": {
                 "description": "Latitude, degrees",
-                "type": "number"
+                "type": [
+                  "number",
+                  "null"
+                ]
               },
               "local": {
                 "properties": {
                   "down": {
-                    "type": "number"
+                    "type": [
+                      "number",
+                      "null"
+                    ]
                   },
                   "east": {
-                    "type": "number"
+                    "type": [
+                      "number",
+                      "null"
+                    ]
                   },
                   "north": {
-                    "type": "number"
+                    "type": [
+                      "number",
+                      "null"
+                    ]
                   },
                   "vd": {
-                    "type": "number"
+                    "type": [
+                      "number",
+                      "null"
+                    ]
                   },
                   "ve": {
-                    "type": "number"
+                    "type": [
+                      "number",
+                      "null"
+                    ]
                   },
                   "vn": {
-                    "type": "number"
+                    "type": [
+                      "number",
+                      "null"
+                    ]
                   }
                 },
                 "type": "object"
               },
               "lon": {
                 "description": "Longitude, degrees",
-                "type": "number"
+                "type": [
+                  "number",
+                  "null"
+                ]
               },
               "mission_count": {
                 "description": "MISSION_CURRENT total as the autopilot reports it, -1 until reported",
@@ -1272,7 +1534,10 @@
               },
               "pitch_deg": {
                 "description": "Pitch, degrees",
-                "type": "number"
+                "type": [
+                  "number",
+                  "null"
+                ]
               },
               "position_known": {
                 "type": "boolean"
@@ -1280,7 +1545,10 @@
               "rangefinder": {
                 "properties": {
                   "max_m": {
-                    "type": "number"
+                    "type": [
+                      "number",
+                      "null"
+                    ]
                   },
                   "quality": {
                     "description": "Signal quality, null when not reported",
@@ -1290,7 +1558,10 @@
                     ]
                   },
                   "range_m": {
-                    "type": "number"
+                    "type": [
+                      "number",
+                      "null"
+                    ]
                   },
                   "valid": {
                     "type": "boolean"
@@ -1313,24 +1584,40 @@
               },
               "roll_deg": {
                 "description": "Roll, degrees",
-                "type": "number"
+                "type": [
+                  "number",
+                  "null"
+                ]
               },
               "throttle_pct": {
                 "type": "number"
               },
               "truth": {
+                "description": "Simulator ground truth in metres, null when the vehicle sends none (always on hardware)",
                 "properties": {
                   "alt_m": {
-                    "type": "number"
+                    "type": [
+                      "number",
+                      "null"
+                    ]
                   },
                   "east": {
-                    "type": "number"
+                    "type": [
+                      "number",
+                      "null"
+                    ]
                   },
                   "north": {
-                    "type": "number"
+                    "type": [
+                      "number",
+                      "null"
+                    ]
                   }
                 },
-                "type": "object"
+                "type": [
+                  "object",
+                  "null"
+                ]
               },
               "vibration": {
                 "description": "VIBRATION levels, m/s^2, and accelerometer clipping counts",
@@ -1339,23 +1626,38 @@
                     "type": "number"
                   },
                   "rms": {
-                    "type": "number"
+                    "type": [
+                      "number",
+                      "null"
+                    ]
                   },
                   "x": {
-                    "type": "number"
+                    "type": [
+                      "number",
+                      "null"
+                    ]
                   },
                   "y": {
-                    "type": "number"
+                    "type": [
+                      "number",
+                      "null"
+                    ]
                   },
                   "z": {
-                    "type": "number"
+                    "type": [
+                      "number",
+                      "null"
+                    ]
                   }
                 },
                 "type": "object"
               },
               "yaw_deg": {
                 "description": "Yaw, degrees",
-                "type": "number"
+                "type": [
+                  "number",
+                  "null"
+                ]
               }
             },
             "type": "object"
@@ -1511,46 +1813,6 @@
         ],
         "title": "TilePrefetchRequest",
         "type": "object"
-      },
-      "ValidationError": {
-        "properties": {
-          "ctx": {
-            "title": "Context",
-            "type": "object"
-          },
-          "input": {
-            "title": "Input"
-          },
-          "loc": {
-            "items": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "integer"
-                }
-              ]
-            },
-            "title": "Location",
-            "type": "array"
-          },
-          "msg": {
-            "title": "Message",
-            "type": "string"
-          },
-          "type": {
-            "title": "Error Type",
-            "type": "string"
-          }
-        },
-        "required": [
-          "loc",
-          "msg",
-          "type"
-        ],
-        "title": "ValidationError",
-        "type": "object"
       }
     }
   },
@@ -1572,6 +1834,36 @@
               }
             },
             "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The Host header does not name this console"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The console token is missing or wrong"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The Origin is not this console"
           }
         },
         "summary": "Battery profiles and the active one",
@@ -1603,17 +1895,44 @@
             "description": "Successful Response"
           },
           "400": {
-            "description": "Target refused: outside the geofence or the altitude limits"
-          },
-          "422": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/ApiError"
                 }
               }
             },
-            "description": "Validation Error"
+            "description": "Target refused: outside the geofence or the altitude limits. Also: A parameter or the body is not valid (INVALID_REQUEST). Also: The Host header does not name this console"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The console token is missing or wrong"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The Origin is not this console, or the X-X500-CSRF: 1 header is missing"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The Content-Type is not application/json"
           }
         },
         "summary": "Tap-to-GoTo: fly to a point in GUIDED",
@@ -1636,6 +1955,110 @@
             }
           }
         ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "alt_m": {
+                    "description": "Accepted by: guided_takeoff, takeoff",
+                    "type": [
+                      "number",
+                      "null"
+                    ]
+                  },
+                  "east": {
+                    "description": "Accepted by: inject_hazard, orbit, safe_land",
+                    "type": [
+                      "number",
+                      "null"
+                    ]
+                  },
+                  "height_m": {
+                    "description": "Accepted by: inject_hazard",
+                    "type": [
+                      "number",
+                      "null"
+                    ]
+                  },
+                  "mode": {
+                    "description": "Accepted by: set_mode",
+                    "pattern": "^[A-Za-z][A-Za-z0-9_]{0,31}$",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "north": {
+                    "description": "Accepted by: inject_hazard, orbit, safe_land",
+                    "type": [
+                      "number",
+                      "null"
+                    ]
+                  },
+                  "profile": {
+                    "description": "Accepted by: set_battery_profile",
+                    "pattern": "^[A-Za-z][A-Za-z0-9_]{0,31}$",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "radius_m": {
+                    "description": "Accepted by: orbit",
+                    "type": [
+                      "number",
+                      "null"
+                    ]
+                  },
+                  "simulate": {
+                    "description": "Accepted by: gps_kill",
+                    "type": [
+                      "boolean",
+                      "null"
+                    ]
+                  },
+                  "size_m": {
+                    "description": "Accepted by: inject_hazard",
+                    "type": [
+                      "number",
+                      "null"
+                    ]
+                  },
+                  "speed_ms": {
+                    "description": "Accepted by: orbit",
+                    "type": [
+                      "number",
+                      "null"
+                    ]
+                  },
+                  "u": {
+                    "description": "Accepted by: orbit",
+                    "type": [
+                      "number",
+                      "null"
+                    ]
+                  },
+                  "v": {
+                    "description": "Accepted by: orbit",
+                    "type": [
+                      "number",
+                      "null"
+                    ]
+                  }
+                },
+                "title": "CommandParameters",
+                "type": [
+                  "object",
+                  "null"
+                ]
+              }
+            }
+          },
+          "description": "Command parameters. A command refuses the parameters of another one. null means not given",
+          "required": false
+        },
         "responses": {
           "200": {
             "content": {
@@ -1645,15 +2068,62 @@
             },
             "description": "Successful Response"
           },
-          "422": {
+          "400": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/HttpError"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ApiError"
+                    }
+                  ]
                 }
               }
             },
-            "description": "Validation Error"
+            "description": "The body is not JSON, or a parameter is not valid for this command. Also: A parameter or the body is not valid (INVALID_REQUEST). Also: The Host header does not name this console"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The console token is missing or wrong"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The Origin is not this console, or the X-X500-CSRF: 1 header is missing"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpError"
+                }
+              }
+            },
+            "description": "Unknown command"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The Content-Type is not application/json"
           }
         },
         "summary": "Operator command",
@@ -1677,6 +2147,36 @@
               }
             },
             "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The Host header does not name this console"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The console token is missing or wrong"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The Origin is not this console"
           }
         },
         "summary": "Operator commands and their parameters",
@@ -1719,15 +2219,35 @@
             },
             "description": "Successful Response"
           },
-          "422": {
+          "400": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/ApiError"
                 }
               }
             },
-            "description": "Validation Error"
+            "description": "A parameter or the body is not valid (INVALID_REQUEST). Also: The Host header does not name this console"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The console token is missing or wrong"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The Origin is not this console"
           }
         },
         "summary": "Event timeline",
@@ -1747,6 +2267,46 @@
               }
             },
             "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The Host header does not name this console"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The console token is missing or wrong"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The Origin is not this console"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpError"
+                }
+              }
+            },
+            "description": "No camera frame yet"
           }
         },
         "summary": "Latest camera frame",
@@ -1770,6 +2330,36 @@
               }
             },
             "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The Host header does not name this console"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The console token is missing or wrong"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The Origin is not this console"
           }
         },
         "summary": "Liveness and version",
@@ -1789,6 +2379,36 @@
               }
             },
             "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The Host header does not name this console"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The console token is missing or wrong"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The Origin is not this console"
           }
         },
         "summary": "Recorded sessions and DataFlash logs, newest first",
@@ -1826,15 +2446,55 @@
             },
             "description": "Successful Response"
           },
-          "422": {
+          "400": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/ApiError"
                 }
               }
             },
-            "description": "Validation Error"
+            "description": "A parameter or the body is not valid (INVALID_REQUEST). Also: The Host header does not name this console"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The console token is missing or wrong"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The Origin is not this console, or the X-X500-CSRF: 1 header is missing"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The Content-Type is not application/json"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The sessions folder cannot be written"
           }
         },
         "summary": "Write a synthetic demo flight session",
@@ -1866,13 +2526,64 @@
             },
             "description": "Successful Response"
           },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The Host header does not name this console"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The console token is missing or wrong"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The Origin is not this console"
+          },
           "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
             "description": "No such log"
           },
           "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
             "description": "The log is too large for the built-in reader"
           },
           "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
             "description": "The file is not a readable log"
           }
         },
@@ -1893,6 +2604,36 @@
               }
             },
             "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The Host header does not name this console"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The console token is missing or wrong"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The Origin is not this console"
           }
         },
         "summary": "Mission known on the vehicle",
@@ -1912,6 +2653,76 @@
               }
             },
             "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The Host header does not name this console"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The console token is missing or wrong"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The mavguard-rs policy does not allow mission writes. Also: The Origin is not this console, or the X-X500-CSRF: 1 header is missing"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Another transfer or an AUTO mission is running"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The Content-Type is not application/json"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The vehicle refused the request"
+          },
+          "504": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The vehicle did not answer in time"
           }
         },
         "summary": "Clear the mission on the vehicle",
@@ -1942,15 +2753,75 @@
             },
             "description": "Successful Response"
           },
-          "422": {
+          "400": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/ApiError"
                 }
               }
             },
-            "description": "Validation Error"
+            "description": "The mission has no such item. Also: A parameter or the body is not valid (INVALID_REQUEST). Also: The Host header does not name this console"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The console token is missing or wrong"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The mavguard-rs policy does not allow mission writes. Also: The Origin is not this console, or the X-X500-CSRF: 1 header is missing"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Another transfer is running"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The Content-Type is not application/json"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The vehicle refused the request"
+          },
+          "504": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The vehicle did not answer in time"
           }
         },
         "summary": "Set the current mission item",
@@ -1970,6 +2841,76 @@
               }
             },
             "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The Host header does not name this console"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The console token is missing or wrong"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The Origin is not this console, or the X-X500-CSRF: 1 header is missing"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Another transfer is running"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The Content-Type is not application/json"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The vehicle refused the request"
+          },
+          "504": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The vehicle did not answer in time"
           }
         },
         "summary": "Read the mission from the vehicle",
@@ -2000,15 +2941,45 @@
             },
             "description": "Successful Response"
           },
-          "422": {
+          "400": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/ApiError"
                 }
               }
             },
-            "description": "Validation Error"
+            "description": "The home position is not known and the request names none. Also: A parameter or the body is not valid (INVALID_REQUEST). Also: The Host header does not name this console"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The console token is missing or wrong"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The Origin is not this console, or the X-X500-CSRF: 1 header is missing"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The Content-Type is not application/json"
           }
         },
         "summary": "Write a QGC WPL 110 .waypoints file",
@@ -2040,17 +3011,44 @@
             "description": "Successful Response"
           },
           "400": {
-            "description": "The file is not a valid QGC WPL 110 file"
-          },
-          "422": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/ApiError"
                 }
               }
             },
-            "description": "Validation Error"
+            "description": "The file is not a valid QGC WPL 110 file. Also: A parameter or the body is not valid (INVALID_REQUEST). Also: The Host header does not name this console"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The console token is missing or wrong"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The Origin is not this console, or the X-X500-CSRF: 1 header is missing"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The Content-Type is not application/json"
           }
         },
         "summary": "Parse a QGC WPL 110 .waypoints file",
@@ -2070,6 +3068,46 @@
               }
             },
             "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The Host header does not name this console"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The console token is missing or wrong"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The Origin is not this console, or the X-X500-CSRF: 1 header is missing"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The Content-Type is not application/json"
           }
         },
         "summary": "Start the mission in AUTO",
@@ -2101,17 +3139,44 @@
             "description": "Successful Response"
           },
           "400": {
-            "description": "The polygon or the settings cannot produce a grid"
-          },
-          "422": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/ApiError"
                 }
               }
             },
-            "description": "Validation Error"
+            "description": "The polygon or the settings cannot produce a grid. Also: A parameter or the body is not valid (INVALID_REQUEST). Also: The Host header does not name this console"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The console token is missing or wrong"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The Origin is not this console, or the X-X500-CSRF: 1 header is missing"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The Content-Type is not application/json"
           }
         },
         "summary": "Survey grid generator: lawnmower transects inside a polygon",
@@ -2143,25 +3208,73 @@
             "description": "Successful Response"
           },
           "400": {
-            "description": "Mission refused by the validator, nothing was sent"
-          },
-          "409": {
-            "description": "Another transfer or an AUTO mission is running"
-          },
-          "422": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/ApiError"
                 }
               }
             },
-            "description": "Validation Error"
+            "description": "Mission refused by the validator, nothing was sent. Also: A parameter or the body is not valid (INVALID_REQUEST). Also: The Host header does not name this console"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The console token is missing or wrong"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The mavguard-rs policy does not allow mission writes. Also: The Origin is not this console, or the X-X500-CSRF: 1 header is missing"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Another transfer or an AUTO mission is running"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The Content-Type is not application/json"
           },
           "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
             "description": "The vehicle refused the mission"
           },
           "504": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
             "description": "The transfer timed out"
           }
         },
@@ -2193,15 +3306,45 @@
             },
             "description": "Successful Response"
           },
-          "422": {
+          "400": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/ApiError"
                 }
               }
             },
-            "description": "Validation Error"
+            "description": "A parameter or the body is not valid (INVALID_REQUEST). Also: The Host header does not name this console"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The console token is missing or wrong"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The Origin is not this console, or the X-X500-CSRF: 1 header is missing"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The Content-Type is not application/json"
           }
         },
         "summary": "Validate a mission and compute its metrics",
@@ -2276,15 +3419,55 @@
             },
             "description": "Successful Response"
           },
-          "422": {
+          "400": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/ApiError"
                 }
               }
             },
-            "description": "Validation Error"
+            "description": "Unknown battery profile. Also: A parameter or the body is not valid (INVALID_REQUEST). Also: The Host header does not name this console"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The console token is missing or wrong"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The Origin is not this console"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Another transfer is running"
+          },
+          "504": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The vehicle did not answer in time"
           }
         },
         "summary": "Parameter inspector: live values against the battery profile and the autonomy overlay",
@@ -2304,6 +3487,66 @@
               }
             },
             "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The Host header does not name this console"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The console token is missing or wrong"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The Origin is not this console, or the X-X500-CSRF: 1 header is missing"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Another transfer is running"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The Content-Type is not application/json"
+          },
+          "504": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The vehicle did not answer in time"
           }
         },
         "summary": "Read the whole parameter table from the vehicle",
@@ -2335,31 +3578,83 @@
             "description": "Successful Response"
           },
           "400": {
-            "description": "Invalid name or value, or the value is out of range"
-          },
-          "403": {
-            "description": "The parameter is protected and cannot be written from the console"
-          },
-          "404": {
-            "description": "The parameter has not been read from the vehicle"
-          },
-          "409": {
-            "description": "The vehicle is ARMED: parameter writes are locked"
-          },
-          "422": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/ApiError"
                 }
               }
             },
-            "description": "Validation Error"
+            "description": "Invalid name or value, or the value is out of range. Also: A parameter or the body is not valid (INVALID_REQUEST). Also: The Host header does not name this console"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The console token is missing or wrong"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The parameter is protected, or the mavguard-rs policy does not allow the write. Also: The Origin is not this console, or the X-X500-CSRF: 1 header is missing"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The parameter has not been read from the vehicle"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The vehicle is ARMED: parameter writes are locked. Or another transfer is running"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The Content-Type is not application/json"
           },
           "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
             "description": "The readback does not match the written value"
           },
           "504": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
             "description": "The vehicle did not answer"
           }
         },
@@ -2403,31 +3698,83 @@
             "description": "Successful Response"
           },
           "400": {
-            "description": "Invalid name or value, or the value is out of range"
-          },
-          "403": {
-            "description": "The parameter is protected and cannot be written from the console"
-          },
-          "404": {
-            "description": "The parameter has not been read from the vehicle"
-          },
-          "409": {
-            "description": "The vehicle is ARMED: parameter writes are locked"
-          },
-          "422": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/ApiError"
                 }
               }
             },
-            "description": "Validation Error"
+            "description": "Invalid name or value, or the value is out of range. Also: A parameter or the body is not valid (INVALID_REQUEST). Also: The Host header does not name this console"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The console token is missing or wrong"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The parameter is protected, or the mavguard-rs policy does not allow the write. Also: The Origin is not this console, or the X-X500-CSRF: 1 header is missing"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The parameter has not been read from the vehicle"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The vehicle is ARMED: parameter writes are locked. Or another transfer is running"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The Content-Type is not application/json"
           },
           "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
             "description": "The readback does not match the written value"
           },
           "504": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
             "description": "The vehicle did not answer"
           }
         },
@@ -2450,6 +3797,36 @@
               }
             },
             "description": "Latest snapshot"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The Host header does not name this console"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The console token is missing or wrong"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The Origin is not this console"
           }
         },
         "summary": "Latest telemetry snapshot (same object as the WebSocket state)",
@@ -2469,6 +3846,36 @@
               }
             },
             "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The Host header does not name this console"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The console token is missing or wrong"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The Origin is not this console"
           }
         },
         "summary": "Post-flight summary card",
@@ -2500,17 +3907,44 @@
             "description": "Successful Response"
           },
           "400": {
-            "description": "Invalid box or zoom range, an invalid configured upstream, or too many tiles"
-          },
-          "422": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/ApiError"
                 }
               }
             },
-            "description": "Validation Error"
+            "description": "Invalid box or zoom range, an invalid configured upstream, or too many tiles. Also: A parameter or the body is not valid (INVALID_REQUEST). Also: The Host header does not name this console"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The console token is missing or wrong"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The Origin is not this console, or the X-X500-CSRF: 1 header is missing"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The Content-Type is not application/json"
           }
         },
         "summary": "Fill the offline tile cache for a bounding box",
@@ -2530,6 +3964,36 @@
               }
             },
             "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The Host header does not name this console"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The console token is missing or wrong"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The Origin is not this console"
           }
         },
         "summary": "Offline tile cache size",
@@ -2581,20 +4045,44 @@
             "description": "A 256 px tile. X-Tile-Source says cache or generated"
           },
           "400": {
-            "description": "Malformed tile address"
-          },
-          "404": {
-            "description": "The tile does not exist, or .png was asked and no raster tile is cached"
-          },
-          "422": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/ApiError"
                 }
               }
             },
-            "description": "Validation Error"
+            "description": "Malformed tile address. Also: A parameter or the body is not valid (INVALID_REQUEST). Also: The Host header does not name this console"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The console token is missing or wrong"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The Origin is not this console"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The tile does not exist, or .png was asked and no raster tile is cached"
           }
         },
         "summary": "Map tile: cached raster, else a generated tactical tile (y may end in .svg or .png)",
@@ -2637,15 +4125,35 @@
             },
             "description": "Successful Response"
           },
-          "422": {
+          "400": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "$ref": "#/components/schemas/ApiError"
                 }
               }
             },
-            "description": "Validation Error"
+            "description": "A parameter or the body is not valid (INVALID_REQUEST). Also: The Host header does not name this console"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The console token is missing or wrong"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "The Origin is not this console"
           }
         },
         "summary": "MJPEG camera stream",

@@ -6,8 +6,10 @@ what the console really serves: every route, every field of live snapshots
 and the WebSocket messages.
 """
 
+import dataclasses
 import importlib.util
 import json
+import math
 from pathlib import Path
 
 import pytest
@@ -17,7 +19,7 @@ from helpers import console_client
 from x500_companion.battery_profiles import PROFILE_LIION
 from x500_companion.console import schema as api_schema
 from x500_companion.console.options import ConsoleOptions
-from x500_companion.console.server import create_app
+from x500_companion.console.server import COMMANDS, create_app
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts" / "export_api_schema.py"
@@ -44,6 +46,8 @@ SPEC_TELEMETRY = (
     "home_alt_m",
 )
 HTTP_METHODS = {"get", "post", "put", "delete", "patch"}
+# A measured number: the console sends NaN and infinity as null.
+MEASURED = {"type": ["number", "null"]}
 
 
 def load_export_script():
@@ -126,6 +130,25 @@ def mismatches(value, schema: dict, path: str = "") -> list[str]:
             elif items is not None:
                 found.extend(mismatches(element, items, child))
     return found
+
+
+def assert_answer_is_documented(document: dict, method: str, path: str, response) -> None:
+    """The status is listed for the operation and the JSON body fits its schema."""
+    responses = document["paths"][path][method]["responses"]
+    status = str(response.status_code)
+    assert status in responses, "%s %s answers %s: %s" % (method, path, status, response.text)
+    schema = responses[status]["content"]["application/json"]["schema"]
+    body = response.json()
+    problems = []
+    for option in schema.get("anyOf", [schema]):
+        model = document["components"]["schemas"][option["$ref"].rsplit("/", 1)[1]]
+        problem = mismatches({key: body[key] for key in body if key in model["properties"]}, model)
+        problem += ["%s is missing" % key for key in model.get("required", []) if key not in body]
+        problem += [key for key, child in model["properties"].items() if key in body and body[key] != child.get("const", body[key])]
+        if not problem:
+            return
+        problems.append(problem)
+    pytest.fail("%s %s %s: %s does not fit: %s" % (method, path, status, body, problems))
 
 
 def schema_paths(schema: dict, path: str = "") -> set[str]:
@@ -281,6 +304,72 @@ def test_request_models_and_error_answers_are_documented(document):
     assert state == {"$ref": "#/components/schemas/StateSnapshot"}
 
 
+def test_operator_command_body_and_answers_are_documented(document, app):
+    path = "/api/command/{name}"
+    operation = document["paths"][path]["post"]
+    assert operation["requestBody"]["required"] is False
+    body = operation["requestBody"]["content"]["application/json"]["schema"]
+    assert set(body["type"]) == {"object", "null"} and body["additionalProperties"] is False
+    accepted = {key for name, params in COMMANDS.items() if name != "goto" for key in params}
+    assert set(body["properties"]) == accepted
+    assert body["properties"]["alt_m"]["type"] == ["number", "null"]
+    assert body["properties"]["simulate"]["type"] == ["boolean", "null"]
+    assert body["properties"]["mode"]["type"] == ["string", "null"]
+    assert {"200", "400", "401", "403", "404", "415"} == set(operation["responses"])
+    with console_client(app) as client:
+        # Everything the body schema allows is accepted, with and without a body.
+        for content in (None, "null", "{}", '{"alt_m": null}', '{"alt_m": 5.0}'):
+            assert client.post("/api/command/takeoff", content=content).status_code == 200, content
+        refusals = [
+            (400, client.post("/api/command/takeoff", content="{")),
+            (400, client.post("/api/command/takeoff", content="[]")),
+            (400, client.post("/api/command/takeoff", json={"mode": "AUTO"})),
+            (400, client.post("/api/command/takeoff", json={"alt_m": "high"})),
+            (404, client.post("/api/command/barrel_roll", json={})),
+            (400, client.post("/api/command/hold", headers={"Host": "evil.example"})),
+            (401, client.post("/api/command/hold", headers={"Authorization": "Bearer wrong"})),
+            (403, client.post("/api/command/hold", headers={"X-X500-CSRF": "0"})),
+            (415, client.post("/api/command/hold", headers={"Content-Type": "text/plain"})),
+        ]
+    for status, response in refusals:
+        assert response.status_code == status, response.text
+        assert_answer_is_documented(document, "post", path, response)
+
+
+def test_refusals_of_other_routes_are_documented(document, app):
+    with console_client(app) as client:
+        answers = [
+            (400, "get", "/api/events", client.get("/api/events?limit=many")),
+            (400, "post", "/api/command/goto", client.post("/api/command/goto", json={})),
+            (400, "post", "/api/command/goto", client.post("/api/command/goto", json={"lat": 0.0, "lon": 0.0})),
+            (400, "post", "/api/mission/export", client.post("/api/mission/export", json={"items": []})),
+            (400, "get", "/api/params", client.get("/api/params?profile=none")),
+            (400, "get", "/api/tiles/{z}/{x}/{y}", client.get("/api/tiles/3/1/x")),
+            (400, "get", "/api/tiles/{z}/{x}/{y}", client.get("/api/tiles/a/1/1")),
+            (404, "get", "/api/tiles/{z}/{x}/{y}", client.get("/api/tiles/3/99/1")),
+            (404, "get", "/api/logs/{log_id}", client.get("/api/logs/nope")),
+            (404, "put", "/api/params/{name}", client.put("/api/params/NOT_READ", json={"value": 1})),
+            (503, "get", "/api/frame.jpg", client.get("/api/frame.jpg")),
+            (401, "get", "/api/state", client.get("/api/state", headers={"Authorization": ""})),
+            (403, "get", "/api/state", client.get("/api/state", headers={"Origin": "http://evil.example"})),
+        ]
+    for status, method, path, response in answers:
+        assert response.status_code == status, (path, response.text)
+        assert_answer_is_documented(document, method, path, response)
+
+
+def test_every_operation_lists_the_access_control_answers(document):
+    # The console answers a failed validation with 400, never with FastAPI's 422 body.
+    assert "HTTPValidationError" not in json.dumps(document)
+    for path, item in document["paths"].items():
+        for method, operation in item.items():
+            expected = {"200", "400", "401", "403"} | (set() if method == "get" else {"415"})
+            assert expected <= set(operation["responses"]), "%s %s" % (method, path)
+            assert "422" not in operation["responses"] or path == "/api/logs/{log_id}", path
+            for status, response in operation["responses"].items():
+                assert int(status) < 400 or response["content"]["application/json"]["schema"], path
+
+
 def test_every_reference_in_the_document_resolves(document):
     refs = set(references(document))
     assert "#/components/schemas/StateSnapshot" in refs and len(refs) > 5
@@ -379,6 +468,7 @@ def test_hints_and_descriptions_point_at_real_fields(snapshot_schema):
     paths = schema_paths(snapshot_schema)
     assert set(api_schema.HINTS) - paths == set(), "hints for fields the snapshot no longer has"
     assert set(api_schema.DESCRIPTIONS) - paths == set(), "descriptions for fields the snapshot no longer has"
+    assert set(api_schema.FINITE) - paths == set(), "finite fields the snapshot no longer has"
 
 
 def test_spec_telemetry_fields_are_described(snapshot_schema):
@@ -387,14 +477,16 @@ def test_spec_telemetry_fields_are_described(snapshot_schema):
     for name in SPEC_TELEMETRY:
         assert name in vehicle["properties"], name
         field = vehicle["properties"][name]
-        assert field["type"] == "number" and field.get("description"), name
+        # Counts and enumerations are integers and never null.
+        integer = name in ("gps_sats", "gps_fix_type")
+        assert field["type"] == ("number" if integer else MEASURED["type"]) and field.get("description"), name
     assert vehicle["properties"]["rc_channels"]["items"] == {"type": "number"}
     assert vehicle["properties"]["armed"] == {"type": "boolean"}
     top = snapshot_schema["properties"]
     for name in ("trail", "statustext", "rc", "preflight", "mission", "goto", "battery_profile", "params", "limits",
                  "autonomy", "safety", "perception", "overlay", "radar", "events"):
         assert name in top and top[name].get("description"), name
-    assert top["trail"]["items"] == {"type": "array", "items": {"type": "number"}}
+    assert top["trail"]["items"] == {"type": "array", "items": MEASURED}
     assert set(top["statustext"]["items"]["properties"]) == {"seq", "t", "severity", "text", "source"}
     mission = top["mission"]["properties"]
     for name in ("mission_current_seq", "mission_count", "mission_state", "active", "revision"):
@@ -403,6 +495,52 @@ def test_spec_telemetry_fields_are_described(snapshot_schema):
     assert set(top["goto"]["properties"]) == {"lat", "lon", "alt_m"} and "null" in top["goto"]["type"]
     assert set(top["rc"]["properties"]) >= {"channels", "mode_switch", "kill_switch"}
     assert "items" in top["preflight"]["properties"]
+
+
+def test_nonfinite_telemetry_and_missing_truth_fit_the_schema(document, snapshot_schema, stack, app):
+    orch = stack.orch
+    stack.airborne(0.0, 0.0, 6.0)
+    assert orch.snapshot()["vehicle"]["truth"] is not None
+    # What a real vehicle can do: no SIM_STATE, and a value that is not a number.
+    orch.state.truth_known = False
+    orch.state.hud_airspeed_ms = math.nan
+    orch.state.batt_current = math.inf
+    orch.state.vib_x = math.nan
+    orch._publish(orch.clock())
+    with console_client(app) as client:
+        payload = client.get("/api/state").json()
+    vehicle = payload["vehicle"]
+    assert vehicle["truth"] is None and vehicle["airspeed_ms"] is None
+    assert vehicle["battery"]["current"] is None and vehicle["vibration"]["x"] is None
+    assert mismatches(payload, snapshot_schema) == []
+    committed = json.loads(SCHEMA_PATH.read_text(encoding="ascii"))
+    assert mismatches(payload, committed["components"]["schemas"]["StateSnapshot"]) == []
+
+
+def test_every_vehicle_number_may_be_nonfinite(snapshot_schema, stack):
+    """Each float of the vehicle state in turn, through the encoder of the server."""
+    from x500_companion.console.server import _dumps
+
+    stack.airborne(0.0, 0.0, 6.0)
+    state = stack.orch.state
+    now = stack.orch.clock()
+    nulls = 0
+    for name in [f.name for f in dataclasses.fields(state) if isinstance(getattr(state, f.name), float)]:
+        broken = dataclasses.replace(state, **{name: math.nan})
+        vehicle = json.loads(_dumps(broken.to_dict(now)))
+        nulls += "null" in json.dumps({key: vehicle[key] for key in vehicle if key != "rangefinder"})
+        assert mismatches(vehicle, snapshot_schema["properties"]["vehicle"], "vehicle") == [], name
+    assert nulls > 20
+
+
+def test_only_measured_numbers_are_nullable():
+    inferred = api_schema.snapshot_schema(
+        {"t": 1.5, "tick": 3, "limits": {"max": 2.0}, "vehicle": {"speed": 1.0, "sats": 9}, "rc": {"channels": [{"pct": 5.0}]}}
+    )["properties"]
+    assert inferred["t"]["type"] == "number" and inferred["tick"]["type"] == "number"
+    assert inferred["limits"]["properties"]["max"] == {"type": "number"}
+    assert inferred["vehicle"]["properties"] == {"speed": MEASURED, "sats": {"type": "number"}}
+    assert inferred["rc"]["properties"]["channels"]["items"]["properties"]["pct"] == {"type": "number"}
 
 
 def test_idle_snapshots_fit_the_schema(snapshot_schema, stack):

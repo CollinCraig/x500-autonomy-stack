@@ -48,7 +48,12 @@ def register(app: FastAPI, orch: Orchestrator, options: ConsoleOptions) -> None:
     async def logs() -> JSONResponse:
         return _json(await run_in_threadpool(library.listing))
 
-    @app.post("/api/logs/demo", tags=["logs"], summary="Write a synthetic demo flight session")
+    @app.post(
+        "/api/logs/demo",
+        tags=["logs"],
+        summary="Write a synthetic demo flight session",
+        responses={500: {"description": "The sessions folder cannot be written"}},
+    )
     async def logs_demo(body: DemoLogRequest | None = None) -> JSONResponse:
         request = body or DemoLogRequest()
         try:
