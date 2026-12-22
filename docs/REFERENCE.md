@@ -75,7 +75,8 @@ flowchart LR
 ```
 
 One loop tick, in order: drain telemetry and step the mission and parameter
-transfers, take operator commands, evaluate the safety envelope and act on it,
+transfers, yield if the pilot has changed the flight mode, take operator
+commands, evaluate the safety envelope and act on it,
 capture and process a camera frame when one is due, step the active
 controller, send its filtered setpoint, then record events and publish a
 snapshot to the console. Camera capture is synchronous, so a capture that
@@ -101,12 +102,16 @@ Safety envelope rules, in priority order:
 1. Heartbeat watchdog: a silent link disengages autonomy.
 2. Pilot override: a flight mode the companion did not request latches
    `YIELDED_TO_PILOT`. Setpoints stop and stay stopped until the vehicle is
-   back in GUIDED and the operator taps RE-ENGAGE.
+   back in GUIDED and the operator taps RE-ENGAGE. A command still queued
+   when the pilot's switch arrives is refused.
 3. Battery (4S): low voltage commands RTL, critical voltage commands LAND.
-   The two voltages come from the selected battery profile.
+   The two voltages come from the selected battery profile. Fresh reports
+   have to stay below them for 3 s (low) or 1 s (critical).
 4. Geofence: 50 m radius around home. Leaving it commands RTL.
 5. Altitude: a 0.8 m floor and a 30 m ceiling. Climbing more than 2 m past
-   the ceiling stops the active manoeuvre with a HOLD.
+   the ceiling stops the active manoeuvre with a HOLD. A mission is stopped by
+   requesting GUIDED, and if that is refused or not reported within 3 s, by
+   RTL or LAND.
 
 The companion acts on the battery and the fence only while it is engaged:
 flying a manoeuvre, or holding, returning or supervising a mission it started.
@@ -115,7 +120,8 @@ loss (unless a previously issued unconfirmed RTL/LAND request is still pending
 and retries or escalates to LAND after heartbeat recovery), the envelope
 commands nothing and the autopilot's own failsafes cover the battery and the
 fence. An RTL needs GPS to navigate home, so when the EKF is not on source set
-1 or there is no 3D GPS fix, the companion commands LAND in its place.
+1 or no 3D GPS fix was reported in the last 3 s, the companion commands LAND in
+its place.
 
 Limits are applied in two layers:
 
@@ -220,29 +226,32 @@ drew them: [`docs/console-hazard-abort.png`](console-hazard-abort.png).
   over a default test box around home, with spacing, direction and height.
 - **Validation** on every change: each change is checked against the applicable
   geofence, altitude and mission structure rules. A LOITER_TURNS without a
-  radius counts as the autopilot's default 10 m circle. The bottom bar shows the item
-  count, the path length, and a flight time and battery use estimate for each
-  battery profile.
+  radius counts as the autopilot's default 10 m circle, in the fence check and in
+  the estimates. The bottom bar shows the item count, the path length, and a
+  flight time and battery use estimate for each battery profile.
 - **Upload** validates again on the server, writes the mission to the
   autopilot and reads it back. A mission that does not validate is never
   sent. **Download** reads the vehicle's mission into the editor. Altitudes
-  above sea level are converted to heights above home. An altitude in another
-  frame (terrain) is shown as `CMD_<id>` and does not validate.
+  above sea level are converted to heights above home, and converted and
+  checked again when home moves. An altitude in another frame (terrain) is
+  shown as `CMD_<id>` and does not validate. `VERIFIED` means that the
+  readback matches what was sent and passes the same limits by itself. One
+  mission operation runs at a time, its readback included.
 - **Import and export** of QGC WPL 110 files.
 - **Start mission** is a slide. Switching to AUTO executes whatever mission is
   currently onboard the autopilot. Before commanding AUTO, the server checks
   the mission the console last uploaded or downloaded as cached on the Pi. A
   transfer that starts to change the vehicle's mission empties that cache
-  until it succeeds, and a readback that differs is cached as the vehicle
-  returned it. Start is refused when there is no cached mission, when that
-  cached mission does not validate, when the vehicle has since reported a
-  different item count, or when the vehicle is on the ground and the first item
-  is not TAKEOFF. The console also blocks Start when its editor comparison
-  detects unsaved differences against that cached mission; note that the
-  comparison checks command, coordinates and altitude on the loaded snapshot
-  rather than loiter radius, turns, speed, timing or truncated snapshots. The
-  server does not require the upload readback to have matched: the status line
-  shows VERIFIED or NOT VERIFIED, and checking it is the operator's job.
+  until it succeeds, and what the vehicle returned is what gets cached. Start
+  is refused when there is no cached mission, when that cached mission does
+  not validate, when the vehicle has since reported a different item count, or
+  when the vehicle is on the ground and the first item is not TAKEOFF. The
+  console also blocks Start when its editor comparison detects unsaved
+  differences against that cached mission; note that the comparison checks
+  command, coordinates and altitude on the loaded snapshot rather than loiter
+  radius, turns, speed, timing or truncated snapshots. The server does not
+  require the upload readback to have matched: the status line shows VERIFIED
+  or NOT VERIFIED, and checking it is the operator's job.
 
 ### SYSTEM
 
@@ -1140,10 +1149,18 @@ The companion also guards its own faults:
 - A sensor that goes silent keeps its last good numbers, so age is checked
   too. A range or flow report older than 1 s counts as lost: a safe landing
   follows the EKF height, the GPS-denied return enters its degraded hold, and
-  the preflight checklist turns red.
+  the preflight checklist turns red. A GPS restore needs 3 s of GPS reports that
+  keep coming and starts over when they stop before the switch is confirmed.
+- Disarm needs the autopilot's own landing report (`EXTENDED_SYS_STATE`, at most
+  3 s old). Height, speed, climb rate or a rangefinder reading that contradicts
+  it refuses the disarm.
+- A position lost in the last metre of a landing does not interrupt it: LAND
+  needs no position and is followed up until the vehicle is down.
 - The battery is tracked while the pilot flies, so a re-engage sees its real
-  state. Selecting another battery profile clears the latches that the old
-  thresholds set.
+  state. The voltage comes from `SYS_STATUS`, and from `BATTERY_STATUS` while
+  that has none. A single low report followed by silence commands nothing.
+  Selecting another battery profile clears the latches that the old thresholds
+  set.
 - Logging never delays a failsafe. Every safety mode request, the loop
   failsafe's included, is sent before its event is recorded, and a full or
   failing SD card is counted and shown on the console instead of stopping
