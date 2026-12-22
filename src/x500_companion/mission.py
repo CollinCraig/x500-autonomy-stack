@@ -142,6 +142,8 @@ class WireItem:
     x: int = 0
     y: int = 0
     z: float = 0.0
+    # Read from a legacy MISSION_ITEM: x and y are rounded float32 degrees.
+    legacy: bool = field(default=False, compare=False)
 
     @property
     def lat(self) -> float:
@@ -154,7 +156,8 @@ class WireItem:
     @classmethod
     def from_message(cls, msg: Any) -> "WireItem":
         """Build from a decoded MISSION_ITEM_INT or (legacy) MISSION_ITEM."""
-        if msg.get_type() == "MISSION_ITEM":
+        legacy = msg.get_type() == "MISSION_ITEM"
+        if legacy:
             x = int(round(float(msg.x) * 1e7))
             y = int(round(float(msg.y) * 1e7))
         else:
@@ -172,6 +175,7 @@ class WireItem:
             x=x,
             y=y,
             z=float(msg.z),
+            legacy=legacy,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -364,17 +368,18 @@ def with_home_altitude(items: Sequence[MissionItem], home_alt_m: float) -> list[
 
 
 def items_match(
-    a: Sequence[MissionItem], b: Sequence[MissionItem], position_tolerance_deg: float = 0.0
+    a: Sequence[MissionItem], b: Sequence[MissionItem], position_tolerance_deg: float | Sequence[float] = 0.0
 ) -> list[str]:
     """Compare two missions the way a readback check needs.
 
     Returns one line per difference. Coordinates must match to 1e-7 degrees
     (the wire resolution), altitudes to 1 cm and the other fields to 1e-3.
-    position_tolerance_deg widens the coordinate check for a readback that
-    came through the legacy float messages. A number that is not finite never
-    matches, not even itself.
+    position_tolerance_deg widens the coordinate check for items that came
+    through the legacy float messages: one value for all, or one per item. A
+    number that is not finite never matches, not even itself.
     """
     differences: list[str] = []
+    per_item = None if isinstance(position_tolerance_deg, (int, float)) else position_tolerance_deg
     if len(a) != len(b):
         differences.append("item count %d != %d" % (len(a), len(b)))
     for index, (left, right) in enumerate(zip(a, b), start=1):
@@ -385,8 +390,9 @@ def items_match(
             differences.append("item %d: a field is not a finite number" % index)
             continue
         if left.has_location or right.has_location:
-            if position_tolerance_deg > 0.0:
-                moved = max(abs(left.lat - right.lat), abs(left.lon - right.lon)) > position_tolerance_deg
+            tolerance = position_tolerance_deg if per_item is None else per_item[index - 1]
+            if tolerance > 0.0:
+                moved = max(abs(left.lat - right.lat), abs(left.lon - right.lon)) > tolerance
             else:
                 moved = _e7(left.lat) != _e7(right.lat) or _e7(left.lon) != _e7(right.lon)
             if moved:

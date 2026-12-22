@@ -108,7 +108,7 @@ def stored(rig: Rig) -> list[MissionItem]:
     """The mission in the vehicle store, in operator form."""
     from x500_companion.mission import WireItem
 
-    wire = [WireItem(**{key: item[key] for key in WireItem.__dataclass_fields__}) for item in rig.server.items]
+    wire = [WireItem(**{key: item[key] for key in WireItem.__dataclass_fields__ if key in item}) for item in rig.server.items]
     return from_wire(wire)[1]
 
 

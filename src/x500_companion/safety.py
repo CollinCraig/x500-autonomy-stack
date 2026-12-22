@@ -513,7 +513,8 @@ class SafetyEnvelope:
             # a velocity target has no position to clamp, and the feed-forward
             # of a posvel target would carry on past its clamped position.
             # Without a trusted position the direction is unknown: stop instead.
-            if not position_valid(state, now, cfg.position_timeout_s):
+            # A target that is a stop already passes as it is.
+            if (vn or ve or vd) and not position_valid(state, now, cfg.position_timeout_s):
                 vn = ve = vd = 0.0
                 notes.append("POSITION_INVALID_STOP")
             dn = state.north - state.home_north
