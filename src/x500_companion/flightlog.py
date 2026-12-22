@@ -34,6 +34,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
@@ -1032,6 +1033,8 @@ class FlightLogLibrary:
     profile: Callable[[], BatteryProfile] = lambda: get_profile(None)
     cache_size: int = 48
     _cache: "OrderedDict[tuple[Any, ...], dict[str, Any]]" = field(default_factory=OrderedDict, repr=False)
+    # The console reads logs from several worker threads.
+    _cache_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     # Discovery ----------------------------------------------------------
 
@@ -1106,22 +1109,26 @@ class FlightLogLibrary:
         profile = self.profile()
         tool = self.binlog_tool() if entry.kind == "dataflash" else None
         key = (entry.id, entry.stamp, profile.name, tool)
-        cached = self._cache.get(key)
-        if cached is not None:
-            self._cache.move_to_end(key)
-            return cached
+        with self._cache_lock:
+            cached = self._cache.get(key)
+            if cached is not None:
+                self._cache.move_to_end(key)
+                return cached
         if entry.kind == "session":
             report = read_session(entry.path, profile)
         else:
             report = read_dataflash(entry.path, profile, tool)
         report = {"id": entry.id, **report}
-        self._cache[key] = report
-        while len(self._cache) > self.cache_size:
-            self._cache.popitem(last=False)
+        with self._cache_lock:
+            self._cache[key] = report
+            while len(self._cache) > self.cache_size:
+                self._cache.popitem(last=False)
         return report
 
     def _cached_report(self, entry: LogEntry) -> dict[str, Any] | None:
-        for key, report in self._cache.items():
+        with self._cache_lock:
+            cached = list(self._cache.items())
+        for key, report in cached:
             if key[0] == entry.id and key[1] == entry.stamp:
                 return report
         return None

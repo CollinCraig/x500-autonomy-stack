@@ -1,5 +1,6 @@
 """Offline map tiles: Web Mercator maths, the generated tile, the cache and prefetch."""
 
+import http.client
 import http.server
 import math
 import threading
@@ -322,6 +323,16 @@ def test_prefetch_falls_back_to_generated_tiles_when_upstream_fails(tmp_path):
     assert result["upstream_aborted"] is True and result["fetched"] == 0
     assert result["generated"] == result["tiles"] == 52
     assert cache.find_raster(18, *tile_for(HOME[0], HOME[1], 18)) is None
+
+
+def test_prefetch_survives_a_broken_http_answer(tmp_path):
+    """A transfer cut short raises http.client.IncompleteRead, which is not an OSError."""
+
+    def opener(url, timeout_s):
+        raise http.client.IncompleteRead(b"half a tile")
+
+    result = prefetch(TileCache(tmp_path), *box_args(), 15, 16, upstream="http://127.0.0.1:9/{z}/{x}/{y}", opener=opener)
+    assert result["ok"] and result["failed"] > 0 and result["generated"] == result["tiles"]
 
 
 def test_prefetch_stops_asking_the_upstream_after_its_time_budget(tmp_path):

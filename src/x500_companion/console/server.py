@@ -171,9 +171,13 @@ def validate_command(name: str, params: Any) -> dict[str, Any]:
                 raise CommandError("%s must be a short name" % key)
             clean[key] = value
             continue
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        try:
+            number = float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else math.nan
+        except OverflowError:  # an integer beyond the float range
+            number = math.inf
+        if not math.isfinite(number):
             raise CommandError("%s must be a finite number" % key)
-        clean[key] = float(value)
+        clean[key] = number
     return clean
 
 
@@ -181,8 +185,34 @@ def _mission_items(models: list[MissionItemModel]) -> list[MissionItem]:
     return [MissionItem.from_dict(model.model_dump()) for model in models]
 
 
+def _finite_or_null(value: Any) -> Any:
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {key: _finite_or_null(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_finite_or_null(item) for item in value]
+    return value
+
+
+def _dumps(content: Any) -> str:
+    """Standard JSON. NaN and infinity, which a browser cannot parse, become null.
+
+    One such number from the vehicle must not blank the whole console.
+    """
+    try:
+        return json.dumps(content, allow_nan=False)
+    except ValueError:
+        return json.dumps(_finite_or_null(content), allow_nan=False)
+
+
+class _SafeJSONResponse(JSONResponse):
+    def render(self, content: Any) -> bytes:
+        return _dumps(content).encode("ascii")
+
+
 def _json(content: Any, status_code: int = 200) -> JSONResponse:
-    return JSONResponse(content, status_code=status_code, headers=NO_CACHE)
+    return _SafeJSONResponse(content, status_code=status_code, headers=NO_CACHE)
 
 
 def _rejection(code: str, message: str, status_code: int = 400, **extra: Any) -> JSONResponse:
@@ -271,17 +301,17 @@ def create_app(orch: Orchestrator, snapshot_hz: float = 10.0, options: ConsoleOp
 
     @app.get("/api/state", tags=["status"], summary="Latest telemetry snapshot (same object as the WebSocket state)")
     async def state() -> JSONResponse:
-        return JSONResponse(state_payload(), headers=NO_CACHE)
+        return _json(state_payload())
 
     @app.get("/api/summary", tags=["status"], summary="Post-flight summary card")
     async def summary() -> JSONResponse:
-        return JSONResponse(await run_in_threadpool(orch.summary), headers=NO_CACHE)
+        return _json(await run_in_threadpool(orch.summary))
 
     @app.get("/api/events", tags=["status"], summary="Event timeline")
     async def events(after: float = -1.0, limit: int = 200) -> JSONResponse:
         limit = max(1, min(int(limit), 2000))
         items = [e for e in list(orch.recorder.events) if e["t"] > after]
-        return JSONResponse({"events": items[-limit:], "count": len(items)}, headers=NO_CACHE)
+        return _json({"events": items[-limit:], "count": len(items)})
 
     @app.get("/api/commands", tags=["commands"], summary="Operator commands and their parameters")
     async def commands() -> dict[str, Any]:
@@ -307,7 +337,7 @@ def create_app(orch: Orchestrator, snapshot_hz: float = 10.0, options: ConsoleOp
         if body.strip():
             try:
                 params = json.loads(body)
-            except ValueError:
+            except (ValueError, RecursionError):
                 raise HTTPException(status_code=400, detail="body must be JSON") from None
         if name not in COMMANDS:
             raise HTTPException(status_code=404, detail="unknown command: %s" % name)
@@ -316,7 +346,7 @@ def create_app(orch: Orchestrator, snapshot_hz: float = 10.0, options: ConsoleOp
         except CommandError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None
         # A refused command is a normal operational answer, not an HTTP error.
-        return JSONResponse(result, headers=NO_CACHE)
+        return _json(result)
 
     # Mission planner ----------------------------------------------------
 
@@ -566,7 +596,7 @@ def create_app(orch: Orchestrator, snapshot_hz: float = 10.0, options: ConsoleOp
                 tick = snap.get("tick", 0)
                 if tick != last_tick:
                     last_tick = tick
-                    await socket.send_text(json.dumps({"type": "state", "data": snap}))
+                    await socket.send_text(_dumps({"type": "state", "data": snap}))
                 await asyncio.sleep(period)
 
         async def answer(message: dict[str, Any]) -> None:
@@ -578,7 +608,7 @@ def create_app(orch: Orchestrator, snapshot_hz: float = 10.0, options: ConsoleOp
             except (ValueError, CommandError) as exc:
                 reply["result"] = {"ok": False, "message": str(exc)}
             try:
-                await socket.send_text(json.dumps(reply))
+                await socket.send_text(_dumps(reply))
             except (WebSocketDisconnect, RuntimeError):
                 pass
 
@@ -594,12 +624,12 @@ def create_app(orch: Orchestrator, snapshot_hz: float = 10.0, options: ConsoleOp
                     message = json.loads(text)
                     if not isinstance(message, dict):
                         raise CommandError("message must be a JSON object")
-                except (ValueError, CommandError) as exc:
+                except (ValueError, RecursionError, CommandError) as exc:
                     refusal = {"type": "ack", "id": None, "result": {"ok": False, "message": str(exc)}}
                     await socket.send_text(json.dumps(refusal))
                     continue
                 if message.get("type") == "ping":
-                    await socket.send_text(json.dumps({"type": "pong", "id": message.get("id")}))
+                    await socket.send_text(_dumps({"type": "pong", "id": message.get("id")}))
                     continue
                 task = asyncio.create_task(answer(message))
                 commands.add(task)

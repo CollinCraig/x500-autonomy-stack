@@ -16,6 +16,7 @@ Every path component is built from validated integers.
 
 from __future__ import annotations
 
+import http.client
 import math
 import time
 import urllib.error
@@ -434,7 +435,7 @@ def prefetch(
                     size += len(data)
                     consecutive_failures = 0
                     continue
-                except (OSError, ValueError, urllib.error.URLError):
+                except (OSError, ValueError, http.client.HTTPException):  # URLError is an OSError
                     result["failed"] += 1
                     consecutive_failures += 1
                     if consecutive_failures >= UPSTREAM_MAX_CONSECUTIVE_FAILURES:

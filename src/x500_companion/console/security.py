@@ -43,7 +43,6 @@ import os
 import secrets
 import socket
 from dataclasses import dataclass, field
-from http.cookies import SimpleCookie
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Iterable
 from urllib.parse import parse_qs, urlsplit
@@ -87,8 +86,8 @@ def check_token(token: str) -> str:
     token = (token or "").strip()
     if len(token) < MIN_TOKEN_LENGTH:
         raise TokenError("the console token must be at least %d characters" % MIN_TOKEN_LENGTH)
-    if any(c.isspace() or not c.isprintable() or c in ';,"\\' for c in token):
-        raise TokenError("the console token must be printable, without spaces, quotes, commas or semicolons")
+    if not token.isascii() or any(c.isspace() or not c.isprintable() or c in ';,"\\' for c in token):
+        raise TokenError("the console token must be printable ASCII, without spaces, quotes, commas or semicolons")
     return token
 
 
@@ -228,15 +227,12 @@ class ConsoleSecurity:
             return headers[TOKEN_HEADER].strip(), "header"
         if query.get(TOKEN_QUERY):
             return query[TOKEN_QUERY][0], "query"
-        cookie_header = headers.get("cookie", "")
-        if cookie_header:
-            jar: SimpleCookie = SimpleCookie()
-            try:
-                jar.load(cookie_header)
-            except Exception:  # a malformed cookie header is just no token
-                return None, "none"
-            if COOKIE_NAME in jar:
-                return jar[COOKIE_NAME].value, "cookie"
+        # Split by hand: http.cookies drops every cookie when one is malformed,
+        # and cookies of other services on this host arrive here too.
+        for pair in headers.get("cookie", "").split(";"):
+            name, _, value = pair.partition("=")
+            if name.strip() == COOKIE_NAME:
+                return value.strip().strip('"'), "cookie"
         return None, "none"
 
 
