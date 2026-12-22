@@ -474,7 +474,7 @@ def test_mission_upload_is_read_back_and_verified(stack):
     assert sim.missions.uploads_completed == 1 and sim.missions.downloads_served == 1
     assert len(sim.missions.items) == len(items) + 1
     assert [int(i["command"]) for i in sim.missions.items[1:]] == [22, 16, 16, 16, 20]
-    assert orch.vehicle_mission == items and orch.vehicle_mission_verified and orch.mission_revision == 1
+    assert items_match(items, orch.vehicle_mission) == [] and orch.vehicle_mission_verified and orch.mission_revision == 1
     assert orch.mission.last_op["kind"] == "download"
     event = events_of(stack, "MISSION_UPLOAD")
     assert len(event) == 1 and event[0]["data"] == {"items": 5, "verified": True, "differences": []}
@@ -830,7 +830,7 @@ def test_upload_and_clear_are_refused_while_a_mission_is_active(stack):
     clear = orch.mission_clear()
     assert clear["ok"] is False and clear["code"] == "BUSY"
     assert tap.raw == [] and orch.tick_count == tick
-    assert len(sim.missions.items) == stored and orch.vehicle_mission == items
+    assert len(sim.missions.items) == stored and items_match(items, orch.vehicle_mission) == []
     assert orch.supervisor == "MISSION"
     # Controllers cannot start on top of the mission either.
     for name in ("safe_land", "orbit", "gps_kill", "mission_start"):

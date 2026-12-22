@@ -100,5 +100,5 @@ BENCH_PARAMS: dict[str, float] = {
     "ANGLE_MAX": 3000.0,
     "PILOT_SPEED_UP": 150.0,
     "LOIT_SPEED": 500.0,
-    "CIRCLE_RADIUS": 400.0,
+    "CIRCLE_RADIUS": 1000.0,
 }

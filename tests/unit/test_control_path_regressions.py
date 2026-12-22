@@ -8,12 +8,14 @@ no longer matched the vehicle.
 
 import math
 import threading
+from dataclasses import replace
 
 import pytest
 
 from gcs_helpers import box_mission, fast_stack, ground_ready, latlon, start_mission
 from helpers import events_of, make_state, new_stack
 from x500_companion.linkops import LinkOpError
+from x500_companion.mission import MissionItem, items_match, mission_metrics, validate_mission
 from x500_companion.safety import SafetyAction, SafetyEnvelope, Setpoint
 from x500_companion.sim.loopback import mavlink2
 from x500_companion.telemetry import MAV_LANDED_STATE_ON_GROUND, TelemetryStore
@@ -461,3 +463,127 @@ def test_one_critical_sample_never_lands_the_vehicle(last_age_s):
         now = 120.0 + 0.5 * tick
         verdict = env.evaluate(make_state(now, batt_voltage=CRITICAL_V), now, engaged=True)
     assert verdict.action == SafetyAction.LAND
+
+
+# Mission readback, transfers and home -------------------------------------
+
+
+def store_differently(stack, change):
+    """The vehicle keeps something else than it was sent: change(items) runs before each readback."""
+    server = stack.sim.missions
+    real = server._rx_mission_request_list
+    server._rx_mission_request_list = lambda msg: (change(server.items), real(msg))
+
+
+@pytest.mark.parametrize("stored_alt, code, start_code", [
+    (math.nan, "READBACK_MISMATCH", "INVALID_PARAM"),
+    (30.01, "READBACK_INVALID", "ALTITUDE_CEILING"),  # within the comparison tolerance of 30 m
+])
+def test_a_readback_outside_the_limits_is_never_verified(stack, stored_alt, code, start_code):
+    orch = stack.orch
+    ground_ready(stack)
+    store_differently(stack, lambda items: items[1].update(z=stored_alt))
+    result = orch.mission_upload(box_mission(stack, alt_m=30.0))
+    assert not result["ok"] and result["code"] == code and not result["verified"]
+    assert not result["validation"]["ok"] and not orch.vehicle_mission_verified
+    assert orch.mission_download()["validation"]["ok"] is False and not orch.vehicle_mission_verified
+    orch.command("arm")
+    stack.run(1.0)
+    assert orch.command("mission_start")["code"] == start_code
+    stack.run(1.0)
+    assert stack.sim.mode_name == "GUIDED"
+
+
+def test_a_mission_drawn_on_the_ceiling_survives_the_wire(tmp_path):
+    """30.1 is not a float32: the vehicle stores 30.1000004."""
+    stack = fast_stack(tmp_path / "session")
+    stack.orch.config = replace(stack.orch.config, safety=replace(stack.orch.config.safety, alt_ceiling_m=30.1))
+    ground_ready(stack)
+    assert stack.orch.mission_upload(box_mission(stack, alt_m=30.1))["verified"]
+    stack.orch.recorder.close()
+
+
+def test_two_missions_that_are_not_numbers_do_not_match():
+    broken = [MissionItem("TAKEOFF", alt_m=math.nan)]
+    assert items_match(broken, broken) == ["item 1: a field is not a finite number"]
+
+
+def test_a_slow_download_cannot_overwrite_a_newer_upload(stack, monkeypatch):
+    orch = stack.orch
+    ground_ready(stack)
+    assert orch.mission_upload(box_mission(stack, alt_m=8.0))["ok"]
+    read, resume = threading.Event(), threading.Event()
+    transfer = orch.mission.download
+
+    def paused_after_the_transfer():
+        wire = transfer()
+        if not read.is_set():
+            read.set()
+            assert resume.wait(20.0)
+        return wire
+
+    monkeypatch.setattr(orch.mission, "download", paused_after_the_transfer)
+    download = threading.Thread(target=orch.mission_download, daemon=True)
+    upload = threading.Thread(target=orch.mission_upload, args=(box_mission(stack, alt_m=22.0),), daemon=True)
+    download.start()
+    assert read.wait(20.0)
+    upload.start()
+    upload.join(2.0)  # an upload that does not wait for the download is done by now
+    resume.set()
+    download.join(20.0)
+    upload.join(20.0)
+    assert not download.is_alive() and not upload.is_alive()
+    assert stack.sim.missions.items[1]["z"] == 22.0
+    assert orch.vehicle_mission[0].alt_m == 22.0 and orch.vehicle_mission_verified
+
+
+def test_altitudes_above_sea_level_are_checked_against_the_home_of_now(stack):
+    orch, sim = stack.orch, stack.sim
+    ground_ready(stack)
+    assert orch.mission_upload(box_mission(stack, alt_m=20.0))["ok"]
+    for item in sim.missions.items[1:5]:
+        item.update(frame=mavlink2.MAV_FRAME_GLOBAL, z=604.0)
+    assert orch.mission_download()["validation"]["ok"] and orch.vehicle_mission_verified
+    assert [item.alt_m for item in orch.vehicle_mission[:4]] == [20.0] * 4
+    revision = orch.mission_revision
+    sim.home_alt_m = 569.0
+    orch.command("arm")
+    stack.run(2.0)
+    assert orch.state.home_alt_m == 569.0
+    refused = orch.command("mission_start")
+    assert refused["code"] == "ALTITUDE_CEILING" and "35.0 m" in refused["message"]
+    assert not orch.mission_status()["verified"] and orch.mission_revision > revision
+    # Home back up: the same mission is 20 m above it again.
+    sim.home_alt_m = 584.0
+    stack.run(2.0)
+    assert orch.vehicle_mission_verified and orch.command("mission_start")["ok"]
+
+
+def test_a_loiter_without_a_radius_is_estimated_on_the_circle_it_flies(stack):
+    ground_ready(stack)
+    home = stack.orch._home_point()
+    lat, lon = latlon(stack, 12.0, 0.0)
+    given = MissionItem("LOITER_TURNS", lat=lat, lon=lon, alt_m=8.0, turns=100.0, radius_m=10.0)
+    default = replace(given, radius_m=0.0)
+    metrics = mission_metrics([default], home)
+    assert metrics == mission_metrics([given], home)
+    assert metrics["horizontal_distance_m"] > 6000.0 and metrics["max_distance_from_home_m"] == pytest.approx(22.0, abs=0.1)
+    assert not any(pack["within_endurance"] for pack in metrics["batteries"].values())
+    # The fence counts the same circle.
+    far = latlon(stack, 40.0, 0.0)
+    errors = validate_mission([replace(default, lat=far[0], lon=far[1])], home).errors
+    assert [(error["code"], error["distance_m"]) for error in errors] == [("GEOFENCE", pytest.approx(50.0, abs=0.1))]
+
+
+def test_the_bench_vehicle_flies_a_loiter_without_a_radius(stack):
+    lat, lon = latlon(stack, 15.0, 0.0)
+    start_mission(stack, [
+        MissionItem("TAKEOFF", alt_m=5.0),
+        MissionItem("LOITER_TURNS", lat=lat, lon=lon, alt_m=5.0, turns=1.0),
+        MissionItem("RTL"),
+    ])
+    assert stack.run(40.0, until=lambda: stack.sim.missions.current == 2)
+    began, radii = stack.t, []
+    assert stack.run(60.0, until=lambda: radii.append(math.hypot(stack.sim.north - 15.0, stack.sim.east)) or stack.sim.missions.current == 3)
+    assert stack.t - began > 15.0, "one turn of 63 m at 3 m/s"
+    assert max(radii[-100:]) < 11.5 and min(radii[-100:]) > 7.0

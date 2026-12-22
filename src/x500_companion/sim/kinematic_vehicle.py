@@ -25,6 +25,7 @@ from typing import Any
 
 from ..config import MTF01P_MAX_RANGE_M, MTF01P_MIN_RANGE_M
 from ..geometry import clamp, latlon_from_ne, ne_from_latlon, wrap_pi
+from ..mission import WireItem, item_from_wire, loiter_radius_m
 from ..telemetry import COPTER_MODES, MODE_NUMBERS
 from .default_params import BENCH_PARAMS
 from .loopback import LoopbackConnection, VehicleMissionServer, mavlink2
@@ -437,7 +438,9 @@ class KinematicVehicleSim:
                 bearing = math.atan2(east - self.est_east, north - self.est_north)
                 if math.hypot(east - self.est_east, north - self.est_north) > 2.0:
                     self.yaw_target = bearing
-            radius = float(item["param3"]) if command == mavlink2.MAV_CMD_NAV_LOITER_TURNS else 0.0
+            radius = 0.0
+            if command == mavlink2.MAV_CMD_NAV_LOITER_TURNS:
+                radius = loiter_radius_m(item_from_wire(WireItem(**item), self.home_alt_m))
             dist = math.hypot(north - self.est_north, east - self.est_east)
             if "arrived_t" not in auto:
                 if dist <= radius + _WP_RADIUS_M and abs(self.down - target_down) < 0.5:

@@ -197,13 +197,16 @@
 
   // List and editor -------------------------------------------------------
 
+  // Without a radius the autopilot flies its default 10 m circle (mission.py, loiter_radius_m).
+  function loiterRadius(item) { return item.radius_m > 0 ? item.radius_m : 10; }
+
   function detail(item) {
     var h = X.home();
     var range = h && isLocated(item) ? ', ' + X.num(M.distanceM(h.lat, h.lon, item.lat, item.lon), 0) + ' m from home' : '';
     switch (item.command) {
       case 'TAKEOFF': return 'climb to ' + X.num(item.alt_m, 0) + ' m';
       case 'WAYPOINT': return X.num(item.alt_m, 0) + ' m' + (item.hold_s > 0 ? ', hold ' + X.num(item.hold_s, 0) + ' s' : '') + range;
-      case 'LOITER_TURNS': return X.num(item.turns, 0) + ' turns, r ' + X.num(item.radius_m, 0) + ' m at ' + X.num(item.alt_m, 0) + ' m' + range;
+      case 'LOITER_TURNS': return X.num(item.turns, 0) + ' turns, r ' + X.num(loiterRadius(item), 0) + ' m at ' + X.num(item.alt_m, 0) + ' m' + range;
       case 'LOITER_TIME': return X.num(item.time_s, 0) + ' s at ' + X.num(item.alt_m, 0) + ' m' + range;
       case 'ROI': return 'camera target' + range;
       case 'DO_CHANGE_SPEED': return X.num(item.speed_ms, 1) + ' m/s';
@@ -366,9 +369,9 @@
       if (!isLocated(item)) { continue; }
       p = m.project(item.lat, item.lon);
       var stroke = violating[i + 1] ? '#ff3b4e' : (item.command === 'ROI' ? '#ff5cf0' : (item.command === 'LAND' ? '#3dff8f' : '#35d6ff'));
-      if (item.command === 'LOITER_TURNS' && item.radius_m > 0) {
+      if (item.command === 'LOITER_TURNS') {
         ctx.strokeStyle = stroke; ctx.lineWidth = 1.5; ctx.setLineDash([4, 4]);
-        ctx.beginPath(); ctx.arc(p.x, p.y, item.radius_m / m.mpp(), 0, Math.PI * 2); ctx.stroke(); ctx.setLineDash([]);
+        ctx.beginPath(); ctx.arc(p.x, p.y, loiterRadius(item) / m.mpp(), 0, Math.PI * 2); ctx.stroke(); ctx.setLineDash([]);
       }
       if (i === selected) {
         ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 2;

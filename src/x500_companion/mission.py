@@ -110,6 +110,11 @@ DEFAULT_CIRCLE_RADIUS_M = 10.0
 # ArduPilot stores turns in one byte and times in 16 bits: more is cut short, not refused.
 MAX_LOITER_TURNS = 255.0
 MAX_WAIT_S = 65535.0
+# What a value may gain on the wire (altitude and speed as float32, degrees as 1e-7 steps).
+# A plan drawn exactly on a limit must still validate when it is read back.
+WIRE_ALT_ROUNDING_M = 0.001
+WIRE_POSITION_ROUNDING_M = 0.01
+WIRE_SPEED_ROUNDING_MS = 0.001
 DEFAULT_ACCEPT_RADIUS_M = 1.0
 # Vertical speeds used for time estimates (the SITL and airframe WP_SPD_UP, WP_SPD_DN).
 CLIMB_SPEED_MS = 1.5
@@ -179,7 +184,8 @@ class MissionItem:
 
     command is one of SUPPORTED_COMMANDS, or "CMD_<id>" for a command read
     from a vehicle that this planner does not edit. Fields a command does not
-    use stay at zero.
+    use stay at zero. An item whose altitude came in above sea level keeps its
+    wire form in raw, so with_home_altitude can convert it again.
 
         TAKEOFF          alt_m
         WAYPOINT         lat, lon, alt_m, hold_s
@@ -252,6 +258,14 @@ class HomePoint:
         return {"lat": round(self.lat, 7), "lon": round(self.lon, 7), "alt_m": round(self.alt_m, 2)}
 
 
+def loiter_radius_m(item: MissionItem) -> float:
+    """The circle a LOITER_TURNS flies. Without a radius that is the autopilot's default.
+
+    Validation, the estimates and the bench vehicle all use this one.
+    """
+    return item.radius_m if item.radius_m > 0.0 else DEFAULT_CIRCLE_RADIUS_M
+
+
 def _e7(value: float) -> int:
     return int(round(value * 1e7))
 
@@ -292,23 +306,25 @@ def item_from_wire(wire: WireItem, home_alt_m: float | None = None) -> MissionIt
     """
     name = COMMAND_NAMES.get(wire.command)
     lat, lon, alt = wire.lat, wire.lon, wire.z
+    raw: WireItem | None = None
     if name in ALTITUDE_COMMANDS or name == "ROI":
         if wire.frame in ABSOLUTE_FRAMES and home_alt_m is not None:
             alt -= home_alt_m
+            raw = wire
         elif wire.frame not in RELATIVE_FRAMES:
             name = None
     if name is None:
         return MissionItem(command="CMD_%d" % wire.command, lat=lat, lon=lon, alt_m=alt, raw=wire)
     if name == "TAKEOFF":
-        return MissionItem(name, alt_m=alt)
+        return MissionItem(name, alt_m=alt, raw=raw)
     if name == "WAYPOINT":
-        return MissionItem(name, lat=lat, lon=lon, alt_m=alt, hold_s=wire.param1)
+        return MissionItem(name, lat=lat, lon=lon, alt_m=alt, hold_s=wire.param1, raw=raw)
     if name == "LOITER_TURNS":
-        return MissionItem(name, lat=lat, lon=lon, alt_m=alt, turns=wire.param1, radius_m=wire.param3)
+        return MissionItem(name, lat=lat, lon=lon, alt_m=alt, turns=wire.param1, radius_m=wire.param3, raw=raw)
     if name == "LOITER_TIME":
-        return MissionItem(name, lat=lat, lon=lon, alt_m=alt, time_s=wire.param1)
+        return MissionItem(name, lat=lat, lon=lon, alt_m=alt, time_s=wire.param1, raw=raw)
     if name == "ROI":
-        return MissionItem(name, lat=lat, lon=lon, alt_m=alt)
+        return MissionItem(name, lat=lat, lon=lon, alt_m=alt, raw=raw)
     if name == "DO_CHANGE_SPEED":
         return MissionItem(name, speed_ms=wire.param2)
     if name == "LAND":
@@ -335,6 +351,18 @@ def from_wire(wire: Sequence[WireItem]) -> tuple[HomePoint | None, list[MissionI
     return home, [item_from_wire(entry, home.alt_m) for entry in wire[1:]]
 
 
+def with_home_altitude(items: Sequence[MissionItem], home_alt_m: float) -> list[MissionItem]:
+    """Convert the altitudes above sea level again for a home at home_alt_m.
+
+    The vehicle flies such an item at the same height above the sea wherever
+    home is, so its height above home changes with home.
+    """
+    return [
+        item_from_wire(item.raw, home_alt_m) if item.raw is not None and item.raw.frame in ABSOLUTE_FRAMES else item
+        for item in items
+    ]
+
+
 def items_match(
     a: Sequence[MissionItem], b: Sequence[MissionItem], position_tolerance_deg: float = 0.0
 ) -> list[str]:
@@ -343,7 +371,8 @@ def items_match(
     Returns one line per difference. Coordinates must match to 1e-7 degrees
     (the wire resolution), altitudes to 1 cm and the other fields to 1e-3.
     position_tolerance_deg widens the coordinate check for a readback that
-    came through the legacy float messages.
+    came through the legacy float messages. A number that is not finite never
+    matches, not even itself.
     """
     differences: list[str] = []
     if len(a) != len(b):
@@ -351,6 +380,9 @@ def items_match(
     for index, (left, right) in enumerate(zip(a, b), start=1):
         if left.command != right.command:
             differences.append("item %d: command %s != %s" % (index, left.command, right.command))
+            continue
+        if not (_finite(*_numbers(left)) and _finite(*_numbers(right))):
+            differences.append("item %d: a field is not a finite number" % index)
             continue
         if left.has_location or right.has_location:
             if position_tolerance_deg > 0.0:
@@ -392,6 +424,10 @@ class MissionValidation:
 
 def _finite(*values: float) -> bool:
     return all(isinstance(v, (int, float)) and math.isfinite(v) for v in values)
+
+
+def _numbers(item: MissionItem) -> tuple[float, ...]:
+    return (item.lat, item.lon, item.alt_m, item.hold_s, item.radius_m, item.turns, item.time_s, item.speed_ms)
 
 
 def fence_limit_m(cfg: SafetyConfig) -> float:
@@ -445,8 +481,7 @@ def validate_mission(
             else:
                 error(seq, "UNSUPPORTED_COMMAND", "%s: command is not supported by this planner" % label)
             continue
-        numbers = (item.lat, item.lon, item.alt_m, item.hold_s, item.radius_m, item.turns, item.time_s, item.speed_ms)
-        if not _finite(*numbers):
+        if not _finite(*_numbers(item)):
             error(seq, "INVALID_PARAM", "%s: every field must be a finite number" % label)
             continue
         if item.has_location:
@@ -455,8 +490,8 @@ def validate_mission(
                 error(seq, "INVALID_COORDINATE", "%s: latitude and longitude are not a valid position" % label)
             elif home is not None and (item.command in FLY_TO_COMMANDS or item.command == "LAND"):
                 dist = distance_from_home_m(item.lat, item.lon, home)
-                reach = dist + ((item.radius_m or DEFAULT_CIRCLE_RADIUS_M) if item.command == "LOITER_TURNS" else 0.0)
-                if reach > fence_limit_m(cfg):
+                reach = dist + (loiter_radius_m(item) if item.command == "LOITER_TURNS" else 0.0)
+                if reach > fence_limit_m(cfg) + WIRE_POSITION_ROUNDING_M:
                     error(
                         seq,
                         "GEOFENCE",
@@ -466,7 +501,7 @@ def validate_mission(
                         limit_m=fence_limit_m(cfg),
                     )
         if item.command in ALTITUDE_COMMANDS:
-            if item.alt_m > cfg.alt_ceiling_m:
+            if item.alt_m > cfg.alt_ceiling_m + WIRE_ALT_ROUNDING_M:
                 error(
                     seq,
                     "ALTITUDE_CEILING",
@@ -474,7 +509,7 @@ def validate_mission(
                     alt_m=round(item.alt_m, 2),
                     limit_m=cfg.alt_ceiling_m,
                 )
-            elif item.alt_m < cfg.alt_floor_m:
+            elif item.alt_m < cfg.alt_floor_m - WIRE_ALT_ROUNDING_M:
                 error(
                     seq,
                     "ALTITUDE_FLOOR",
@@ -494,7 +529,7 @@ def validate_mission(
         if item.command == "DO_CHANGE_SPEED":
             if item.speed_ms <= 0.0:
                 error(seq, "INVALID_PARAM", "%s: speed must be greater than zero" % label)
-            elif item.speed_ms > cfg.max_horizontal_speed_ms:
+            elif item.speed_ms > cfg.max_horizontal_speed_ms + WIRE_SPEED_ROUNDING_MS:
                 error(
                     seq,
                     "SPEED_LIMIT",
@@ -573,13 +608,14 @@ def mission_metrics(
             change_alt(item.alt_m)
             alts.append(item.alt_m)
             if home is not None:
-                max_dist = max(max_dist, distance_from_home_m(item.lat, item.lon, home))
+                circle_m = loiter_radius_m(item) if item.command == "LOITER_TURNS" else 0.0
+                max_dist = max(max_dist, distance_from_home_m(item.lat, item.lon, home) + circle_m)
             if item.command == "WAYPOINT":
                 dwell += max(0.0, item.hold_s)
             elif item.command == "LOITER_TIME":
                 dwell += max(0.0, item.time_s)
             else:
-                circle = 2.0 * math.pi * max(item.radius_m, 0.0) * max(item.turns, 0.0)
+                circle = 2.0 * math.pi * loiter_radius_m(item) * max(item.turns, 0.0)
                 horizontal += circle
                 legs.append((circle, speed_override))
         elif item.command == "DO_CHANGE_SPEED":
