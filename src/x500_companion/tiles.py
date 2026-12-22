@@ -18,9 +18,12 @@ from __future__ import annotations
 
 import http.client
 import math
+import os
+import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterator
@@ -39,6 +42,10 @@ UPSTREAM_MAX_CONSECUTIVE_FAILURES = 5
 UPSTREAM_TIME_BUDGET_S = 180.0
 UPSTREAM_TIMEOUT_S = 5.0
 UPSTREAM_MAX_BYTES = 2_000_000
+# Windows refuses to replace a file that another process (a second console, a
+# virus scanner) has open. Try again this many times, this far apart.
+REPLACE_ATTEMPTS = 20
+REPLACE_RETRY_S = 0.01
 
 # Graticule steps in degrees, largest first.
 _STEPS = (
@@ -272,6 +279,28 @@ def _sniff_extension(data: bytes, content_type: str = "") -> str | None:
     return None
 
 
+def _replace(partial: Path, path: Path, data: bytes) -> None:
+    """Move a finished tile into place. Raises OSError when that stays impossible."""
+    for attempt in range(REPLACE_ATTEMPTS):
+        try:
+            os.replace(partial, path)
+            return
+        except PermissionError:
+            if attempt == REPLACE_ATTEMPTS - 1:
+                # Fine when another writer has stored the same tile.
+                if _same_content(path, data):
+                    return
+                raise
+        time.sleep(REPLACE_RETRY_S)
+
+
+def _same_content(path: Path, data: bytes) -> bool:
+    try:
+        return path.read_bytes() == data
+    except OSError:
+        return False
+
+
 @dataclass(frozen=True)
 class CachedTile:
     path: Path
@@ -284,6 +313,9 @@ class TileCache:
 
     def __init__(self, root: Path | str) -> None:
         self.root = Path(root)
+        # Windows cannot replace a file while a thread reads it, nor read it while
+        # it is replaced, so the two take turns.
+        self._lock = threading.Lock()
 
     def path(self, z: int, x: int, y: int, ext: str) -> Path:
         if not valid_tile(int(z), int(x), int(y)):
@@ -309,12 +341,26 @@ class TileCache:
     def find_svg(self, z: int, x: int, y: int) -> CachedTile | None:
         return self._find(z, x, y, ("svg",))
 
+    def read(self, tile: CachedTile) -> bytes:
+        with self._lock:
+            return tile.path.read_bytes()
+
     def store(self, z: int, x: int, y: int, ext: str, data: bytes) -> Path:
         path = self.path(z, x, y, ext)
         path.parent.mkdir(parents=True, exist_ok=True)
-        partial = path.with_name(path.name + ".part")
-        partial.write_bytes(data)
-        partial.replace(path)
+        # Every writer has its own temporary file. _find() and stats() only know
+        # the plain tile names, so they never serve or count one.
+        partial = path.with_name("%s.%s.part" % (path.name, uuid.uuid4().hex))
+        try:
+            with open(partial, "xb") as handle:
+                handle.write(data)
+            with self._lock:
+                _replace(partial, path, data)
+        finally:
+            try:
+                partial.unlink(missing_ok=True)
+            except OSError:
+                pass
         return path
 
     def stats(self) -> dict[str, Any]:
@@ -364,13 +410,37 @@ def upstream_url(template: str, z: int, x: int, y: int) -> str:
     return template.replace("{z}", str(int(z))).replace("{x}", str(int(x))).replace("{y}", str(int(y)))
 
 
+def declared_length(headers: Any) -> int | None:
+    """Content-Length of a response, None when it declares none. Raises OSError when malformed."""
+    if (headers.get("Transfer-Encoding") or "").strip().lower() == "chunked":
+        return None  # a Content-Length does not count here, and http.client checks the chunks
+    values = {part.strip() for value in headers.get_all("Content-Length") or [] for part in str(value).split(",")}
+    if not values:
+        return None
+    value = values.pop()
+    # A repeated header is fine as long as every copy says the same.
+    if values or not (value.isascii() and value.isdigit()) or len(value) > 18:
+        raise OSError("upstream sent an invalid Content-Length")
+    return int(value)
+
+
 def url_opener(url: str, timeout_s: float) -> tuple[bytes, str]:
-    """Fetch one tile. Returns (data, content type). Raises OSError on failure."""
+    """Fetch one tile. Returns (data, content type). Raises OSError on failure or a cut-off answer."""
     request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     with urllib.request.urlopen(request, timeout=timeout_s) as response:  # noqa: S310 - operator-provided URL
+        # urllib asks for identity and does not decode, so an encoded body is no image.
+        encoding = (response.headers.get("Content-Encoding") or "identity").strip().lower()
+        if encoding != "identity":
+            raise OSError("upstream sent an encoded tile (%s)" % encoding[:40])
+        expected = declared_length(response.headers)
+        if expected is not None and expected > UPSTREAM_MAX_BYTES:
+            raise OSError("tile is larger than %d bytes" % UPSTREAM_MAX_BYTES)
         data = response.read(UPSTREAM_MAX_BYTES + 1)
         if len(data) > UPSTREAM_MAX_BYTES:
             raise OSError("tile is larger than %d bytes" % UPSTREAM_MAX_BYTES)
+        # read(n) returns a short body without an error when the connection drops.
+        if expected is not None and len(data) != expected:
+            raise OSError("tile is cut off: %d of %d bytes" % (len(data), expected))
         return data, response.headers.get("Content-Type", "")
 
 

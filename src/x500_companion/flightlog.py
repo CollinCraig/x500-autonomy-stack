@@ -61,6 +61,9 @@ BINLOG_ENV = "X500_BINLOG_RS"
 BINLOG_NAMES = ("binlog", "binlog-rs")
 # DataFlash record types the report uses.
 DATAFLASH_TYPES = ("POS", "GPS", "ORGN", "BAT", "VIBE", "XKF4", "NKF4", "MODE", "EV", "ERR", "MSG", "ARM")
+# Larger numbers are damage, not measurements. The limit keeps every sum, square
+# and difference of log values finite. It is above any microsecond time stamp.
+MAX_NUMBER = 1e18
 # Above this height over the takeoff point a DataFlash log counts as flying.
 AIRBORNE_ALT_M = 0.3
 # A session sample this close to home is used as the home position of the report.
@@ -559,17 +562,19 @@ def _read_json_lines(path: Path, limit: int) -> Iterator[dict[str, Any]]:
                 continue
             try:
                 record = json.loads(line)
-            except ValueError:
+            except (ValueError, RecursionError):  # ValueError: also an integer with too many digits
                 continue
             if isinstance(record, dict):
                 yield record
 
 
 def _number(value: Any) -> float | None:
+    """A usable number as a float, else None."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    number = float(value)
-    return number if math.isfinite(number) else None
+    # Compared before the conversion: float() raises OverflowError for a huge
+    # integer. NaN and infinity fail the comparison too.
+    return float(value) if -MAX_NUMBER <= value <= MAX_NUMBER else None
 
 
 def _dig(data: Any, *keys: str) -> Any:
@@ -583,7 +588,7 @@ def _dig(data: Any, *keys: str) -> Any:
 def _read_summary(folder: Path) -> dict[str, Any]:
     try:
         data = json.loads((folder / "summary.json").read_text(encoding="ascii", errors="replace"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return {}
     return data if isinstance(data, dict) else {}
 
@@ -854,7 +859,7 @@ def binlog_health(tool: str, path: Path, profile: BatteryProfile) -> dict[str, A
         return None
     try:
         report = json.loads(done.stdout)
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
     if not isinstance(report, dict) or report.get("schema_version") != 1 or report.get("command") != "health":
         return None
@@ -1105,10 +1110,15 @@ class FlightLogLibrary:
 
     # Reports ------------------------------------------------------------
 
+    @staticmethod
+    def _cache_key(entry: LogEntry, profile: BatteryProfile, tool: str | None) -> tuple[Any, ...]:
+        """Everything a report depends on: the file, the whole battery profile and the reader."""
+        return (entry.id, entry.stamp, profile.cache_key(), tool if entry.kind == "dataflash" else None)
+
     def _report(self, entry: LogEntry) -> dict[str, Any]:
         profile = self.profile()
         tool = self.binlog_tool() if entry.kind == "dataflash" else None
-        key = (entry.id, entry.stamp, profile.name, tool)
+        key = self._cache_key(entry, profile, tool)
         with self._cache_lock:
             cached = self._cache.get(key)
             if cached is not None:
@@ -1125,17 +1135,15 @@ class FlightLogLibrary:
                 self._cache.popitem(last=False)
         return report
 
-    def _cached_report(self, entry: LogEntry) -> dict[str, Any] | None:
+    def _cached_report(self, entry: LogEntry, profile: BatteryProfile, tool: str | None) -> dict[str, Any] | None:
+        """The report of an earlier request, if it was graded for this battery profile."""
         with self._cache_lock:
-            cached = list(self._cache.items())
-        for key, report in cached:
-            if key[0] == entry.id and key[1] == entry.stamp:
-                return report
-        return None
+            return self._cache.get(self._cache_key(entry, profile, tool))
 
     def listing(self) -> dict[str, Any]:
         """The log list, newest first. DataFlash files are not parsed for it."""
         rows: list[dict[str, Any]] = []
+        profile, tool = self.profile(), self.binlog_tool()
         for entry in self.entries():
             row: dict[str, Any] = {
                 "id": entry.id,
@@ -1156,7 +1164,7 @@ class FlightLogLibrary:
                 except (FlightLogError, OSError):
                     report = None
             else:
-                report = self._cached_report(entry)
+                report = self._cached_report(entry, profile, tool)
             if report is not None:
                 row["started_utc"] = report["started_utc"]
                 row["duration_s"] = report["metrics"]["duration_s"]

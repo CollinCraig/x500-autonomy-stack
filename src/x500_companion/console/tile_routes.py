@@ -96,7 +96,7 @@ def register(app: FastAPI, options: ConsoleOptions) -> None:
         if suffix != ".svg":
             cached = cache.find_raster(z, x, row)
             if cached is not None:
-                data = await run_in_threadpool(cached.path.read_bytes)
+                data = await run_in_threadpool(cache.read, cached)
                 headers = {"Cache-Control": "public, max-age=3600", "X-Tile-Source": "cache"}
                 return Response(content=data, media_type=cached.media_type, headers=headers)
             if suffix == ".png":

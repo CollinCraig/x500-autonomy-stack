@@ -5,7 +5,8 @@ exists for every period of 1 / fps. read() returns the frame of the next
 period that has not started yet, so when the pipeline takes longer than one
 period the frames in between are skipped and show up as a gap in the sequence
 numbers. That is how dropped frames are counted offline, and it mirrors what a
-live camera does when its consumer is slow.
+live camera does when its consumer is slow. A replay counts its periods from
+the first read, so it starts at the first recorded frame on any clock.
 
 On the Pi 5 the pipeline uses PiCameraOV9281Source from perception.camera
 instead. None of the classes here touch hardware.
@@ -51,15 +52,21 @@ class _PacedSource:
         if self.fps <= 0.0:
             raise ValueError("fps must be positive")
         self.period_ns = int(round(1e9 / self.fps))
+        # Clock time of slot 0. None: the time of the first read.
+        self._origin_ns: int | None = 0
         self._last_slot = -1
         self.exhausted = False
 
-    def _wait_for_slot(self) -> int:
+    def _next_slot(self) -> int:
+        """The next slot that has not started yet. Reads the clock once."""
         now = self.clock.now_ns()
-        slot = max(self._last_slot + 1, -(-now // self.period_ns))
-        self.clock.sleep_until_ns(slot * self.period_ns)
+        if self._origin_ns is None:
+            self._origin_ns = now
+        return max(self._last_slot + 1, -(-(now - self._origin_ns) // self.period_ns))
+
+    def _wait_for_slot(self, slot: int) -> None:
+        self.clock.sleep_until_ns((self._origin_ns or 0) + slot * self.period_ns)
         self._last_slot = slot
-        return slot
 
     def close(self) -> None:
         return None
@@ -124,7 +131,8 @@ class SyntheticFrameSource(_PacedSource):
         return image
 
     def read(self) -> CameraFrame | None:
-        slot = self._wait_for_slot()
+        slot = self._next_slot()
+        self._wait_for_slot(slot)
         return CameraFrame(self.render(slot), slot * self.period_ns / 1e9, slot + 1, None)
 
 
@@ -194,6 +202,7 @@ class ReplayFrameSource(_PacedSource):
         super().__init__(clock, config, fps)
         self.path = Path(path)
         self.frames = load_recording(self.path)
+        self._origin_ns = None
 
     def __len__(self) -> int:
         return int(self.frames.shape[0])
@@ -201,10 +210,11 @@ class ReplayFrameSource(_PacedSource):
     def read(self) -> CameraFrame | None:
         if self.exhausted:
             return None
-        if max(self._last_slot + 1, -(-self.clock.now_ns() // self.period_ns)) >= len(self):
+        slot = self._next_slot()
+        if slot >= len(self):
             self.exhausted = True
             return None
-        slot = self._wait_for_slot()
+        self._wait_for_slot(slot)
         image = self.frames[slot]
         size = (self.config.proc_width, self.config.proc_height)
         if (image.shape[1], image.shape[0]) != size:

@@ -44,7 +44,15 @@ from ..perception.detector import OpenCVHazardDetector
 from ..perception.hailo_adapter import HailoDetectorAdapter, HailoUnavailable
 from .clock import Clock, LatencyModel, VirtualClock, WallClock
 from .detectors import MockTargetDetector, ReplayDetector
-from .guard import GUARD_STATES, GuardLinkError, MavguardLink, OfflineGuardModel, VehicleArmed, parse_guard_uri
+from .guard import (
+    GUARD_STATES,
+    GuardLinkError,
+    MavguardLink,
+    OfflineGuardModel,
+    VehicleArmed,
+    check_timeout,
+    parse_guard_uri,
+)
 from .latency import STAGES
 from .policy import PolicyConfig, TargetPolicy
 from .report import (
@@ -93,6 +101,13 @@ def parse_budget(text: str) -> tuple[str, float]:
     return stage, limit
 
 
+def parse_connect_timeout(text: str) -> float:
+    try:
+        return check_timeout("timeout", float(text))
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from None
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="x500-latency",
@@ -120,7 +135,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--guard-state", choices=tuple(GUARD_STATES.values()), default="ACTIVE", help="offline guard model state")
     parser.add_argument("--guard-timeout-every", type=int, default=0, metavar="N", help="offline guard model: lose every Nth reply")
     parser.add_argument("--ack-timeout-ms", type=float, default=250.0, help="guard decision timeout (default 250)")
-    parser.add_argument("--connect-timeout", type=float, default=10.0, help="bench: seconds to wait for the autopilot heartbeat")
+    parser.add_argument("--connect-timeout", type=parse_connect_timeout, default=10.0, metavar="SECONDS", help="bench: seconds to wait for the autopilot heartbeat")
     parser.add_argument("--probe-only", action="store_true", help="bench: send the round-trip probe but no setpoints")
     parser.add_argument("--allow-no-guard", action="store_true", help="bench: run without a mavguard heartbeat (partial bench)")
     parser.add_argument("--budget", type=parse_budget, action="append", default=[], metavar="STAGE=MS", help="fail when the p99 of a stage exceeds MS, repeatable")

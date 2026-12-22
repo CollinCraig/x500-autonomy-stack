@@ -5,6 +5,7 @@ import math
 import os
 import struct
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -610,6 +611,44 @@ def test_session_reader_tolerates_damaged_files(tmp_path):
     assert report["metrics"]["batt_min_v"] == 16.5 and report["metrics"]["vib_rms_max"] == 3.0
 
 
+# An integer beyond the float range, one beyond the digit limit of int(), and
+# floats that are finite alone but not in a sum or a difference.
+@pytest.mark.parametrize(
+    "number", ["1" + "0" * 400, "-1" + "0" * 400, "1" + "0" * 6000, "1e308", "-1e308", "1e999", "NaN"],
+    ids=["10**400", "-10**400", "10**6000", "1e308", "-1e308", "inf", "nan"],
+)
+def test_session_reader_drops_numbers_that_overflow(tmp_path, number):
+    folder = tmp_path / "20260505-050505"
+    folder.mkdir()
+    good = '{"t": %s, "armed": true, "lat": -35.3632, "lon": 149.1652, "alt_m": %s, "batt_v": 16.0}\n'
+    lines = [good % (index, 5) for index in range(4)]
+    lines.insert(2, good % (number, 5))
+    for name in ("lat", "lon", "alt_m", "dist_home_m", "batt_v", "vib_rms", "ekf_var", "armed", "other"):
+        lines.insert(2, '{"t": 1.5, "armed": true, "%s": %s}\n' % (name, number))
+    (folder / "telemetry.jsonl").write_text("".join(lines), encoding="ascii")
+    event = '{"t": %s, "kind": "%s", "message": "x", "data": {"lat": %s, "lon": 1.0}}\n'
+    events = [event % (number, "STATE", "1.0"), event % ("2.0", "HOME", number), event % ("3.0", "STATE", "1.0")]
+    (folder / "events.jsonl").write_text("".join(events), encoding="ascii")
+    (folder / "summary.json").write_text('{"session": {"duration_s": %s}}' % number, encoding="ascii")
+    report = read_session(folder)
+    # What the console sends: standard JSON has no NaN or infinity.
+    json.dumps(report, allow_nan=False)
+    metrics = report["metrics"]
+    assert metrics["duration_s"] == 3.0 and metrics["flight_time_s"] == 3.0 and metrics["max_alt_m"] == 5.0
+    assert metrics["batt_min_v"] == metrics["batt_max_v"] == 16.0
+    assert metrics["vib_rms_max"] is None and metrics["ekf_peak"] is None
+    assert report["events"][-1]["t"] == 3.0 and report["home"] is None
+    # One damaged session does not take the list down.
+    assert [row["duration_s"] for row in FlightLogLibrary(sessions_root=tmp_path).listing()["logs"]] == [3.0]
+
+
+def test_session_reader_skips_a_deeply_nested_line(tmp_path):
+    lines = ["[" * 200000, '{"t": 1.0, "kind": "STATE", "message": "x"}', ""]
+    (tmp_path / "events.jsonl").write_text("\n".join(lines), encoding="ascii")
+    (tmp_path / "summary.json").write_text("[" * 200000, encoding="ascii")
+    assert [event["t"] for event in read_session(tmp_path)["events"]] == [1.0]
+
+
 def test_empty_and_missing_session_folders(tmp_path):
     (tmp_path / "empty").mkdir()
     for folder in (tmp_path / "empty", tmp_path / "missing"):
@@ -1001,6 +1040,33 @@ def test_library_cache_follows_the_file_and_the_profile(library):
     assert len(first["events"]) == 1 and len(second["events"]) == 2
     library.profile = lambda: AULINE_LIION
     assert library.report("s-20260401-090000")["profile"] == "battery_auline_liion"
+
+
+def test_dataflash_verdict_does_not_outlive_the_battery_profile(library):
+    def row():
+        return [r for r in library.listing()["logs"] if r["id"] == "b0-00000007.BIN"][0]
+
+    lipo = replace(ZEEE_LIPO, low_v=16.4, critical_v=16.2)
+    library.profile = lambda: lipo
+    assert library.report("b0-00000007.BIN")["health"]["overall"] == "FAIL" and row()["overall"] == "FAIL"
+    # Another profile: the list may not show the verdict of the old one.
+    library.profile = lambda: AULINE_LIION
+    assert row()["overall"] is None
+    assert library.report("b0-00000007.BIN")["health"]["overall"] == "WARN" and row()["overall"] == "WARN"
+    # The same name with another chemistry or other voltages is another profile too.
+    library.profile = lambda: replace(lipo, chemistry="liion", low_v=13.2, critical_v=12.4)
+    assert row()["overall"] is None
+    assert library.report("b0-00000007.BIN")["health"]["overall"] == "WARN"
+    # Back to the first one: its report is still cached.
+    library.profile = lambda: replace(lipo)
+    assert row()["overall"] == "FAIL"
+
+
+def test_battery_profile_cache_key_covers_every_field():
+    assert hash(ZEEE_LIPO.cache_key()) == hash(replace(ZEEE_LIPO, params=dict(ZEEE_LIPO.params)).cache_key())
+    changed = [{"name": "x"}, {"chemistry": "liion"}, {"cells": 6}, {"low_v": 1.0}, {"params": {"BATT_CAPACITY": 1.0}}]
+    keys = {ZEEE_LIPO.cache_key(), *(replace(ZEEE_LIPO, **change).cache_key() for change in changed)}
+    assert len(keys) == len(changed) + 1
 
 
 def test_library_cache_is_bounded(library):

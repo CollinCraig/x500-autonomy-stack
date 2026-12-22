@@ -58,6 +58,9 @@ STATE_UNKNOWN = "UNKNOWN"
 # Velocity only, body frame: ignore position, acceleration, yaw and yaw rate.
 MASK_BODY_VELOCITY = 0b1101_1100_0111
 PROBE_MESSAGE_ID = mavlink2.MAVLINK_MSG_ID_AUTOPILOT_VERSION
+# Longest wait the link accepts, s. A NaN deadline never passes, so every
+# timeout is checked before it is used.
+MAX_LINK_TIMEOUT_S = 600.0
 
 
 class GuardLinkError(RuntimeError):
@@ -154,6 +157,14 @@ class OfflineGuardModel:
         )
 
 
+def check_timeout(name: str, value: float) -> float:
+    """A finite timeout in (0, MAX_LINK_TIMEOUT_S] seconds. Raises ValueError."""
+    # Written so that NaN fails too.
+    if not 0.0 < value <= MAX_LINK_TIMEOUT_S:
+        raise ValueError("%s must be positive and at most %.0f s" % (name, MAX_LINK_TIMEOUT_S))
+    return float(value)
+
+
 def parse_guard_uri(uri: str) -> tuple[str, str, int]:
     """Split tcp:<host>:<port> or udpout:<host>:<port>."""
     scheme, sep, rest = uri.strip().partition(":")
@@ -226,7 +237,7 @@ class MavguardLink:
         self.vehicle_sysid = vehicle_sysid
         self.vehicle_compid = vehicle_compid
         self.guard_compid = guard_compid
-        self.ack_timeout_s = float(ack_timeout_s)
+        self.ack_timeout_s = check_timeout("ack_timeout_s", ack_timeout_s)
         self.heartbeat_interval_s = float(heartbeat_interval_s)
         self.send_setpoints = bool(send_setpoints)
         self.require_guard = bool(require_guard)
@@ -341,7 +352,12 @@ class MavguardLink:
     # Public --------------------------------------------------------------
 
     def connect(self, timeout_s: float = 10.0, guard_wait_s: float = 3.0) -> None:
-        """Open the link and wait for the autopilot and guard heartbeats."""
+        """Open the link and wait for the autopilot and guard heartbeats.
+
+        Raises ValueError for a timeout that is not finite, positive and bounded.
+        """
+        timeout_s = check_timeout("timeout_s", timeout_s)
+        guard_wait_s = check_timeout("guard_wait_s", guard_wait_s)
         self._open(timeout_s)
         deadline = self._monotonic() + timeout_s
         while not self.vehicle_seen:
@@ -463,6 +479,10 @@ class MavguardLink:
         if ack is None:
             self.counters.timeouts += 1
             self._settle()
+            # The armed heartbeat may have arrived while settling, and after the
+            # last frame no further submit() would notice it.
+            if self.armed:
+                raise VehicleArmed("the autopilot reports armed, stopping")
             return GuardDecision(VERDICT_TIMEOUT, "no_ack", out.vx, out.vy, out.vz, state, sent)
         self.counters.acks += 1
         if ack.result == mavlink2.MAV_RESULT_ACCEPTED:

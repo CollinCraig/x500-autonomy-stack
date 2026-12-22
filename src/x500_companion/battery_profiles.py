@@ -22,7 +22,7 @@ capacity to the label of the pack that is actually flown.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
@@ -69,6 +69,11 @@ class BatteryProfile:
         if self.chemistry == "liion":
             return SafetyConfig.liion_4s()
         return SafetyConfig()
+
+    def cache_key(self) -> tuple[Any, ...]:
+        """Every field as a hashable value, for caches of results that depend on the pack."""
+        values = (getattr(self, item.name) for item in fields(self))
+        return tuple(tuple(sorted(value.items())) if isinstance(value, dict) else value for value in values)
 
     def to_dict(self) -> dict[str, Any]:
         return {
