@@ -362,6 +362,67 @@ def test_a_start_is_not_expected_for_ever(stack):
     assert stack.orch.safety.yielded and stack.sim.mode_name == "AUTO"
 
 
+def test_a_denied_mission_start_keeps_tracking_an_earlier_in_flight_start(stack, monkeypatch):
+    """A new mission start answered DENIED must not clear earlier aborted starts."""
+    faults = two_starts_on_the_way(stack)
+    orch, sim = stack.orch, stack.sim
+    # Refuse the second mission start immediately with COMMAND_ACK DENIED.
+    orig_start = stack.client.mission_start
+
+    def deny_start():
+        stack.client.acks.append((stack.t, 300, 2))  # MAV_CMD_MISSION_START, MAV_RESULT_DENIED
+
+    monkeypatch.setattr(stack.client, "mission_start", deny_start)
+    assert orch.command("mission_start")["ok"]
+    assert stack.run(1.0, until=lambda: orch.supervisor == "IDLE")
+    monkeypatch.setattr(stack.client, "mission_start", orig_start)
+    # Earlier aborted start arrives 3.7 s after transmission: must still be stopped.
+    stack.run(0.5)
+    arrives(stack, faults, 0)
+    stack.run(4.0)
+    assert sim.mode_name == "GUIDED" and orch.supervisor == "HOLD" and not orch.safety.yielded
+
+
+def test_pilot_guided_wins_after_four_seconds_even_during_renewed_land(stack, monkeypatch):
+    """Expired GUIDED history must not be carried into a renewed LAND or kept past its deadline."""
+    faults = two_starts_on_the_way(stack)
+    orch, sim = stack.orch, stack.sim
+    # Confirm safety LAND after a companion GUIDED request.
+    orch.safety.battery_critical = True
+    assert stack.run(3.0, until=lambda: orch.state.mode == "LAND" and orch._safety_mode is None)
+    # Wait past the 4.0 s GUIDED grace, then let a delayed AUTO renew LAND.
+    stack.run(4.4)
+    faults["ignore"].add("LAND")
+    arrives(stack, faults, 0)
+    assert stack.run(1.0, until=lambda: orch._safety_mode is not None and orch._safety_mode["mode"] == "LAND")
+    # Pilot selects GUIDED at ~4.6 s after first LAND confirmation: pilot must win.
+    faults["ignore"].clear()
+    sim.set_mode_name("GUIDED")
+    stack.run(1.5)
+    assert sim.mode_name == "GUIDED" and orch._safety_mode is None and not orch._safety_latch
+    assert events_of(stack, "SAFETY_MODE_OVERRIDDEN")
+
+
+def test_pilot_guided_wins_when_deadline_expires_during_pending_land_retry(stack):
+    """A pending LAND retry started inside the 4 s window must still drop GUIDED once 4 s elapse."""
+    faults = two_starts_on_the_way(stack)
+    orch, sim = stack.orch, stack.sim
+    orch.safety.battery_critical = True
+    assert stack.run(3.0, until=lambda: orch.state.mode == "LAND" and orch._safety_mode is None)
+    # Delayed AUTO arrives at 3.5 s (inside 4 s window), starting a pending LAND retry.
+    stack.run(3.5)
+    faults["ignore"].add("LAND")
+    arrives(stack, faults, 0)
+    assert stack.run(0.3, until=lambda: orch._safety_mode is not None and orch._safety_mode["mode"] == "LAND")
+    # Wait past the original 4.0 s confirmation deadline while LAND is still pending.
+    stack.run(0.8)
+    faults["ignore"].clear()
+    sim.set_mode_name("GUIDED")
+    stack.run(1.5)
+    assert sim.mode_name == "GUIDED" and orch._safety_mode is None and not orch._safety_latch
+    assert events_of(stack, "SAFETY_MODE_OVERRIDDEN")
+
+
 def test_a_delayed_guided_does_not_cancel_a_confirmed_land(stack):
     faults = pending_safety_stop(stack)
     orch, sim = stack.orch, stack.sim

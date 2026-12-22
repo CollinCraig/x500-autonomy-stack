@@ -258,7 +258,8 @@ class Orchestrator:
         self._hold_wait_safety_t: float | None = None
         # Send times of the mission starts (START and its AUTO retries) that no
         # AUTO report has used up yet: each of them may still arrive.
-        self._starts_sent: list[float] = []
+        self._starts_sent: list[tuple[float, int]] = []
+        self._mission_seq = 0
         # AUTO is reported from a start that no run follows any more.
         self._late_auto = False
         self._last_mode = ""
@@ -816,6 +817,8 @@ class Orchestrator:
             sent.update(prior["sent"])
         elif self._safety_latch:
             sent.update(self._latch_sent)
+        if "GUIDED" in sent and not self._guided_grace_active(now, sent["GUIDED"]):
+            sent.pop("GUIDED", None)
         if self._start_in_flight(now) or self._late_auto:
             sent["AUTO"] = now
         if self._hold_wait_guided or now - self._guided_request_t <= MODE_CHANGE_GRACE_S:
@@ -825,6 +828,7 @@ class Orchestrator:
         self._safety_mode = {
             "mode": name,
             "from_mode": mode,
+            "left_from": False,
             "tolerated": tolerated,
             "sent": sent,
             "reason": reason,
@@ -875,9 +879,14 @@ class Orchestrator:
         """True while a mission the safety envelope stopped may still fly on in AUTO."""
         return self._hold_wait_guided and self._hold_wait_safety_t is not None
 
+    def _guided_grace_active(self, now: float, sent_t: float) -> bool:
+        """True while a companion GUIDED sent at sent_t is still within its grace window."""
+        since = self._latch_first_t if self._latch_first_t >= 0.0 else sent_t
+        return now - max(sent_t, since) <= MODE_CHANGE_GRACE_S
+
     def _start_in_flight(self, now: float) -> bool:
         """True while a mission start the companion sent may still turn into AUTO."""
-        return any(now - sent_t <= MISSION_LATE_START_S for sent_t in self._starts_sent)
+        return any(now - sent_t <= MISSION_LATE_START_S for sent_t, _ in self._starts_sent)
 
     def _track_starts(self, now: float) -> None:
         """Match AUTO reports with the mission starts that were sent.
@@ -889,7 +898,7 @@ class Orchestrator:
         """
         mode, before = self.state.mode, self._last_mode
         self._last_mode = mode
-        self._starts_sent = [sent_t for sent_t in self._starts_sent if now - sent_t <= MISSION_LATE_START_S]
+        self._starts_sent = [(sent_t, rid) for sent_t, rid in self._starts_sent if now - sent_t <= MISSION_LATE_START_S]
         if mode != "AUTO":
             self._late_auto = False
         elif before != "AUTO" and self._starts_sent:
@@ -1002,6 +1011,15 @@ class Orchestrator:
             # Disarmed: there is nothing left to return or land.
             self._clear_safety_mode()
             return
+        if s.mode != request["from_mode"]:
+            request["left_from"] = True
+        guided_t = request["sent"].get("GUIDED")
+        if guided_t is not None and not self._guided_grace_active(now, guided_t):
+            request["sent"].pop("GUIDED", None)
+            if request["from_mode"] != "GUIDED" or request["left_from"]:
+                request["tolerated"] = request["tolerated"] - {"GUIDED"}
+                modes, until = self._mode_grace
+                self._mode_grace = (modes - {"GUIDED"}, until)
         if s.mode not in request["tolerated"]:
             # The vehicle went to a mode the companion did not ask for: the
             # pilot has taken over, and the companion never fights the pilot.
@@ -1933,7 +1951,9 @@ class Orchestrator:
         if s.alt_rel_home_m < 1.0 and items[0].command != "TAKEOFF":
             message = "the vehicle is on the ground and the mission does not start with TAKEOFF"
             return {"ok": False, "code": "NO_TAKEOFF", "message": message}
+        self._mission_seq += 1
         self._mission = {
+            "id": self._mission_seq,
             "t0": now,
             "last_request": -1e9,
             "requests": 0,
@@ -1994,7 +2014,7 @@ class Orchestrator:
                 # or falling back to an AUTO mode request cannot change that.
                 run["denied"] = MAV_RESULT_NAMES[denied]
                 self._mission = None
-                self._starts_sent.clear()
+                self._starts_sent = [(sent_t, rid) for sent_t, rid in self._starts_sent if rid != run["id"]]
                 self.supervisor = "IDLE"
                 self.fault_reason = "mission start refused: the link answered COMMAND_ACK DENIED (mavguard-rs policy or the autopilot)"
                 self._event(now, "MISSION_REJECTED", self.fault_reason, {"mode": s.mode, "ack": run["denied"]})
@@ -2013,7 +2033,7 @@ class Orchestrator:
             elif now - run["last_request"] >= 1.0:
                 run["last_request"] = now
                 run["requests"] += 1
-                self._starts_sent.append(now)
+                self._starts_sent.append((now, int(run["id"])))
                 if run["requests"] <= 2:
                     self.client.mission_start()
                 else:
