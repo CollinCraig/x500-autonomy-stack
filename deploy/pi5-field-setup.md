@@ -166,15 +166,67 @@ curl -s -H "Authorization: Bearer $TOKEN" localhost:8080/api/health
 curl -s -H "Authorization: Bearer $TOKEN" localhost:8080/api/state | python3 -m json.tool | head -40
 ```
 
-Props-off acceptance for the companion, with the autopilot powered:
+Acceptance for the companion, with the autopilot powered. **Propellers off for
+every step.** Being disarmed does not make the console inert: some commands
+still act, and ARM can start the motors.
 
 1. `/api/state` shows `connected: true`, the flight mode, a valid rangefinder
    range and a non-zero flow quality over texture.
 2. The console video shows the downward camera and the detector tag names the
    active backend.
-3. With the vehicle disarmed every command button is refused with a reason.
-4. Switch to GUIDED from the transmitter (CH10), then back with CH6. The
+3. Switch to GUIDED from the transmitter (CH10), then back with CH6. The
    console must show no autonomy state change while idle.
+4. Select GUIDED again. With the vehicle disarmed these must be refused, and
+   nothing is sent to the autopilot:
+
+   | Command | Expected answer |
+   | --- | --- |
+   | TAKEOFF | `vehicle is disarmed, arm first` |
+   | SAFE LAND, GPS-KILL TEST, TAP-TO-ORBIT, FLY HERE | `vehicle is disarmed`. A FLY HERE target outside the limits is refused for that first |
+   | START MISSION | Slide disabled without a mission. Otherwise `vehicle is disarmed`, unless the mission is refused first (`no mission known on the vehicle`, `mission is not valid`) |
+   | DISARM | `already disarmed` |
+   | SIM TAKEOFF, SIM LAND, INJECT HAZARD ABORT, CLEAR HAZARDS | Buttons disabled: `only available in simulation` |
+
+   Outside GUIDED the flight commands are refused as well, with
+   `flight mode is <mode>` as the reason.
+5. These act on a disarmed vehicle. Use them only on purpose, and check the
+   result:
+
+   | Command | What it does while disarmed |
+   | --- | --- |
+   | ARM | Requests arming, see step 6 |
+   | RTL, SET MODE | Request the mode at once, in any flight mode. Put the mode back with the transmitter before arming |
+   | HOLD | In GUIDED: answers `holding position` and the state becomes HOLD. Leaving GUIDED then shows `YIELDED TO PILOT`. Refused in other modes |
+   | RE-ENGAGE | In GUIDED: clears HOLD and the yield latch. Refused in other modes |
+   | GPS RESTORE | Selects EKF source set 1 once the GPS has a steady 3D fix |
+   | UPLOAD | Replaces the mission on the autopilot, if the plan is valid and home is known |
+   | CLEAR (PLAN tab) | Empties the editor. With an empty editor it erases the mission on the autopilot |
+   | Parameter write | Changes the autopilot. Writes are open only while disarmed; protected names and values out of range are refused |
+   | USE PROFILE | Changes the companion's battery thresholds, only while disarmed |
+
+6. ARM check. **Propellers off**, vehicle secured, hands and tools clear, the
+   transmitter in hand and ready to disarm (CH5). With the flight battery
+   connected an accepted ARM spins the motors.
+   - Outside GUIDED, slide ARM: it must be refused with `arming from the
+     console needs GUIDED`, and the vehicle stays disarmed.
+   - In GUIDED the console also refuses without a heartbeat, after a pilot
+     yield, during a safety RTL or LAND, or without a valid position
+     (`POSITION_INVALID`, usual indoors). Otherwise it **sends the arming
+     request**. A red preflight checklist does not stop it.
+   - The autopilot then decides. `ARM refused` with a `COMMAND_ACK` result
+     means that it did not arm, usually because of its own arming checks: read
+     the reason in the status text console. `ARM accepted by the autopilot`
+     means that the vehicle **is armed**: tap nothing but DISARM, at once, and
+     confirm that the top bar shows `DISARMED`. If it does not, disarm with
+     the transmitter.
+   - `no COMMAND_ACK came back` or a time-out does not prove a refusal. Treat
+     the vehicle as armed until the top bar and the motors say otherwise.
+
+Behind mavguard-rs with `--mavguard-config` and its shipped policy (section
+10), the console also refuses ARM (`arm_not_allowed`), START MISSION, SET MODE
+GUIDED, mission upload and clear, and parameter writes, with `blocked by
+mavguard-rs` as the reason. RTL, LAND, LOITER and BRAKE still act while
+disarmed. The guard does not cover the transmitter: CH5 still arms.
 
 ## 8. iPad field console
 

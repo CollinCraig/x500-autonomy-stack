@@ -111,7 +111,8 @@ Safety envelope rules, in priority order:
 5. Altitude: a 0.8 m floor and a 30 m ceiling. Climbing more than 2 m past
    the ceiling stops the active manoeuvre with a HOLD. A mission is stopped by
    requesting GUIDED, and if that is refused or not reported within 3 s, by
-   RTL or LAND.
+   RTL or LAND. Only a GUIDED report that arrives after the stop has settled
+   counts, not one from before AUTO took effect.
 
 The companion acts on the battery and the fence only while it is engaged:
 flying a manoeuvre, or holding, returning or supervising a mission it started.
@@ -233,9 +234,15 @@ drew them: [`docs/console-hazard-abort.png`](console-hazard-abort.png).
   autopilot and reads it back. A mission that does not validate is never
   sent. **Download** reads the vehicle's mission into the editor. Altitudes
   above sea level are converted to heights above home, and converted and
-  checked again when home moves. An altitude in another frame (terrain) is
-  shown as `CMD_<id>` and does not validate. `VERIFIED` means that the
-  readback matches what was sent and passes the same limits by itself. One
+  checked again when home moves. A pending or running mission that a moved home
+  makes invalid is stopped like any other safety stop. An altitude in another frame (terrain) is
+  shown as `CMD_<id>` and does not validate. After an upload, `VERIFIED`
+  means that the readback matches what was sent and passes the same limits by
+  itself. After a download there is nothing to compare with: `VERIFIED` then
+  means only that the mission read from the vehicle passes those limits. An
+  item the autopilot returns as a legacy float `MISSION_ITEM` is compared with a
+  wider tolerance (2e-5 degrees) and checked at the coordinates received, so a
+  waypoint within about 1 m of the fence limit can be refused then. One
   mission operation runs at a time, its readback included.
 - **Import and export** of QGC WPL 110 files.
 - **Start mission** is a slide. Switching to AUTO executes whatever mission is
@@ -287,6 +294,8 @@ drew them: [`docs/console-hazard-abort.png`](console-hazard-abort.png).
 - DataFlash logs are read with the binlog-rs command line tool when
   `--binlog`, `X500_BINLOG_RS` or the `PATH` provides it, and with the
   built-in reader (pymavlink) otherwise. The report says which one was used.
+  The list shows a DataFlash verdict only once the log has been opened with the
+  battery profile that is selected now.
 
 ### Offline map
 
@@ -296,7 +305,9 @@ and longitude labels and a scale bar, which is enough to fly a small site by
 coordinates. Imagery only enters the cache when the operator asks for it: a
 prefetch of a bounding box from the tile URL template configured with
 `--tile-upstream` (or `X500_TILE_UPSTREAM`), done once before going to the
-field. A prefetch request cannot name a URL of its own. Without a template the
+field. A tile that is cut off (shorter than its `Content-Length`) or sent
+compressed counts as failed and is not cached. A prefetch request cannot name a
+URL of its own. Without a template the
 server never opens an outbound connection, and the browser never does.
 
 ### Battery profiles
@@ -330,7 +341,8 @@ control loop. A request that fails validation gets an HTTP 4xx answer with
 `ok: false`, a `code` and a `message`: a GoTo target outside the geofence is
 400 `GEOFENCE`, a parameter write while armed is 409 `ARMED`, a protected
 parameter is 403 `BLOCKED`. A command the vehicle state does not allow gets
-200 with `ok: false` and the reason.
+200 with `ok: false` and the reason. A measured number that is not finite is
+sent as `null`, and so is `vehicle.truth` when there is no simulator.
 
 Every route except the static shell needs the console token (see
 [Security model](#security-model)): send it as `Authorization: Bearer <token>`
@@ -490,14 +502,15 @@ HEF, guard or autopilot ends the run with its own exit status.
 | 2 | Usage error |
 | 3 | Hardware unavailable: camera, HailoRT, Hailo device or HEF |
 | 4 | Guard unavailable: no link, no autopilot heartbeat, or no mavguard heartbeat |
-| 5 | Safety refusal: the autopilot reports armed |
+| 5 | Safety refusal: the autopilot reports armed, also when it arms while the last frame waits for its reply |
 | 6 | Run incomplete: the source stalled, the run was interrupted, or no frame was processed |
 
 Useful options: `--fps`, `--frames`, `--duration`, `--seed`, `--histograms`
 (text histograms per stage), `--budget total=50 --budget mavguard_rtt=5` and
 `--max-dropped 0` to turn the run into a pass or fail gate, `--probe-only` to
-send no setpoints in bench mode, and `--camera synthetic --detector opencv`
-for a partial bench that exercises only the guard link. A partial bench is
+send no setpoints in bench mode, `--connect-timeout` (above 0 and at most
+600 s) for the wait for the autopilot heartbeat, and `--camera synthetic
+--detector opencv` for a partial bench that exercises only the guard link. A partial bench is
 labelled as one and never sets `measured_on_hardware`.
 
 ### What is measured
@@ -1096,8 +1109,8 @@ The companion also guards its own faults:
   synchronous on the loop thread, though: a camera driver that blocks stalls
   the loop, and the next safety check waits until the capture returns. The
   autopilot's own failsafes are the backstop for that case. Three camera faults
-  in a row (an exception, or a frame that is due and does not come: no camera,
-  an unplugged cable) stop a vision manoeuvre (safe landing, orbit, and the
+  in a row (an exception, a model output with NaN or infinity, or a frame that
+  is due and does not come: no camera, an unplugged cable) stop a vision manoeuvre (safe landing, orbit, and the
   visual home landing of the GPS-denied return) with a HOLD.
 - Safe landing needs a working rangefinder. A pad counts as flat only with at
   least 6 separate rangefinder reports in the last 1.5 s; a cached reading is
@@ -1122,12 +1135,15 @@ The companion also guards its own faults:
   (20 s by default), the GPS-denied return raises `NO_VISUAL_LOCK` and
   descends on the optical flow position estimate, so the landing carries the
   accumulated flow drift. It does not refuse to land without a visual lock.
+  A pad that was seen but not centred within 15 s is different: the vehicle
+  searches for it once more (`CENTER_TIMEOUT`), and holds when the second
+  attempt fails too (`CENTER_FAILED`). It never descends beside a pad it saw.
 - Five failed ticks in a row (a tick that raises) abort to FAULT and, when
   the companion is in control, request RTL (LAND without GPS). A tick that
   blocks instead of raising is not counted.
 - An RTL or LAND from the safety envelope is resent every second until the
   vehicle reports it. A refused or unconfirmed RTL falls back to LAND after
-  3 s, and a mode that is still not reported after 10 requests raises
+  3 s, or at the next resend once the last 3D GPS fix is older than 3 s, and a mode that is still not reported after 10 requests raises
   `SAFETY_MODE_UNCONFIRMED` on the console banner. Operator RTL and LAND are
   resent and alarmed the same way, without the LAND fallback. When the
   envelope calls for RTL while an operator RTL is flying or pending, it takes
@@ -1138,7 +1154,11 @@ The companion also guards its own faults:
   LAND fallback and alarm stay active; only an operator LAND may replace a
   safety RTL. Only the pilot's transmitter switch ends a safety mode. A late
   report of a mode the companion requested earlier (an RTL that LAND has
-  replaced) is not taken for the pilot, so the LAND is kept. A mode the
+  replaced) is not taken for the pilot, so the LAND is kept. The stop of a
+  mission by the envelope is protected the same way until GUIDED is confirmed:
+  HOLD answers ok and changes nothing, an operator RTL or LAND replaces the stop
+  and is followed up as a safety request, and a stop still pending when the link
+  is lost becomes RTL or LAND. A mode the
   operator requests while the pilot has control is retried for at most 4 s,
   then dropped.
 - GUIDED selected on the console during a mission or an operator RTL ends it
@@ -1149,7 +1169,16 @@ The companion also guards its own faults:
 - A sensor that goes silent keeps its last good numbers, so age is checked
   too. A range or flow report older than 1 s counts as lost: a safe landing
   follows the EKF height, the GPS-denied return enters its degraded hold, and
-  the preflight checklist turns red. A GPS restore needs 3 s of GPS reports that
+  the preflight checklist turns red. The GPS-denied return also needs an EKF
+  report at most 1.5 s old (`EKF_STALE`), and new reports to be verified or to
+  resume. The checklist shows a silent EKF as red after 3 s. A landing zone is
+  verified only with at least 6 separate range reports in the last 1.5 s.
+- The camera is projected onto the ground only with an attitude report at most
+  1 s old. Without one an orbit or a safe landing does not start, a running
+  safe landing holds (`ATTITUDE_LOST`), the GPS-denied return enters its
+  degraded hold (`ATTITUDE_STALE`), and the home pad is not located. An orbit
+  frame is still saved, with `attitude_rad` and `target_px` set to null.
+- A GPS restore needs 3 s of GPS reports that
   keep coming and starts over when they stop before the switch is confirmed.
 - Disarm needs the autopilot's own landing report (`EXTENDED_SYS_STATE`, at most
   3 s old). Height, speed, climb rate or a rangefinder reading that contradicts
@@ -1169,5 +1198,7 @@ The companion also guards its own faults:
   stop, and non-finite telemetry is dropped. The position is trusted only
   while it is fresh (at most 2 s old, aged apart from the heartbeat) and its
   last report was not dropped as non-finite; otherwise it is
-  `POSITION_INVALID`: hold, no setpoints, no new manoeuvre, and the console
-  refuses arm and takeoff.
+  `POSITION_INVALID`: no new manoeuvre, and the console refuses arm and
+  takeoff. A running manoeuvre stops with a HOLD that sends a zero velocity
+  every 0.5 s, because GUIDED would fly on to its last target. The vehicle then
+  holds where it stopped once the position is back.
