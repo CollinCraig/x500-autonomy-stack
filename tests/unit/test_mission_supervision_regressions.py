@@ -38,8 +38,8 @@ def silence(stack, monkeypatch, *kinds):
 
 def link_faults(stack, ignore=()):
     """The autopilot never sees DO_SET_MODE for the ignored modes, and MISSION_START waits for release()."""
-    faults = {"ignore": set(ignore), "hold_start": False, "held": []}
     real = stack.sim._rx_command_long
+    faults = {"ignore": set(ignore), "hold_start": False, "held": [], "deliver": real}
 
     def rx(msg):
         command = int(msg.command)
@@ -282,6 +282,57 @@ def test_a_late_auto_does_not_end_a_safety_rtl(stack):
     faults["ignore"].clear()
     assert stack.run(3.0, until=lambda: stack.sim.mode_name in ("RTL", "LAND"))
     assert not events_of(stack, "PILOT_OVERRIDE") and not events_of(stack, "SAFETY_MODE_OVERRIDDEN")
+
+
+# GUIDED requests that arrive late ------------------------------------------
+
+
+def test_a_delayed_guided_does_not_cancel_a_confirmed_land(stack):
+    faults = pending_safety_stop(stack)
+    orch, sim = stack.orch, stack.sim
+    assert orch.command("land_now")["ok"]
+    assert stack.run(2.0, until=lambda: orch.state.mode == "LAND" and orch._safety_mode is None)
+    faults["ignore"].clear()
+    sim.set_mode_name("GUIDED")  # the request of the stop arrives
+    assert stack.run(1.5, until=lambda: orch.state.mode == "GUIDED")
+    assert not orch.command("set_mode", mode="LOITER")["ok"]
+    assert stack.run(3.0, until=lambda: orch.state.mode == "LAND")
+    assert orch._safety_mode_in_force() == "LAND"
+    stack.run(5.0)
+    assert sim.mode_name == "LAND" and sim.altitude_m < 33.0 and not events_of(stack, "SAFETY_MODE_OVERRIDDEN")
+
+
+def test_a_delayed_guided_retry_does_not_cancel_a_land_after_the_hold(stack):
+    """The first GUIDED ended the mission, a copy of it arrives after the battery LAND."""
+    start_mission(stack)
+    stack.run(4.0)
+    orch, sim = stack.orch, stack.sim
+    assert orch.command("hold")["ok"]
+    assert stack.run(2.0, until=lambda: not orch._hold_wait_guided)
+    orch.safety.battery_critical = True
+    assert stack.run(1.5, until=lambda: orch.state.mode == "LAND" and orch._safety_mode is None)
+    sim.set_mode_name("GUIDED")
+    assert stack.run(1.5, until=lambda: orch.state.mode == "GUIDED")
+    assert stack.run(2.0, until=lambda: orch.state.mode == "LAND")
+    assert orch._safety_mode_in_force() == "LAND"
+
+
+def test_the_pilot_can_still_take_over_with_guided(stack):
+    """The grace is counted from the first confirmation: LAND requested again does not extend it."""
+    faults = pending_safety_stop(stack)
+    orch, sim = stack.orch, stack.sim
+    assert orch.command("land_now")["ok"]
+    assert stack.run(2.0, until=lambda: orch.state.mode == "LAND" and orch._safety_mode is None)
+    confirmed_t = stack.t
+    faults["ignore"].clear()
+    stack.run(2.0)
+    sim.set_mode_name("GUIDED")
+    assert stack.run(1.5, until=lambda: orch.state.mode == "GUIDED")
+    assert stack.run(2.0, until=lambda: orch.state.mode == "LAND" and orch._safety_mode is None)
+    stack.run(max(0.0, confirmed_t + 4.2 - stack.t))
+    sim.set_mode_name("GUIDED")
+    stack.run(3.0)
+    assert sim.mode_name == "GUIDED" and orch._safety_mode_in_force() == ""
 
 
 # Safety retries -----------------------------------------------------------

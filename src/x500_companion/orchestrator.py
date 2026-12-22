@@ -318,6 +318,8 @@ class Orchestrator:
         self._latch_sent: dict[str, float] = {}
         # When the vehicle reported the latched mode (see _step_safety_latch).
         self._latch_confirmed_t = -1.0
+        # The same for its first report, which a repeated request does not move.
+        self._latch_first_t = -1.0
         # Recorder faults that _event absorbed, and when one was last shown.
         self.recorder_errors = 0
         self._recorder_error_t = -1e9
@@ -753,7 +755,15 @@ class Orchestrator:
         once, and so is the old mode once the grace has run out.
         """
         self._mode_grace = (frozenset({self.state.mode}), now + MODE_CHANGE_GRACE_S)
-        self.client.set_mode(name)
+        if name == "GUIDED":
+            self._send_guided(now)
+        else:
+            self.client.set_mode(name)
+
+    def _send_guided(self, now: float) -> None:
+        """Request GUIDED and remember when: it may arrive after a later RTL or LAND."""
+        self._guided_request_t = now
+        self.client.set_mode("GUIDED")
 
     # Safety mode requests --------------------------------------------
 
@@ -779,7 +789,8 @@ class Orchestrator:
         the earlier request's modes along: that command may still be in
         flight, and a late report of it is the companion's own request, never
         a pilot override (see _step_safety_mode). The same goes for the AUTO
-        of a mission start and the GUIDED of an abort that are not confirmed.
+        of a mission start that is not confirmed and for a GUIDED requested
+        within MODE_CHANGE_GRACE_S or not confirmed yet.
 
         Nothing is logged here. The request is stored in memory first, so a
         send that raises is still resent by _step_safety_mode, and the mode
@@ -800,7 +811,7 @@ class Orchestrator:
             sent.update(self._latch_sent)
         if self._start_in_flight(now):
             sent["AUTO"] = self._start_sent_t
-        if self._hold_wait_guided:
+        if self._hold_wait_guided or now - self._guided_request_t <= MODE_CHANGE_GRACE_S:
             sent["GUIDED"] = self._guided_request_t
         sent[name] = now
         tolerated = {mode} | set(sent)
@@ -820,6 +831,8 @@ class Orchestrator:
         }
         self.safety_mode_alarm = ""
         if not operator:
+            if self._safety_latch != name:
+                self._latch_first_t = -1.0
             self._safety_latch = name
             self._latch_reason = reason
         self._mode_grace = (frozenset(tolerated), now + MODE_CHANGE_GRACE_S)
@@ -831,9 +844,13 @@ class Orchestrator:
         self._safety_mode = None
         self.safety_mode_alarm = ""
         if release_latch:
-            self._safety_latch = ""
-            self._latch_sent = {}
-            self._latch_confirmed_t = -1.0
+            self._release_latch()
+
+    def _release_latch(self) -> None:
+        self._safety_latch = ""
+        self._latch_sent = {}
+        self._latch_confirmed_t = -1.0
+        self._latch_first_t = -1.0
 
     def _safety_mode_in_force(self) -> str:
         """The safety RTL or LAND in force, or "".
@@ -948,9 +965,9 @@ class Orchestrator:
             # Reported: the follow-up ends, a safety mode stays in force.
             if not request["operator"]:
                 self._latch_sent = dict(request["sent"])
-                # GUIDED only hovers: after the confirmation it is the pilot's.
-                self._latch_sent.pop("GUIDED", None)
                 self._latch_confirmed_t = now
+                if self._latch_first_t < 0.0:
+                    self._latch_first_t = now
             self._clear_safety_mode(release_latch=False)
             if attempts > 1 or request["alarm"]:
                 self._event(
@@ -1058,6 +1075,10 @@ class Orchestrator:
         again. The grace runs from the confirmation too because a command
         held back on the link is delivered after the ones sent before it, and
         those include every send of the earlier mode.
+
+        GUIDED is also a mode the pilot takes over with, so its grace runs from
+        the first confirmation only: requesting the latched mode again does not
+        extend it.
         """
         latch = self._safety_latch
         if not latch:
@@ -1067,7 +1088,8 @@ class Orchestrator:
         if not landed and s.mode in SAFETY_MODE_CONFIRMS[latch]:
             return
         sent_t = self._latch_sent.get(s.mode)
-        if not landed and sent_t is not None and now - max(sent_t, self._latch_confirmed_t) <= MODE_CHANGE_GRACE_S:
+        since = self._latch_first_t if s.mode == "GUIDED" else self._latch_confirmed_t
+        if not landed and sent_t is not None and now - max(sent_t, since) <= MODE_CHANGE_GRACE_S:
             if latch == "RTL" and self._safety_fallback_mode(now) == "LAND":
                 self._rtl_to_land(now, self._latch_reason, "without GPS navigation")
                 return
@@ -1080,9 +1102,7 @@ class Orchestrator:
                 {"mode": s.mode},
             )
             return
-        self._safety_latch = ""
-        self._latch_sent = {}
-        self._latch_confirmed_t = -1.0
+        self._release_latch()
 
     def _raise_mode_alarm(self, request: dict[str, Any], now: float, why: str) -> None:
         request["alarm"] = True
@@ -1566,9 +1586,8 @@ class Orchestrator:
         self._hold_wait_safety_t = now if safety_reason else None
         self._hold_wait_min_t = now if confirmed else now + MISSION_ABORT_SETTLE_S
         self._hold_target = None
-        self._guided_request_t = now
         self._mode_grace = (frozenset(leaving), now + MODE_CHANGE_GRACE_S)
-        self.client.set_mode("GUIDED")
+        self._send_guided(now)
         if mission:
             who = "safety envelope" if safety_reason else "operator"
             self._event(now, "MISSION_ABORT", "%s aborted the AUTO mission, GUIDED requested" % who, {"mode": s.mode})
@@ -1600,8 +1619,7 @@ class Orchestrator:
         ):
             self._replace_safety_stop(self._safety_fallback_mode(now), now, "GUIDED not confirmed")
         elif now - self._guided_request_t >= 1.0 and now < self._mode_grace[1]:
-            self._guided_request_t = now
-            self.client.set_mode("GUIDED")
+            self._send_guided(now)
 
     def _stop_late_auto(self, now: float) -> None:
         """AUTO from a start that was aborted, reported after GUIDED was confirmed.
@@ -1615,9 +1633,8 @@ class Orchestrator:
         self._hold_wait_safety_t = now
         self._hold_wait_min_t = now
         self._hold_target = None
-        self._guided_request_t = now
         self._mode_grace = (frozenset({"AUTO"}), now + MODE_CHANGE_GRACE_S)
-        self.client.set_mode("GUIDED")
+        self._send_guided(now)
         self._event(now, "MISSION_ABORT", "AUTO reported after the abort of its start, GUIDED requested again", {"mode": "AUTO"})
 
     def _replace_safety_stop(self, mode: str, now: float, why: str) -> None:
@@ -1816,7 +1833,7 @@ class Orchestrator:
             flying = self.active is not None and self.active.active and self.active.commands_vehicle
             taken_out = self.supervisor in ("MISSION", "RTL") or (flying and self.state.mode != "GUIDED")
             if name == "GUIDED" and self._hold_wait_guided:
-                self.client.set_mode(name)  # requested already: the wait for it goes on
+                self._send_guided(now)  # requested already: the wait for it goes on
             elif name == "GUIDED" and taken_out and not self.safety.yielded:
                 self._take_back_to_guided(now)
             else:
