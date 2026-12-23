@@ -107,6 +107,11 @@ class RangeFlatnessMonitor:
         self._samples.clear()
         self.variance_m2 = 0.0
 
+    def ready(self, now: float) -> bool:
+        """True when the window holds enough recent samples for a verdict."""
+        recent = sum(1 for t, _ in self._samples if now - t <= self.window_s)
+        return recent >= self.min_samples
+
     def push(self, t: float, terrain_m: float) -> float:
         if self._samples and t <= self._samples[-1][0]:
             return self.variance_m2
@@ -158,21 +163,36 @@ class SLZFusionEngine:
     # Height -------------------------------------------------------------
 
     def update_range(self, state: VehicleState, now: float, agl_m: float | None = None) -> float:
-        """Feed one rangefinder sample. Returns the projection height in metres.
+        """Feed the current rangefinder report. Returns the projection height in metres.
+
+        Called on every control tick, which is faster than the sensor reports.
+        A report is one sample, stamped with the time it arrived: the reading
+        cached from the last report never counts again.
 
         agl_m overrides the tilt-corrected range (used in SITL, where the
         companion-side world adds injected obstacles to the range profile).
         """
-        if state.range_valid:
+        if state.range_valid and (not self._terrain or state.range_t > self._terrain[-1][0]):
             agl = state.agl_m if agl_m is None else agl_m
             terrain = state.alt_rel_home_m - agl
-            self.flatness.push(now, terrain)
-            self._terrain.append((now, terrain))
-            while self._terrain and now - self._terrain[0][0] > 4.0:
+            self.flatness.push(state.range_t, terrain)
+            self._terrain.append((state.range_t, terrain))
+            while self._terrain[-1][0] - self._terrain[0][0] > 4.0:
                 self._terrain.popleft()
             self.terrain_baseline_m = float(np.median([v for _, v in self._terrain]))
-            return max(0.05, state.alt_rel_home_m - self.terrain_baseline_m)
         return max(0.05, state.alt_rel_home_m - self.terrain_baseline_m)
+
+    def range_watching(self, state: VehicleState, now: float) -> bool:
+        """True while the range is valid now and enough recent reports arrived to judge the ground."""
+        return state.range_valid and self.flatness.ready(now)
+
+    def flat_now(self, state: VehicleState, now: float) -> bool:
+        """True when the rangefinder is valid now and its recent reports are flat."""
+        return (
+            state.range_valid
+            and self.range_watching(state, now)
+            and self.flatness.variance_m2 <= self.slz.range_variance_limit_m2
+        )
 
     def patch_px(self, height_m: float) -> int:
         """Landing pad diameter in pixels at the given height."""
@@ -256,7 +276,8 @@ class SLZFusionEngine:
             hazards=list(self.tracks),
             frame_hazards=list(detection.hazards),
             range_variance_m2=variance,
-            flat_ok=variance <= self.slz.range_variance_limit_m2,
+            # Without rangefinder samples flatness is unknown, not good.
+            flat_ok=self.flat_now(state, now),
             patch_px=detection.patch_px,
             backend=detection.backend,
         )

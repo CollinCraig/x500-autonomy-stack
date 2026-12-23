@@ -220,6 +220,11 @@ class VehicleState:
     # Breadcrumb trail: [lat, lon, alt_rel_m, t]
     trail: Deque[tuple[float, float, float, float]] = field(default_factory=lambda: deque(maxlen=TRAIL_MAX_POINTS))
 
+    # Set by age_sensors(): the last report is too old to be used
+    range_stale: bool = False
+    flow_stale: bool = False
+    ekf_stale: bool = False
+
     # Derived quantities -------------------------------------------------
 
     def heartbeat_age(self, now: float) -> float:
@@ -233,9 +238,19 @@ class VehicleState:
             return math.inf
         return max(0.0, now - self.local_t)
 
+    def age_sensors(self, now: float, max_age_s: float) -> None:
+        """Mark range, flow and EKF reports that stopped arriving as stale.
+
+        Their age is kept apart from the heartbeat, like the position age: a
+        dead rangefinder stops its own stream and nothing else.
+        """
+        self.range_stale = self.range_t >= 0.0 and now - self.range_t > max_age_s
+        self.flow_stale = self.flow_t >= 0.0 and now - self.flow_t > max_age_s
+        self.ekf_stale = self.ekf_t >= 0.0 and now - self.ekf_t > max_age_s
+
     @property
     def range_valid(self) -> bool:
-        return self.range_t >= 0.0 and self.range_min_m <= self.range_m <= self.range_max_m
+        return self.range_t >= 0.0 and not self.range_stale and self.range_min_m <= self.range_m <= self.range_max_m
 
     @property
     def alt_rel_home_m(self) -> float:

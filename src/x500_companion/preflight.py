@@ -24,6 +24,9 @@ from .telemetry import VehicleState
 GPS_FIX_NAMES = ("NO GPS", "NO FIX", "2D FIX", "3D FIX", "DGPS", "RTK FLOAT", "RTK FIXED")
 MIN_SATS = 6
 MAX_HDOP = 2.0
+# A GPS or battery report older than this is not shown as ready. EKF, flow and
+# range reports use SafetyConfig.sensor_timeout_s, the limit the flight code has.
+MAX_REPORT_AGE_S = 5.0
 _ORDER = {"ok": 0, "idle": 1, "warn": 2, "bad": 3}
 
 
@@ -114,6 +117,8 @@ def preflight_report(
     fence_text = "%.0f m radius, %.0f m ceiling" % (safety.geofence_radius_m, safety.alt_ceiling_m)
     if not state.home_known:
         items.append(_item("geofence", "GEOFENCE", "bad" if state.connected else "idle", "home position not set"))
+    elif not state.origin_known:
+        items.append(_item("geofence", "GEOFENCE", "bad", "EKF origin not received, the fence is not centred on home"))
     elif state.dist_home_m > safety.geofence_radius_m or state.alt_rel_home_m > safety.alt_ceiling_m:
         items.append(_item("geofence", "GEOFENCE", "bad", "BREACH: %.1f m from home at %.1f m" % (state.dist_home_m, state.alt_rel_home_m)))
     elif state.dist_home_m > limit:
@@ -133,6 +138,19 @@ def preflight_report(
     else:
         mode = (rc or {}).get("mode_switch", {})
         items.append(_item("rc_yield", "MANUAL RC YIELD", "ok", "pilot switch position %s, companion not yielded" % mode.get("position", "?")))
+
+    # A stream that stopped leaves its last good values behind.
+    reports = {
+        "ekf": (state.ekf_t, safety.sensor_timeout_s),
+        "gps": (state.gps_t, MAX_REPORT_AGE_S),
+        "mtf01p": (min(state.range_t, state.flow_t), safety.sensor_timeout_s),
+        "battery": (state.batt_t, MAX_REPORT_AGE_S),
+    }
+    for item in items:
+        last, max_age_s = reports.get(item["id"], (-1.0, MAX_REPORT_AGE_S))
+        if item["status"] in ("ok", "warn") and last >= 0.0 and now - last > max_age_s:
+            item["status"] = "bad"
+            item["detail"] = "no report for %.1f s, last: %s" % (now - last, item["detail"])
 
     worst = max((item["status"] for item in items), key=lambda status: _ORDER[status])
     return {

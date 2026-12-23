@@ -280,6 +280,12 @@ def item_from_wire(wire: WireItem) -> MissionItem:
     name = COMMAND_NAMES.get(wire.command)
     if name is None:
         return MissionItem(command="CMD_%d" % wire.command, lat=wire.lat, lon=wire.lon, alt_m=wire.z, raw=wire)
+    if name in ALTITUDE_COMMANDS and wire.frame not in RELATIVE_FRAMES:
+        # z is above mean sea level or above terrain. Read as a height above
+        # home it would pass the altitude check with the wrong meaning, so the
+        # item is kept as it is and the validator refuses it.
+        label = "CMD_%d_FRAME_%d" % (wire.command, wire.frame)
+        return MissionItem(command=label, lat=wire.lat, lon=wire.lon, alt_m=wire.z, raw=wire)
     lat, lon, alt = wire.lat, wire.lon, wire.z
     if name == "TAKEOFF":
         return MissionItem(name, alt_m=alt)

@@ -12,7 +12,8 @@ APPROACH       fly to the requested site (or the selected pad) at the
 EVAL_SLZ       hover and evaluate. First pass: pick the clear patch nearest
                the site. Second pass: verify the pad under the vehicle is
                clear and flat.
-DESCEND        ramp down over the pad while watching it every frame.
+DESCEND        ramp down over the pad while watching it every frame. Without
+               current rangefinder reports it stops and holds.
 ABORT_CLIMB    stop the descent and climb to the re-evaluation height.
 REPLAN_OFFSET  pick the nearest obstacle-free patch inside the geofence and
                translate over it. The new pad is verified in EVAL_SLZ again.
@@ -39,7 +40,7 @@ class SLZLandingController(Controller):
         "IDLE": frozenset({"APPROACH"}),
         "APPROACH": frozenset({"EVAL_SLZ"}),
         "EVAL_SLZ": frozenset({"DESCEND", "APPROACH", "REPLAN_OFFSET", "HOLD"}),
-        "DESCEND": frozenset({"ABORT_CLIMB", "TOUCHDOWN"}),
+        "DESCEND": frozenset({"ABORT_CLIMB", "TOUCHDOWN", "HOLD"}),
         "ABORT_CLIMB": frozenset({"REPLAN_OFFSET"}),
         "REPLAN_OFFSET": frozenset({"EVAL_SLZ", "HOLD"}),
         "TOUCHDOWN": frozenset({"IDLE"}),
@@ -200,7 +201,8 @@ class SLZLandingController(Controller):
             out.emit("PAD_REJECTED", "pad blocked during verification", north=self.pad[0], east=self.pad[1])
             self._go("REPLAN_OFFSET", ctx.now, "pad blocked during verification")
             return
-        if elapsed >= cfg.eval_time_s and self._verify_frames > 0:
+        # The votes are up to eval_timeout_s old: the rangefinder must also be good now.
+        if elapsed >= cfg.eval_time_s and self._verify_frames > 0 and ctx.fusion.flat_now(ctx.state, ctx.now):
             if self._verify_clear / self._verify_frames >= cfg.candidate_persistence:
                 self._descend_start_t = ctx.now
                 self._descend_start_agl = ctx.height_m
@@ -238,6 +240,14 @@ class SLZLandingController(Controller):
             trigger = "flatness"
         if trigger is not None:
             self._abort(ctx, out, trigger, variance, hazard_data)
+            return
+        if not ctx.fusion.range_watching(ctx.state, ctx.now):
+            # Nothing measures the ground any more. Stop here: the operator can still use plain LAND.
+            s = ctx.state
+            why = "rangefinder lost in the descent"
+            out.setpoint = Setpoint.position(s.north, s.east, s.down, self.yaw_hold)
+            out.emit("SLZ_FAILED", why, agl_m=ctx.height_m)
+            self._go("HOLD", ctx.now, why)
             return
         if ctx.height_m <= cfg.touchdown_handoff_alt_m:
             out.actions.append(Action("set_mode", "LAND"))

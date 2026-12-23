@@ -1084,6 +1084,24 @@ The companion also guards its own faults:
   in a row (an exception, or a frame that is due and does not come: no camera,
   an unplugged cable) stop a vision manoeuvre (safe landing, orbit, and the
   visual home landing of the GPS-denied return) with a HOLD.
+- Safe landing needs a working rangefinder. A pad counts as flat only with at
+  least 6 separate rangefinder reports in the last 1.5 s; a cached reading is
+  never counted twice. The rangefinder is checked once more when the descent is
+  authorized. Without those reports the vehicle stays at the evaluation height,
+  never descends, and ends in `SLZ_FAILED` and HOLD. The command itself is
+  accepted, because the rangefinder can be out of range at the start height.
+  Plain `LAND` does not use this check and stays available as the fallback.
+- A rangefinder, optical flow or EKF report older than `sensor_timeout_s`
+  (1.5 s) is not used, and preflight shows it as not ready. If the rangefinder
+  goes silent in the descent, the vehicle stops within 1.5 s and ends in
+  `SLZ_FAILED` and HOLD; use `LAND` to finish. A report outside the sensor
+  limits stops the descent at once in the same way. The GPS-denied return
+  holds. A rangefinder that keeps sending one stuck value is not detected.
+- A HOLD given while the position is stale is reported as pending and is sent
+  with the first valid position. Until then the vehicle keeps flying to its
+  last target; `LAND` or the pilot's transmitter stops it at once.
+- Manoeuvres are refused with `HOME_UNKNOWN` until both the home position and
+  the EKF origin have arrived.
 - A failing camera and a pad that cannot be found are handled differently.
   With camera frames arriving but no home pad lock within `lock_timeout_s`
   (20 s by default), the GPS-denied return raises `NO_VISUAL_LOCK` and

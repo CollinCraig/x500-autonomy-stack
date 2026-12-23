@@ -251,6 +251,7 @@ class Orchestrator:
         self._last_stream_request_t = -1e9
         self._hold_until = -1.0
         self._hold_target: tuple[float, float, float, float] | None = None
+        self._hold_pending = False
         self._takeoff: dict[str, Any] | None = None
         self._save_pending = False
         self._note_times: dict[str, float] = {}
@@ -400,6 +401,7 @@ class Orchestrator:
             self._guarded("param_protocol", now, self.params.step, now)
             self._guarded("housekeeping", now, self._housekeeping, now)
             state = self.state
+            state.age_sensors(now, self.config.safety.sensor_timeout_s)
             self._guarded("height", now, self._update_height, state, now)
             # Operator commands and the safety envelope run before perception,
             # so a camera or detector fault cannot hold them up.
@@ -522,7 +524,8 @@ class Orchestrator:
             self._last_heartbeat_t = now
             self.client.send_heartbeat()
         s = self.state
-        stale = s.local_t < 0.0 or now - s.local_t > 2.0 or s.ekf_t < 0.0 or s.attitude_t < 0.0 or not s.home_known
+        stale = s.local_t < 0.0 or now - s.local_t > 2.0 or s.ekf_t < 0.0 or s.attitude_t < 0.0
+        stale = stale or not (s.home_known and s.origin_known)
         interval = 3.0 if stale else 30.0
         if s.connected and now - self._last_stream_request_t >= interval:
             self._last_stream_request_t = now
@@ -585,6 +588,7 @@ class Orchestrator:
                 self._save_pending = True
             self.active = None
         self._hold_until = -1.0
+        self._hold_pending = False
         self._takeoff = None
         self._mission = None
         self._hold_wait_guided = False
@@ -974,7 +978,20 @@ class Orchestrator:
             return
         if self._hold_wait_guided:
             return
-        if self.supervisor == "HOLD" and verdict.allow_setpoints and now < self._hold_until and self._hold_target:
+        if self.supervisor != "HOLD":
+            return
+        if not verdict.allow_setpoints:
+            # No setpoint goes out on an untrusted position, but the autopilot
+            # still flies to the last target it was given. Keep the hold until
+            # it can be sent.
+            if now < self._hold_until:
+                self._hold_pending = True
+            return
+        if self._hold_pending:
+            self._hold_pending = False
+            self._enter_hold(now, self.fault_reason)
+            self._event(now, "HOLD_SENT", "position is valid again, sending the pending HOLD")
+        if now < self._hold_until and self._hold_target:
             north, east, down, yaw = self._hold_target
             self._send(Setpoint.position(north, east, down, yaw), now)
 
@@ -1210,6 +1227,10 @@ class Orchestrator:
         in_force = self._safety_mode_in_force()
         if in_force:
             return False, "safety %s in progress (%s)" % (in_force, self._safety_reason())
+        if not (self.state.home_known and self.state.origin_known):
+            # Until both are known home is taken as the EKF origin, so the fence
+            # and every return to home would be centred on the wrong point.
+            return False, "HOME_UNKNOWN: home or the EKF origin has not been received"
         return self.safety.can_start(self.state, now)
 
     def _activate(self, controller: Controller) -> None:
@@ -1217,6 +1238,7 @@ class Orchestrator:
         self.supervisor = "IDLE"
         self.fault_reason = ""
         self._hold_until = -1.0
+        self._hold_pending = False
 
     def _cmd_safe_land(self, now: float, north: float | None = None, east: float | None = None) -> dict[str, Any]:
         ok, why = self._can_start(now)
@@ -1328,6 +1350,13 @@ class Orchestrator:
         self._abort_active("HOLD", now, "operator HOLD")
         self._clear_safety_mode()
         self._enter_hold(now, "operator HOLD")
+        if not position_valid(s, now, self.config.safety.position_timeout_s):
+            self._hold_pending = True
+            return {
+                "ok": True,
+                "message": "HOLD pending: position is not valid, the vehicle keeps its last target until it is. "
+                "Use LAND or the pilot's transmitter to stop it now",
+            }
         return {"ok": True, "message": "holding position"}
 
     def _step_hold_wait(self, now: float) -> None:
@@ -1584,6 +1613,7 @@ class Orchestrator:
         self.supervisor = "MISSION"
         self.fault_reason = ""
         self._hold_until = -1.0
+        self._hold_pending = False
         self._mode_grace = (frozenset({"GUIDED", s.mode}), now + MISSION_START_GRACE_S)
         self._event(now, "MISSION_START", "AUTO mission start requested", {"items": len(items)})
         return {
@@ -1730,6 +1760,7 @@ class Orchestrator:
         if home is None:
             return {"ok": False, "code": "HOME_UNKNOWN", "message": "home position is not known", **report}
         wire = to_wire(items, home)
+        self._forget_vehicle_mission()
         result = self.mission.upload(wire)
         upload_op = dict(self.mission.last_op)
         differences: list[str] = []
@@ -1768,6 +1799,13 @@ class Orchestrator:
             **report,
         }
 
+    def _forget_vehicle_mission(self) -> None:
+        """Before a write: if it fails half way, what the vehicle holds is unknown."""
+        with self._lock:
+            self.vehicle_mission = None
+            self.vehicle_mission_source = ""
+            self.vehicle_mission_verified = False
+
     def mission_download(self) -> dict[str, Any]:
         """Read the mission stored on the vehicle. Raises LinkOpError on a link failure."""
         wire = self.mission.download()
@@ -1799,6 +1837,7 @@ class Orchestrator:
         with self._lock:
             if self.supervisor == "MISSION":
                 return {"ok": False, "code": "BUSY", "message": "an AUTO mission is running: HOLD first"}
+        self._forget_vehicle_mission()
         self.mission.clear()
         with self._lock:
             self.vehicle_mission = []
@@ -2140,7 +2179,7 @@ class Orchestrator:
                 "range_agl_m": round(self.range_agl_m, 2),
                 "range_variance_m2": round(self.fusion.flatness.variance_m2, 5),
                 "range_variance_limit_m2": self.config.slz.range_variance_limit_m2,
-                "flat_ok": self.fusion.flatness.variance_m2 <= self.config.slz.range_variance_limit_m2,
+                "flat_ok": self.fusion.flat_now(s, now),
                 "hazard_count": len(detection.hazards) if detection is not None else 0,
                 "candidate_count": len(solution.candidates) if solution is not None else 0,
                 "home_lock": lock is not None,

@@ -122,10 +122,14 @@ class GpsDeniedReturnController(Controller):
         s = ctx.state
         cfg = self.cfg
         reasons: list[str] = []
-        if s.flow_quality < cfg.min_flow_quality:
+        if s.flow_stale:
+            reasons.append("FLOW_STALE")
+        elif s.flow_quality < cfg.min_flow_quality:
             reasons.append("FLOW_QUALITY_LOW")
         if not s.range_valid or s.range_m >= cfg.max_range_m:
             reasons.append("RANGE_OUT_OF_ENVELOPE")
+        if s.ekf_stale:
+            reasons.append("EKF_STALE")
         if not s.ekf_has_position:
             reasons.append("EKF_POSITION_LOST")
         if s.ekf_max_variance > cfg.max_ekf_variance:

@@ -36,7 +36,8 @@ Three autonomous manoeuvres, each exercised in ArduCopter SITL:
 
 1. **Safe landing zone landing.** Picks a clear, flat pad from the camera and
    the rangefinder and commands the descent. If a hazard shows up on the pad,
-   it aborts, climbs, replans to an offset pad and lands there.
+   it aborts, climbs, replans to an offset pad and lands there. Without
+   rangefinder data it holds instead of landing; plain `LAND` still works.
 2. **GPS-denied return.** Switches the EKF from GPS (source set 1) to optical
    flow and lidar (source set 2), commands the way home on flow dead reckoning
    at low altitude, searches for the home pad visually and lands on it. If no

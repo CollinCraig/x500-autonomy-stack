@@ -54,6 +54,9 @@ class SafetyConfig:
     # A local position older than this is not trusted, whatever the heartbeat
     # says: POSITION_INVALID (HOLD, no setpoints, no new manoeuvre).
     position_timeout_s: float = 2.0
+    # A rangefinder, optical flow or EKF status report older than this is not
+    # used: the height falls back to the EKF and the GPS-denied return holds.
+    sensor_timeout_s: float = 1.5
     max_horizontal_speed_ms: float = 3.0
     max_climb_ms: float = 1.5
     max_descent_ms: float = 1.0
