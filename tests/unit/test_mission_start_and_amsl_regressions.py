@@ -7,12 +7,14 @@ around, or a height above home taken from the wrong home.
 
 import pytest
 
-from gcs_helpers import box_mission, fast_stack, ground_ready, latlon, start_mission
+from gcs_helpers import WireTap, armed_on_ground, box_mission, fast_stack, ground_ready, latlon, start_mission
 from helpers import console_client, events_of
 from test_mission_supervision_regressions import amsl_mission, arrives, link_faults, move_home, pending_start, silence
+from x500_companion import orchestrator as orchestrator_module
 from x500_companion.console.options import ConsoleOptions
 from x500_companion.console.server import create_app
 from x500_companion.linkops import LinkOpError
+from x500_companion.mission import FRAME_GLOBAL, FRAME_GLOBAL_RELATIVE_ALT, mission_from_wpl
 from x500_companion.sim.loopback import mavlink2
 
 START_ACK = (mavlink2.MAV_CMD_MISSION_START, mavlink2.MAV_RESULT_DENIED)
@@ -113,13 +115,26 @@ def shortened_by_another_station(stack):
     stack.run(1.5)
 
 
+def stored_in_another_frame(stack):
+    """592 m above sea level is the same 8 m, until home moves."""
+    for item in stack.sim.missions.items[1:5]:
+        item.update(frame=mavlink2.MAV_FRAME_GLOBAL, z=592.0)
+    assert stack.orch.mission_download()["ok"]
+
+
+def stored_with_another_parameter(stack):
+    stack.sim.missions.items[2].update(param2=5.0)  # the acceptance radius, which the planner does not show
+    assert stack.orch.mission_download()["ok"]
+
+
 def over_the_ceiling(stack):
     move_home(stack)
     stack.run(1.0)
 
 
 @pytest.mark.parametrize("change", [
-    replaced, failed_upload, replaced_by_another_station, shortened_by_another_station, over_the_ceiling
+    replaced, failed_upload, replaced_by_another_station, shortened_by_another_station, stored_in_another_frame,
+    stored_with_another_parameter, over_the_ceiling
 ])
 def test_a_given_up_start_never_flies_another_mission(stack, change):
     faults = given_up_start(stack, above_sea_level=change is over_the_ceiling)
@@ -150,6 +165,44 @@ def test_a_given_up_start_of_the_same_mission_is_supervised_again(stack, downloa
     stack.run(1.0)
     assert stack.orch.supervisor == "MISSION" and stack.sim.mode_name == "AUTO"
     assert len(events_of(stack, "MISSION_ACTIVE")) == 1
+
+
+def test_a_given_up_start_is_stopped_while_a_download_runs(stack, monkeypatch):
+    """The cache still holds the old mission then, and the vehicle may hold another one."""
+    faults = given_up_start(stack)
+    orch = stack.orch
+    for item in stack.sim.missions.items[1:5]:
+        item.update(z=22.0)
+    real = orch.mission.download
+
+    def download():
+        wire = real()
+        arrives(stack, faults, 0)
+        stack.run(2.0)
+        return wire
+
+    monkeypatch.setattr(orch.mission, "download", download)
+    assert orch.mission_download()["ok"]
+    stack.run(3.0)
+    assert stopped_in_guided(stack) and stack.sim.altitude_m < 12.0
+    assert not events_of(stack, "MISSION_ACTIVE")
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_a_resumed_mission_is_compared_again_after_a_download(stack, changed):
+    faults = given_up_start(stack)
+    orch, sim = stack.orch, stack.sim
+    if changed:
+        for item in sim.missions.items[1:5]:
+            item.update(z=22.0)
+    arrives(stack, faults, 0)
+    assert orch.supervisor == "MISSION"
+    assert orch.mission_download()["ok"]
+    stack.run(3.0)
+    if changed:
+        assert stopped_in_guided(stack) and "has changed" in orch.fault_reason and sim.altitude_m < 14.0
+    else:
+        assert orch.supervisor == "MISSION" and sim.mode_name == "AUTO"
 
 
 def test_emptying_the_mission_cache_advances_the_revision(stack):
@@ -222,6 +275,80 @@ def test_nothing_is_verified_without_a_home(stack, monkeypatch, source):
     assert orch.vehicle_mission_verified
 
 
+def amsl_file(alt_m=604):
+    """A file with its altitudes above sea level."""
+    rows = ["QGC WPL 110", "0\t1\t0\t16\t0\t0\t0\t0\t-35.3632610\t149.1652300\t584\t1"]
+    rows.append("1\t0\t0\t22\t0\t0\t0\t0\t0\t0\t%d\t1" % alt_m)
+    rows.append("2\t0\t0\t16\t0\t0\t0\t0\t-35.3632000\t149.1653000\t%d\t1" % alt_m)
+    rows.append("3\t0\t3\t20\t0\t0\t0\t0\t0\t0\t0\t1")
+    return mission_from_wpl("\n".join(rows))[1]
+
+
+def test_an_upload_is_encoded_for_the_home_it_was_checked_with(stack, monkeypatch):
+    ground_ready(stack)
+    orch = stack.orch
+    real = orchestrator_module.mission_metrics
+
+    def home_moves_after_the_checks(*args, **kwargs):
+        monkeypatch.setattr(orchestrator_module, "mission_metrics", real)
+        move_home(stack)
+        stack.run(1.0)
+        assert orch.state.home_alt_m == 569.0
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(orchestrator_module, "mission_metrics", home_moves_after_the_checks)
+    result = orch.mission_upload(amsl_file())
+    assert result["ok"] and result["home"]["alt_m"] == 584.0
+    sent = stack.sim.missions.items[1:3]
+    assert [(item["frame"], item["z"]) for item in sent] == [(FRAME_GLOBAL_RELATIVE_ALT, 20.0)] * 2
+
+
+def test_a_readback_is_compared_with_what_was_sent(stack):
+    """The file says 604 m, 20 m above home was sent, and the vehicle turned that into 604 m again."""
+    ground_ready(stack)
+    server, orch = stack.sim.missions, stack.orch
+    real = server._rx_mission_request_list
+
+    def answer(msg):
+        for item in server.items[1:3]:
+            item.update(frame=FRAME_GLOBAL, z=604.0)
+        real(msg)
+
+    server._rx_mission_request_list = answer
+    assert orch.mission_upload(amsl_file())["verified"]
+    move_home(stack, 579.0)
+    stack.run(1.0)
+    assert orch.vehicle_mission[0].alt_m == 25.0 and orch.mission_status()["validation"]["ok"]
+    assert not orch.vehicle_mission_verified
+    move_home(stack, 584.0)
+    stack.run(1.0)
+    assert orch.vehicle_mission_verified
+
+
+def test_an_upload_without_a_readback_is_cached_as_it_was_sent(stack):
+    ground_ready(stack)
+    orch = stack.orch
+    assert orch.mission_upload(amsl_file(), verify=False)["ok"]
+    move_home(stack, 579.0)
+    stack.run(1.0)
+    assert [item.alt_m for item in orch.vehicle_mission[:2]] == [20.0, 20.0], "sent as a height above home"
+
+
+def test_a_cleared_mission_is_not_verified_without_a_home(stack, monkeypatch):
+    ground_ready(stack)
+    orch = stack.orch
+    assert orch.mission_clear()["ok"] and orch.vehicle_mission_verified
+    resume = silence(stack, monkeypatch, "HOME_POSITION")
+    orch.state.home_known = False
+    stack.run(0.2)
+    assert not orch.vehicle_mission_verified and not orch.mission_status()["verified"]
+    assert orch.mission_clear()["ok"] and not orch.vehicle_mission_verified
+    resume()
+    move_home(stack, 584.0)
+    stack.run(1.0)
+    assert orch.vehicle_mission_verified
+
+
 # 4. An abort that is not confirmed ----------------------------------------
 
 
@@ -247,6 +374,28 @@ def test_no_start_before_a_heartbeat_confirms_the_abort(stack, commands):
     stack.run(5.0)
     assert stopped_in_guided(stack)
     assert orch.command("mission_start")["ok"]
+
+
+@pytest.mark.parametrize("name", ["guided_takeoff", "takeoff"])
+def test_no_takeoff_before_a_heartbeat_confirms_the_abort(stack, name):
+    armed_on_ground(stack)
+    orch = stack.orch
+    assert orch.mission_upload(box_mission(stack))["ok"]
+    faults, _ = link_faults(stack, ignore=("LOITER",))
+    faults["hold_start"] = True
+    assert orch.command("mission_start")["ok"]
+    stack.run(0.3)
+    tap = WireTap(stack)
+    assert orch.command("hold")["ok"] and orch.command("set_mode", mode="LOITER")["ok"]
+    refused = orch.command(name)
+    assert not refused["ok"] and "abort of the mission is not confirmed" in refused["message"]
+    stack.run(0.5)
+    assert tap.command_longs(mavlink2.MAV_CMD_NAV_TAKEOFF) == [] and orch._takeoff is None
+    # A heartbeat after the settle time has shown GUIDED: the abort is over.
+    stack.run(2.5)
+    assert orch.command(name)["ok"]
+    stack.run(1.5)
+    assert tap.command_longs(mavlink2.MAV_CMD_NAV_TAKEOFF)
 
 
 def test_a_flown_mission_can_still_be_held_after_a_lost_loiter(stack):

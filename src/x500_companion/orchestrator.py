@@ -83,6 +83,7 @@ from .mavlink_client import MavlinkClient
 from .mission import (
     HomePoint,
     MissionItem,
+    WireItem,
     MissionProtocol,
     from_wire,
     items_match,
@@ -247,9 +248,14 @@ class Orchestrator:
         self.vehicle_mission_verified = False
         self.mission_revision = 0
         self._vehicle_mission_matched = False
-        # What an upload asked for, and the position tolerance of each item read
-        # back. None for a download: there is nothing to compare with.
+        # What an upload sent, as it went over the wire, and the position tolerance of
+        # each item read back. None for a download: there is nothing to compare with.
         self._vehicle_mission_request: tuple[list[MissionItem], list[float]] | None = None
+        # The cached mission exactly as the vehicle holds it, home left out: what a
+        # late start is compared with (see _late_start_refused).
+        self._vehicle_mission_wire: list[WireItem] | None = None
+        # A download is running: whether the cache is still right is not known yet.
+        self._mission_downloading = False
         # The home the cached mission was last converted and validated for.
         self._vehicle_mission_checked: HomePoint | None = None
         self._mission: dict[str, Any] | None = None
@@ -1872,6 +1878,8 @@ class Orchestrator:
         refused = self._refuse_during_safety_mode("takeoff")
         if refused is not None:
             return refused
+        if self._abort_unconfirmed():
+            return {"ok": False, "message": "the abort of the mission is not confirmed yet"}
         if self.active is not None and self.active.active:
             return {"ok": False, "message": "busy: %s is %s (HOLD first)" % (self.active.name, self.active.state)}
         if s.heartbeat_age(now) > cfg.heartbeat_timeout_s:
@@ -2003,7 +2011,7 @@ class Orchestrator:
             "seq": -1,
             "reached": s.mission_reached_count,
             "revision": self.mission_revision,
-            "items": items,
+            "wire": self._vehicle_mission_wire,
         }
         self.supervisor = "MISSION"
         self.fault_reason = ""
@@ -2027,15 +2035,19 @@ class Orchestrator:
         """Why a start that was given up may not fly on now that it has arrived, or "".
 
         It was accepted for one mission. Only that one, still known and still
-        valid, is taken under supervision again.
+        valid, is taken under supervision again. It has to be the same item by
+        item as the vehicle holds it: an altitude in another frame is the same
+        height only until home moves.
         """
+        if self._mission_downloading:
+            return "the mission on the vehicle is being read"
         self._refresh_vehicle_mission()
         items, home = self.vehicle_mission, self._home_point()
         if not items or home is None:
             return "the mission on the vehicle is not known any more"
         # AUTO needs a mission, so a count of 0 is from before it and says nothing.
         recounted = self.state.mission_total > 0 and self._vehicle_count_differs(items)
-        if recounted or items_match(with_home_altitude(run["items"], home.alt_m), items):
+        if recounted or run["wire"] != self._vehicle_mission_wire:
             return "the mission on the vehicle has changed since"
         checked = validate_mission(items, home, self.config.safety)
         return "" if checked.ok else "mission is no longer valid: %s" % checked.errors[0]["message"]
@@ -2060,6 +2072,7 @@ class Orchestrator:
                     self._event(now, "MISSION_REJECTED", "vehicle entered AUTO late, stopped: %s" % refused, {"mode": s.mode})
                     return
                 del run["late_until"]
+                run["resumed"] = True
                 run["started"] = True
                 run["auto_t"] = now
                 self.supervisor = "MISSION"
@@ -2146,11 +2159,17 @@ class Orchestrator:
                 return
 
     def _stop_invalid_mission(self, run: dict[str, Any], now: float) -> bool:
-        """The cached mission has changed (home moved): stop a run it no longer allows."""
+        """The cached mission has changed (home moved, or a download): stop a run it no longer allows.
+
+        A run resumed from a late start also has to be the mission it was started for.
+        """
         checked = validate_mission(self.vehicle_mission or [], self._home_point(), self.config.safety)
-        if checked.ok:
+        if not checked.ok:
+            code, reason = checked.errors[0]["code"], "mission is no longer valid: %s" % checked.errors[0]["message"]
+        elif "resumed" in run and run["wire"] != self._vehicle_mission_wire:
+            code, reason = "MISSION_CHANGED", "the mission on the vehicle has changed since its start"
+        else:
             return False
-        reason = "mission is no longer valid: %s" % checked.errors[0]["message"]
         if run["started"] or run["requests"] > 0:
             # AUTO is flown or on its way: GUIDED has to be confirmed, or RTL or LAND follows.
             self._take_back_to_guided(now, reason)
@@ -2158,7 +2177,7 @@ class Orchestrator:
             self._mission = None
             self.supervisor = "IDLE"
             self.fault_reason = reason
-        self._event(now, "MISSION_REJECTED", reason, {"code": checked.errors[0]["code"], "mode": self.state.mode})
+        self._event(now, "MISSION_REJECTED", reason, {"code": code, "mode": self.state.mode})
         return True
 
     def _finish_mission(self, now: float, reason: str) -> None:
@@ -2188,7 +2207,10 @@ class Orchestrator:
         """Validation and planning metrics for a mission against the current home."""
         with self._lock:
             home = self._home_point()
-            safety = self.config.safety
+        return self._mission_report(items, home)
+
+    def _mission_report(self, items: list[MissionItem], home: HomePoint | None) -> dict[str, Any]:
+        safety = self.config.safety
         validation = validate_mission(items, home, safety)
         return {
             "validation": validation.to_dict(),
@@ -2215,6 +2237,7 @@ class Orchestrator:
         if self.vehicle_mission is not None:
             self.mission_revision += 1
         self._vehicle_mission_request = None
+        self._vehicle_mission_wire = None
         self.vehicle_mission = None
         self.vehicle_mission_source = ""
         self.vehicle_mission_verified = False
@@ -2222,6 +2245,7 @@ class Orchestrator:
     def _store_vehicle_mission(
         self,
         items: list[MissionItem],
+        wire: list[WireItem],
         home: HomePoint | None,
         source: str,
         matched: bool,
@@ -2231,15 +2255,17 @@ class Orchestrator:
 
         matched: it was read back. VERIFIED also takes a readback that passes
         the checks for the current home and, after an upload, still is what was
-        asked for (request) at that home.
+        sent (request) at that home. wire: the mission in its wire form.
         """
         revision = self.mission_revision + 1
         self.vehicle_mission = items
+        # current only marks the item being flown.
+        self._vehicle_mission_wire = [replace(entry, current=0) for entry in wire[1:]]
         self.vehicle_mission_home = home
         self.vehicle_mission_source = source
         self._vehicle_mission_matched = matched
         self._vehicle_mission_request = request
-        self.vehicle_mission_verified = matched and not items
+        self.vehicle_mission_verified = False
         self._vehicle_mission_checked = None
         self._refresh_vehicle_mission()
         self.mission_revision = revision
@@ -2252,7 +2278,7 @@ class Orchestrator:
         what an upload is compared with. Without a home nothing is verified.
         """
         home = self._home_point()
-        if not self.vehicle_mission or home == self._vehicle_mission_checked:
+        if self.vehicle_mission is None or home == self._vehicle_mission_checked:
             return
         if home is None:
             self._vehicle_mission_checked = None
@@ -2261,7 +2287,7 @@ class Orchestrator:
             return
         self._vehicle_mission_checked = home
         self.vehicle_mission = with_home_altitude(self.vehicle_mission, home.alt_m)
-        valid = validate_mission(self.vehicle_mission, home, self.config.safety).ok
+        valid = not self.vehicle_mission or validate_mission(self.vehicle_mission, home, self.config.safety).ok
         self.vehicle_mission_verified = self._vehicle_mission_matched and valid and not self._readback_differences(home)
         self.mission_revision += 1
 
@@ -2282,7 +2308,10 @@ class Orchestrator:
             refused = self.config.guard.refuse_mission_write("mission upload")
             self._note("MISSION_REJECTED", refused["message"], {"code": refused["code"]})
             return refused
-        report = self.mission_validate(items)
+        # Checked and encoded for the same home, also when it moves in between.
+        with self._lock:
+            home = self._home_point()
+        report = self._mission_report(items, home)
         validation = report["validation"]
         if not validation["ok"]:
             first = validation["errors"][0]
@@ -2293,7 +2322,6 @@ class Orchestrator:
             )
             return {"ok": False, "code": "VALIDATION", "message": "mission failed validation", **report}
         with self._lock:
-            home = self._home_point()
             if self.supervisor == "MISSION":
                 return {"ok": False, "code": "BUSY", "message": "an AUTO mission is running: HOLD first", **report}
             if home is None:
@@ -2302,7 +2330,9 @@ class Orchestrator:
         wire = to_wire(items, home)
         result = self.mission.upload(wire)
         upload_op = dict(self.mission.last_op)
-        stored = list(items)
+        # The vehicle got heights above home, also for a plan above sea level.
+        _, sent = from_wire(wire)
+        stored, wire_back = sent, wire
         request = None
         if verify:
             wire_back = self.mission.download()
@@ -2310,9 +2340,9 @@ class Orchestrator:
             _, stored = from_wire(wire_back)
             # An item read back as a legacy float item carries float32 degrees (about 1.5 m).
             tolerances = [LEGACY_READBACK_TOLERANCE_DEG if entry.legacy else 0.0 for entry in wire_back[1:]]
-            request = (list(items), tolerances)
+            request = (sent, tolerances)
         with self._lock:
-            self._store_vehicle_mission(stored, home, "upload", verify, request)
+            self._store_vehicle_mission(stored, wire_back, home, "upload", verify, request)
             # The vehicle may convert with another home than the companion does.
             differences = self._readback_differences(self._home_point() or home)
             # The readback has to stand on its own, however close it is to the plan.
@@ -2353,10 +2383,17 @@ class Orchestrator:
         return self._mission_gate.run(self._mission_download)
 
     def _mission_download(self) -> dict[str, Any]:
-        home, items = from_wire(self.mission.download())
         with self._lock:
-            self._store_vehicle_mission(items, home, "download", True)
-            items = list(self.vehicle_mission or [])
+            self._mission_downloading = True
+        try:
+            wire = self.mission.download()
+            home, items = from_wire(wire)
+            with self._lock:
+                self._store_vehicle_mission(items, wire, home, "download", True)
+                items = list(self.vehicle_mission or [])
+        finally:
+            with self._lock:
+                self._mission_downloading = False
         report = self.mission_validate(items)
         self._note("MISSION_DOWNLOAD", "mission downloaded: %d items" % len(items), {"items": len(items)})
         return {
@@ -2384,7 +2421,7 @@ class Orchestrator:
             self._forget_vehicle_mission()
         self.mission.clear()
         with self._lock:
-            self._store_vehicle_mission([], self.vehicle_mission_home, "clear", True)
+            self._store_vehicle_mission([], [], self.vehicle_mission_home, "clear", True)
         self._note("MISSION_CLEAR", "mission cleared on the vehicle")
         return {"ok": True, "code": "OK", "message": "mission cleared", "protocol": dict(self.mission.last_op)}
 
@@ -2529,6 +2566,8 @@ class Orchestrator:
         refused = self._refuse_during_safety_mode("takeoff")
         if refused is not None:
             return refused
+        if self._abort_unconfirmed():
+            return {"ok": False, "message": "the abort of the mission is not confirmed yet"}
         if self.active is not None and self.active.active:
             return {"ok": False, "message": "busy"}
         if self.state.armed and self.state.alt_rel_home_m > 1.0:
