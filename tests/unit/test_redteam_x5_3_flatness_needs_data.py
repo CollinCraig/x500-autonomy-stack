@@ -42,7 +42,7 @@ def test_one_range_message_is_one_sample_however_many_ticks_read_it():
     assert len(engine.flatness._samples) == 1
     # Six separate reports are enough.
     for report in range(1, 6):
-        state.range_t = 101.0 + report * 0.1
+        state.range_t = state.attitude_t = 101.0 + report * 0.1
         engine.update_range(state, state.range_t)
     assert engine.flat_now(state, 101.5)
     # The votes stay in the window, but a stale or out of range sensor is not flat now.

@@ -210,7 +210,7 @@ class SLZLandingController(Controller):
             out.emit("PAD_REJECTED", "pad blocked during verification", north=self.pad[0], east=self.pad[1])
             self._go("REPLAN_OFFSET", ctx.now, "pad blocked during verification")
             return
-        # The votes are up to eval_timeout_s old: the rangefinder must also be good now.
+        # The clear frames are history: the ground must be measured flat now, too.
         if elapsed >= cfg.eval_time_s and self._verify_frames > 0 and ctx.fusion.flat_now(ctx.state, ctx.now):
             if self._verify_clear / self._verify_frames >= cfg.candidate_persistence:
                 self._descend_start_t = ctx.now

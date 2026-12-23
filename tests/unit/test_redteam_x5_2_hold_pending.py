@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from gcs_helpers import fast_stack, latlon
+from helpers import events_of
 from x500_companion.sim.loopback import mavlink2
 
 
@@ -41,9 +42,11 @@ def test_safety_hold_reaches_the_vehicle_after_a_short_position_loss(tmp_path):
     gate["on"] = False
     stack.run(3.0)
     assert stack.orch.supervisor == "HOLD"
-    sent = stack.client.setpoints_sent
+    stack.client.setpoint_log.clear()
     stack.run(1.0)
-    assert stack.client.setpoints_sent == sent, "nothing is sent on an untrusted position"
+    # No target is sent on an untrusted position, only a stop, which needs none.
+    sent = list(stack.client.setpoint_log)
+    assert sent and all(sp.kind == "velocity" and (sp.vn, sp.ve, sp.vd) == (0.0, 0.0, 0.0) for sp in sent)
     gate["on"] = True
     assert_stopped(stack)
 
@@ -59,6 +62,7 @@ def test_operator_hold_during_a_position_loss_is_pending_and_then_sent(tmp_path)
     stack.run(1.5)
     gate["on"] = True
     assert_stopped(stack)
+    assert len(events_of(stack, "HOLD_SENT")) == 1
     # Once sent, the hold goes quiet again.
     sent = stack.client.setpoints_sent
     stack.run(2.0)

@@ -1115,21 +1115,30 @@ The companion also guards its own faults:
 - Safe landing needs a working rangefinder. A pad counts as flat only with at
   least 6 separate rangefinder reports in the last 1.5 s; a cached reading is
   never counted twice. The rangefinder is checked once more when the descent is
-  authorized. Without those reports the vehicle stays at the evaluation height,
+  authorized: clear frames from before a silence do not count. Without those
+  reports the vehicle stays at the evaluation height,
   never descends, and ends in `SLZ_FAILED` and HOLD. The command itself is
   accepted, because the rangefinder can be out of range at the start height.
   Plain `LAND` does not use this check and stays available as the fallback.
-- A rangefinder, optical flow or EKF report older than `sensor_timeout_s`
-  (1.5 s) is not used, and preflight shows it as not ready. If the rangefinder
-  goes silent in the descent, the vehicle stops within 1.5 s and ends in
-  `SLZ_FAILED` and HOLD; use `LAND` to finish. A report outside the sensor
-  limits stops the descent at once in the same way. The GPS-denied return
-  holds. A rangefinder that keeps sending one stuck value is not detected.
-- A HOLD given while the position is stale is reported as pending and is sent
-  with the first valid position. Until then the vehicle keeps flying to its
-  last target; `LAND` or the pilot's transmitter stops it at once.
-- Manoeuvres are refused with `HOME_UNKNOWN` until both the home position and
-  the EKF origin have arrived.
+- A sensor that goes silent keeps its last good numbers, so age is checked too.
+  In flight a rangefinder or optical flow report older than 1 s, or an EKF
+  report older than 1.5 s, counts as lost. `sensor_timeout_s` (1.5 s) can make
+  these limits shorter, never longer. If the rangefinder goes silent in the
+  descent, the vehicle stops within about 1 s and ends in `SLZ_FAILED` and
+  HOLD; use `LAND` to finish. A report outside the sensor limits stops the
+  descent at once in the same way. The GPS-denied return enters its degraded
+  hold (`FLOW_STALE`, `RANGE_OUT_OF_ENVELOPE`, `EKF_STALE`), and it needs new
+  EKF reports to be verified or to resume. A rangefinder that keeps sending one
+  stuck value is not detected.
+- The preflight checklist turns red when a rangefinder, flow or EKF report is
+  older than `sensor_timeout_s`, or a GPS or battery report is older than 3 s.
+- A HOLD given while the position is stale is reported as pending. The vehicle
+  gets a zero velocity every 0.5 s, because GUIDED would fly on to its last
+  target. The hold itself is taken where the vehicle has stopped, with the
+  first valid position (`HOLD_SENT`). Use `LAND` or the pilot's transmitter if
+  the vehicle does not stop.
+- Manoeuvres, a GoTo and a mission start are refused with `HOME_UNKNOWN` until
+  both the home position and the EKF origin have arrived.
 - A failing camera and a pad that cannot be found are handled differently.
   With camera frames arriving but no home pad lock within `lock_timeout_s`
   (20 s by default), the GPS-denied return raises `NO_VISUAL_LOCK` and
@@ -1173,14 +1182,6 @@ The companion also guards its own faults:
   under supervision. A command the loop has not taken up before the request
   times out is withdrawn, so it cannot run later. HOLD, RTL and LAND stay
   queued.
-- A sensor that goes silent keeps its last good numbers, so age is checked
-  too. A range or flow report older than 1 s counts as lost: a safe landing
-  follows the EKF height, the GPS-denied return enters its degraded hold, and
-  the preflight checklist turns red. The GPS-denied return also needs an EKF
-  report at most 1.5 s old (`EKF_STALE`), and new reports to be verified or to
-  resume. The checklist shows a silent EKF as red after 3 s. A landing zone is
-  verified only with at least 6 separate range reports in the last 1.5 s, at
-  the moment it is verified. Clear frames from before a silence do not count.
 - The camera is projected onto the ground only with an attitude report at most
   1 s old. Without one an orbit or a safe landing does not start, a running
   safe landing holds (`ATTITUDE_LOST`), the GPS-denied return enters its
@@ -1207,6 +1208,4 @@ The companion also guards its own faults:
   while it is fresh (at most 2 s old, aged apart from the heartbeat) and its
   last report was not dropped as non-finite; otherwise it is
   `POSITION_INVALID`: no new manoeuvre, and the console refuses arm and
-  takeoff. A running manoeuvre stops with a HOLD that sends a zero velocity
-  every 0.5 s, because GUIDED would fly on to its last target. The vehicle then
-  holds where it stopped once the position is back.
+  takeoff. A running manoeuvre stops with the pending HOLD described above.

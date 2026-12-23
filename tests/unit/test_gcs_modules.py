@@ -407,11 +407,11 @@ def test_preflight_flow_and_lidar_item():
 def test_preflight_is_not_green_on_reports_that_stopped():
     """A sensor that went silent keeps its last good numbers."""
     flow = report(ready_state(flow_t=NOW - 5.0))
-    assert status(flow, "mtf01p") == "bad" and item(flow, "mtf01p")["detail"] == "flow reports stopped"
+    assert status(flow, "mtf01p") == "bad" and item(flow, "mtf01p")["detail"] == "flow reports stopped, no report for 5.0 s"
     both = report(ready_state(flow_t=NOW - 5.0, range_t=NOW - 5.0))
-    assert item(both, "mtf01p")["detail"] == "range and flow reports stopped"
+    assert item(both, "mtf01p")["detail"] == "range and flow reports stopped, no report for 5.0 s"
     gps = report(ready_state(gps_t=NOW - 12.0))
-    assert status(gps, "gps") == "bad" and "12 s" in item(gps, "gps")["detail"] and not gps["ready"]
+    assert status(gps, "gps") == "bad" and "no report for 12.0 s" in item(gps, "gps")["detail"] and not gps["ready"]
 
 
 def test_preflight_battery_item_follows_the_profile():

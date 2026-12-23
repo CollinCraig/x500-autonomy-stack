@@ -109,9 +109,11 @@ class RangeFlatnessMonitor:
         self.variance_m2 = 0.0
 
     def ready(self, now: float) -> bool:
-        """True when the window holds enough recent samples for a verdict."""
-        recent = sum(1 for t, _ in self._samples if now - t <= self.window_s)
-        return recent >= self.min_samples
+        """True when the window holds enough recent samples to judge the ground.
+
+        The variance alone cannot tell: it is also zero without any samples.
+        """
+        return sum(1 for t, _ in self._samples if now - t <= self.window_s) >= self.min_samples
 
     def push(self, t: float, terrain_m: float) -> float:
         if self._samples and t <= self._samples[-1][0]:
@@ -132,13 +134,6 @@ class RangeFlatnessMonitor:
             residual = values - values.mean()
         self.variance_m2 = float(np.mean(residual**2))
         return self.variance_m2
-
-    def measured(self, now: float) -> bool:
-        """True when the window holds enough recent samples to judge the ground.
-
-        The variance alone cannot tell: it is also zero without any samples.
-        """
-        return sum(1 for t, _ in self._samples if now - t <= self.window_s) >= self.min_samples
 
 
 class SLZFusionEngine:
@@ -199,16 +194,12 @@ class SLZFusionEngine:
         return max(0.05, state.alt_rel_home_m - self.terrain_baseline_m)
 
     def range_watching(self, state: VehicleState, now: float) -> bool:
-        """True while the range is valid now and enough recent reports arrived to judge the ground."""
-        return state.range_valid and self.flatness.ready(now)
+        """True while the range is good now and enough recent reports arrived to judge the ground."""
+        return state.range_fresh(now) and self.flatness.ready(now)
 
     def flat_now(self, state: VehicleState, now: float) -> bool:
-        """True when the rangefinder is valid now and its recent reports are flat."""
-        return (
-            state.range_valid
-            and self.range_watching(state, now)
-            and self.flatness.variance_m2 <= self.slz.range_variance_limit_m2
-        )
+        """True when recent range reports show flat ground. Without them nothing does."""
+        return self.range_watching(state, now) and self.flatness.variance_m2 <= self.slz.range_variance_limit_m2
 
     def patch_px(self, height_m: float) -> int:
         """Landing pad diameter in pixels at the given height."""

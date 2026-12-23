@@ -142,7 +142,8 @@ class GpsDeniedReturnController(Controller):
             reasons.append("FLOW_QUALITY_LOW")
         if not s.range_fresh(ctx.now) or s.range_m >= cfg.max_range_m:
             reasons.append("RANGE_OUT_OF_ENVELOPE")
-        if s.ekf_t < 0.0 or ctx.now - s.ekf_t > EKF_TIMEOUT_S:
+        # The configured limit may be shorter than EKF_TIMEOUT_S, never longer.
+        if s.ekf_t < 0.0 or s.ekf_stale or ctx.now - s.ekf_t > EKF_TIMEOUT_S:
             reasons.append("EKF_STALE")
         # The height and the pad offsets are corrected for the tilt.
         if not s.attitude_fresh(ctx.now):

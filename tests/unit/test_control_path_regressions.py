@@ -18,7 +18,7 @@ from x500_companion.linkops import LinkOpError
 from x500_companion.mission import MissionItem, items_match, mission_metrics, validate_mission
 from x500_companion.safety import SafetyAction, SafetyEnvelope, Setpoint
 from x500_companion.sim.loopback import mavlink2
-from x500_companion.telemetry import MAV_LANDED_STATE_ON_GROUND, TelemetryStore
+from x500_companion.telemetry import MAV_LANDED_STATE_ON_GROUND, SENSOR_TIMEOUT_S, TelemetryStore
 
 LOW_V = 14.2  # below the LiPo low threshold, above the critical one
 CRITICAL_V = 13.0
@@ -264,12 +264,15 @@ def test_a_console_snapshot_fault_does_not_stop_the_control_loop(stack, monkeypa
     assert stack.sim.north == pytest.approx(10.0, abs=1.0) and stack.sim.mode_name == "GUIDED"
 
 
-def test_a_landing_reaches_land_mode_when_the_rangefinder_goes_silent(tmp_path):
+def test_a_landing_stops_when_the_rangefinder_goes_silent_and_land_finishes_it(tmp_path):
     stack = new_stack(tmp_path)
     stack.airborne(-14.0, 4.0, 6.0)
     assert stack.orch.command("safe_land")["ok"]
     assert stack.run(60.0, dt=0.1, until=lambda: stack.orch.slz.state == "DESCEND")
     stack.sim._intervals.pop(mavlink2.MAVLINK_MSG_ID_DISTANCE_SENSOR)
+    assert stack.run(SENSOR_TIMEOUT_S + 0.2, dt=0.1, until=lambda: stack.orch.supervisor == "HOLD")
+    assert events_of(stack, "SLZ_FAILED") and not events_of(stack, "TOUCHDOWN_HANDOFF") and stack.sim.armed
+    assert stack.orch.command("land_now")["ok"]
     assert stack.run(60.0, dt=0.1, until=lambda: not stack.sim.armed)
     stack.orch.recorder.close()
 
@@ -282,7 +285,7 @@ def test_flow_navigation_is_degraded_when_the_sensors_stop_reporting(stack):
         stack.sim._intervals.pop(message)
     stack.run(2.0)
     reasons = orch.gps_denied.degraded_reasons(orch._context(stack.t, 0.1, None))
-    assert {"FLOW_QUALITY_LOW", "RANGE_OUT_OF_ENVELOPE"} <= set(reasons)
+    assert {"FLOW_STALE", "RANGE_OUT_OF_ENVELOPE"} <= set(reasons)
 
 
 # Pilot authority ----------------------------------------------------------

@@ -19,14 +19,11 @@ from typing import Any
 
 from .battery_profiles import BatteryProfile
 from .config import GpsDeniedConfig, SafetyConfig
-from .telemetry import REPORT_TIMEOUT_S, SENSOR_TIMEOUT_S, VehicleState
+from .telemetry import REPORT_TIMEOUT_S, VehicleState
 
 GPS_FIX_NAMES = ("NO GPS", "NO FIX", "2D FIX", "3D FIX", "DGPS", "RTK FLOAT", "RTK FIXED")
 MIN_SATS = 6
 MAX_HDOP = 2.0
-# A GPS or battery report older than this is not shown as ready. EKF, flow and
-# range reports use SafetyConfig.sensor_timeout_s, the limit the flight code has.
-MAX_REPORT_AGE_S = 5.0
 _ORDER = {"ok": 0, "idle": 1, "warn": 2, "bad": 3}
 
 
@@ -63,8 +60,6 @@ def preflight_report(
     # EKF3.
     if state.ekf_t < 0.0:
         items.append(_item("ekf", "EKF3 HEALTH", "idle", "no EKF status yet"))
-    elif now - state.ekf_t > REPORT_TIMEOUT_S:
-        items.append(_item("ekf", "EKF3 HEALTH", "bad", "no EKF report for %.0f s" % (now - state.ekf_t)))
     elif not state.ekf_healthy:
         why = "no position estimate" if not state.ekf_has_position else "variance %.2f" % state.ekf_max_variance
         items.append(_item("ekf", "EKF3 HEALTH", "bad", why))
@@ -79,8 +74,6 @@ def preflight_report(
     gps_text = "%s, %d sats, HDOP %.1f" % (fix, state.gps_sats, state.gps_hdop)
     if state.gps_t < 0.0:
         items.append(_item("gps", "GPS M10", "idle", "no GPS data yet"))
-    elif not state.gps_fresh(now):
-        items.append(_item("gps", "GPS M10", "bad", "no GPS report for %.0f s" % (now - state.gps_t)))
     elif not state.gps_ok:
         status = "warn" if state.ekf_source_set == 2 else "bad"
         items.append(_item("gps", "GPS M10", status, gps_text))
@@ -93,15 +86,17 @@ def preflight_report(
     if state.range_t < 0.0 and state.flow_t < 0.0:
         items.append(_item("mtf01p", "MTF-01P FLOW + LIDAR", "idle", "no flow or range data yet"))
     else:
-        flow_ok = state.flow_fresh(now) and state.flow_quality >= flow_cfg.min_flow_quality
+        flow_ok = state.flow_t >= 0.0 and state.flow_quality >= flow_cfg.min_flow_quality
         detail = "range %.2f m, flow quality %d" % (state.range_m, state.flow_quality)
         silent = [
             name
             for name, stamp in (("range", state.range_t), ("flow", state.flow_t))
-            if stamp >= 0.0 and now - stamp > SENSOR_TIMEOUT_S
+            if stamp >= 0.0 and now - stamp > safety.sensor_timeout_s
         ]
         if silent:
-            items.append(_item("mtf01p", "MTF-01P FLOW + LIDAR", "bad", "%s reports stopped" % " and ".join(silent)))
+            age = now - min(stamp for stamp in (state.range_t, state.flow_t) if stamp >= 0.0)
+            text = "%s reports stopped, no report for %.1f s" % (" and ".join(silent), age)
+            items.append(_item("mtf01p", "MTF-01P FLOW + LIDAR", "bad", text))
         elif state.range_valid and flow_ok:
             items.append(_item("mtf01p", "MTF-01P FLOW + LIDAR", "ok", detail))
         elif not state.armed and state.range_t >= 0.0:
@@ -116,8 +111,6 @@ def preflight_report(
     arm_v = profile.params.get("BATT_ARM_VOLT", safety.batt_low_v)
     if state.batt_t < 0.0 or state.batt_voltage < 1.0:
         items.append(_item("battery", "BATTERY PROFILE", "idle", "%s: no voltage yet" % profile.label))
-    elif not state.battery_fresh(now):
-        items.append(_item("battery", "BATTERY PROFILE", "bad", "no battery report for %.0f s" % (now - state.batt_t)))
     elif state.batt_voltage < safety.batt_low_v:
         items.append(_item("battery", "BATTERY PROFILE", "bad", batt_text + ", below the %.1f V low threshold" % safety.batt_low_v))
     elif not state.armed and state.batt_voltage < arm_v:
@@ -152,16 +145,16 @@ def preflight_report(
         mode = (rc or {}).get("mode_switch", {})
         items.append(_item("rc_yield", "MANUAL RC YIELD", "ok", "pilot switch position %s, companion not yielded" % mode.get("position", "?")))
 
-    # A stream that stopped leaves its last good values behind.
+    # A stream that stopped leaves its last values behind, good or bad. Flow and
+    # range are judged one by one above.
     reports = {
         "ekf": (state.ekf_t, safety.sensor_timeout_s),
-        "gps": (state.gps_t, MAX_REPORT_AGE_S),
-        "mtf01p": (min(state.range_t, state.flow_t), safety.sensor_timeout_s),
-        "battery": (state.batt_t, MAX_REPORT_AGE_S),
+        "gps": (state.gps_t, REPORT_TIMEOUT_S),
+        "battery": (state.batt_t, REPORT_TIMEOUT_S),
     }
     for item in items:
-        last, max_age_s = reports.get(item["id"], (-1.0, MAX_REPORT_AGE_S))
-        if item["status"] in ("ok", "warn") and last >= 0.0 and now - last > max_age_s:
+        last, max_age_s = reports.get(item["id"], (-1.0, REPORT_TIMEOUT_S))
+        if item["status"] != "idle" and last >= 0.0 and now - last > max_age_s:
             item["status"] = "bad"
             item["detail"] = "no report for %.1f s, last: %s" % (now - last, item["detail"])
 

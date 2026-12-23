@@ -274,9 +274,13 @@ def _e7(value: float) -> int:
     return int(round(value * 1e7))
 
 
-def item_to_wire(item: MissionItem, seq: int) -> WireItem:
-    """Encode one operator item as a MISSION_ITEM_INT."""
-    if item.raw is not None and item.command not in COMMAND_IDS:
+def item_to_wire(item: MissionItem, seq: int, home_alt_m: float | None = None) -> WireItem:
+    """Encode one operator item as a MISSION_ITEM_INT.
+
+    An item that came in above sea level is written as a height above home only
+    for a known home. Without home_alt_m it goes back exactly as it came.
+    """
+    if item.raw is not None and (item.command not in COMMAND_IDS or home_alt_m is None):
         return replace(item.raw, seq=seq, current=0)
     if item.command not in COMMAND_IDS:
         raise ValueError("unsupported mission command: %s" % item.command)
@@ -343,7 +347,7 @@ def home_wire_item(home: HomePoint) -> WireItem:
 
 def to_wire(items: Sequence[MissionItem], home: HomePoint) -> list[WireItem]:
     """Full wire mission: home at sequence 0, then the operator items from 1."""
-    return [home_wire_item(home)] + [item_to_wire(item, index + 1) for index, item in enumerate(items)]
+    return [home_wire_item(home)] + [item_to_wire(item, index + 1, home.alt_m) for index, item in enumerate(items)]
 
 
 def from_wire(wire: Sequence[WireItem]) -> tuple[HomePoint | None, list[MissionItem]]:

@@ -252,7 +252,9 @@ class VehicleState:
         """Mark range, flow and EKF reports that stopped arriving as stale.
 
         Their age is kept apart from the heartbeat, like the position age: a
-        dead rangefinder stops its own stream and nothing else.
+        dead rangefinder stops its own stream and nothing else. This is the
+        configured limit. Flight decisions also apply the fixed limits below
+        (range_fresh, flow_fresh), so the shorter of the two counts.
         """
         self.range_stale = self.range_t >= 0.0 and now - self.range_t > max_age_s
         self.flow_stale = self.flow_t >= 0.0 and now - self.flow_t > max_age_s
@@ -271,7 +273,7 @@ class VehicleState:
         return self.attitude_t >= 0.0 and now - self.attitude_t <= SENSOR_TIMEOUT_S
 
     def flow_fresh(self, now: float) -> bool:
-        return self.flow_t >= 0.0 and now - self.flow_t <= SENSOR_TIMEOUT_S
+        return self.flow_t >= 0.0 and not self.flow_stale and now - self.flow_t <= SENSOR_TIMEOUT_S
 
     def gps_fresh(self, now: float) -> bool:
         return self.gps_t >= 0.0 and now - self.gps_t <= REPORT_TIMEOUT_S

@@ -55,7 +55,8 @@ class SafetyConfig:
     # says: POSITION_INVALID (HOLD, no setpoints, no new manoeuvre).
     position_timeout_s: float = 2.0
     # A rangefinder, optical flow or EKF status report older than this is not
-    # used: the height falls back to the EKF and the GPS-denied return holds.
+    # used: a landing descent and the GPS-denied return hold. In flight the fixed
+    # limits (telemetry.SENSOR_TIMEOUT_S, EKF_TIMEOUT_S) apply when shorter.
     sensor_timeout_s: float = 1.5
     max_horizontal_speed_ms: float = 3.0
     max_climb_ms: float = 1.5

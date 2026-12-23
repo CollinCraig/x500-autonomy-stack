@@ -118,7 +118,7 @@ def test_preflight_does_not_trust_an_old_ekf_report(age_s, status):
     ekf = next(item for item in report["items"] if item["id"] == "ekf")
     assert ekf["status"] == status
     if status == "bad":
-        assert ekf["detail"] == "no EKF report for 5 s"
+        assert ekf["detail"].startswith("no report for 5.0 s")
 
 
 # Home pad -------------------------------------------------------------------
