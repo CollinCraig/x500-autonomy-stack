@@ -404,6 +404,7 @@ def create_app(orch: Orchestrator, snapshot_hz: float = 10.0, options: ConsoleOp
 
     def planned(items: list[MissionItem], **extra: Any) -> dict[str, Any]:
         """Items with their validation and metrics, as the planner shows them."""
+        items = orch.mission_at_home(items)
         report = orch.mission_validate(items)
         body = {"ok": True, "items": [item.to_dict(seq) for seq, item in enumerate(items, start=1)]}
         body.update(report)

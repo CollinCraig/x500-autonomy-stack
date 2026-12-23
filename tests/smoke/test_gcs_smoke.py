@@ -277,7 +277,7 @@ def test_mission_starts_progresses_and_is_aborted_with_hold(server):
     assert seen == sorted(seen), "MISSION_CURRENT only moves forward: %s" % seen
     assert snap["autonomy"]["state"] == "MISSION" and snap["mission"]["mission_state"] == "ACTIVE"
     held = command(base, "hold")
-    assert held["ok"] is True and "mission aborted" in held["message"]
+    assert held["ok"] is True and "mission abort pending" in held["message"]
     snap = wait_state(base, lambda s: s["vehicle"]["mode"] == "GUIDED" and s["autonomy"]["state"] == "HOLD", 8.0)
     assert snap["mission"]["active"] is False and snap["autonomy"]["yielded"] is False
     time.sleep(1.5)

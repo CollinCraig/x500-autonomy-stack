@@ -795,7 +795,7 @@ def test_hold_during_a_mission_aborts_to_guided_without_a_yield(stack):
     stack.run(1.0)
     tap = WireTap(stack)
     result = orch.command("hold")
-    assert result["ok"] is True and "mission aborted" in result["message"]
+    assert result["ok"] is True and "mission abort pending" in result["message"]
     assert orch.autonomy_state == "HOLD"
     assert stack.run(3.0, until=lambda: sim.mode_name == "GUIDED")
     stack.run(0.5)
@@ -1511,7 +1511,7 @@ def test_hold_right_after_mission_start_still_aborts(stack):
     # The start request is on the wire, AUTO has not been reported yet.
     assert orch.state.mode == "GUIDED" and orch.supervisor == "MISSION"
     result = orch.command("hold")
-    assert result["ok"] is True and "mission aborted" in result["message"]
+    assert result["ok"] is True and "mission abort pending" in result["message"]
     stack.run(8.0, dt=0.1)
     assert sim.mode_name == "GUIDED", "the abort must win over the start request"
     assert orch.autonomy_state == "HOLD" and not orch.safety.yielded

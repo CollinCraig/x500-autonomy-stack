@@ -515,7 +515,7 @@ def test_mission_start_progress_and_busy_answers(client, stack):
     assert stack.run(60.0, dt=0.1, until=progress)
     # ABORT: the always-reachable HOLD takes the vehicle back to GUIDED.
     held = client.post("/api/command/hold").json()
-    assert held["ok"] is True and "mission aborted" in held["message"]
+    assert held["ok"] is True and "mission abort pending" in held["message"]
     assert stack.run(3.0, until=lambda: stack.sim.mode_name == "GUIDED")
     stack.run(1.0)
     snap = client.get("/api/state").json()

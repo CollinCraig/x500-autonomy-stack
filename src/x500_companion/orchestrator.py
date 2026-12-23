@@ -247,6 +247,9 @@ class Orchestrator:
         self.vehicle_mission_verified = False
         self.mission_revision = 0
         self._vehicle_mission_matched = False
+        # What an upload asked for, and the position tolerance of each item read
+        # back. None for a download: there is nothing to compare with.
+        self._vehicle_mission_request: tuple[list[MissionItem], list[float]] | None = None
         # The home the cached mission was last converted and validated for.
         self._vehicle_mission_checked: HomePoint | None = None
         self._mission: dict[str, Any] | None = None
@@ -257,6 +260,12 @@ class Orchestrator:
         # When the safety envelope stopped a mission: GUIDED must then be
         # confirmed, or RTL or LAND follows. None for an operator abort.
         self._hold_wait_safety_t: float | None = None
+        # A mission was aborted, and a heartbeat after this time has yet to show
+        # the vehicle out of AUTO. No command clears it: see _track_starts.
+        self._abort_min_t: float | None = None
+        # The RTL or LAND the operator asked for, until the vehicle has landed or
+        # left it. A late mission start does not end it (see _stop_late_auto).
+        self._operator_mode = ""
         # Send times of the mission starts (START and its AUTO retries) that no
         # AUTO report has used up yet: each of them may still arrive.
         self._starts_sent: list[tuple[float, int]] = []
@@ -657,6 +666,9 @@ class Orchestrator:
             self.active = None
         self._hold_until = -1.0
         self._takeoff = None
+        run = self._mission
+        if run is not None and "late_until" not in run:
+            self._abort_min_t = now if run["started"] else now + MISSION_ABORT_SETTLE_S
         self._mission = None
         self._hold_wait_guided = False
         self._hold_wait_safety_t = None
@@ -846,15 +858,18 @@ class Orchestrator:
                 self._latch_first_t = -1.0
             self._safety_latch = name
             self._latch_reason = reason
+        self._operator_mode = name if operator else ""
         self._mode_grace = (frozenset(tolerated), now + MODE_CHANGE_GRACE_S)
         self.client.set_mode(name)
 
     def _clear_safety_mode(self, release_latch: bool = True) -> None:
         """Stop following up the mode request. release_latch=False keeps a
-        confirmed safety mode in force (see _safety_mode_in_force)."""
+        confirmed safety mode in force (see _safety_mode_in_force), and the
+        operator's RTL or LAND in mind."""
         self._safety_mode = None
         self.safety_mode_alarm = ""
         if release_latch:
+            self._operator_mode = ""
             self._release_latch()
 
     def _release_latch(self) -> None:
@@ -896,8 +911,12 @@ class Orchestrator:
         arrive by itself, also after the first one was already stopped. So each
         change to AUTO uses up one start only, and the others are expected for
         MISSION_LATE_START_S. AUTO without a start left is the pilot's.
+
+        A heartbeat from after an abort that shows another mode confirms it.
         """
         mode, before = self.state.mode, self._last_mode
+        if self._abort_min_t is not None and mode != "AUTO" and self.state.last_heartbeat_t > self._abort_min_t:
+            self._abort_min_t = None
         self._last_mode = mode
         self._starts_sent = [(sent_t, rid) for sent_t, rid in self._starts_sent if now - sent_t <= MISSION_LATE_START_S]
         if mode != "AUTO":
@@ -1468,8 +1487,13 @@ class Orchestrator:
             self._event(now, "COMMAND", "%s: %s" % (name, result.get("message", "")), {"ok": result.get("ok")})
             return result
 
-    def _can_start(self, now: float) -> tuple[bool, str]:
-        if self.active is not None and self.active.active:
+    def _abort_unconfirmed(self) -> bool:
+        """True until the vehicle is known to have left a mission that was aborted."""
+        return self._hold_wait_guided or self._abort_min_t is not None
+
+    def _can_start(self, now: float, replacing: Controller | None = None) -> tuple[bool, str]:
+        """The checks every manoeuvre has to pass. replacing: the one the new one takes over from."""
+        if self.active is not None and self.active.active and self.active is not replacing:
             return False, "busy: %s is %s (HOLD first)" % (self.active.name, self.active.state)
         if self._takeoff is not None:
             return False, "takeoff in progress"
@@ -1480,7 +1504,7 @@ class Orchestrator:
         in_force = self._safety_mode_in_force()
         if in_force:
             return False, "safety %s in progress (%s)" % (in_force, self._safety_reason())
-        if self._hold_wait_guided:
+        if self._abort_unconfirmed():
             return False, "the abort of the mission is not confirmed yet"
         if not (self.state.home_known and self.state.origin_known):
             # Until both are known home is taken as the EKF origin, so the fence
@@ -1586,9 +1610,17 @@ class Orchestrator:
         refused = self._refuse_during_safety_mode("HOLD")
         if refused is not None:
             return refused
-        if self.supervisor == "MISSION":
+        if self.supervisor == "MISSION" or (self._abort_min_t is not None and self.supervisor != "FAULT"):
+            # Also after an abort by another mode that the vehicle has not left AUTO for.
             self._take_back_to_guided(now)
-            return {"ok": True, "message": "mission aborted, holding position in GUIDED"}
+            message = "mission abort pending: GUIDED requested, not confirmed yet"
+            if position_valid(s, now, self.config.safety.position_timeout_s):
+                return {"ok": True, "message": message + ". The hold starts when the vehicle reports it"}
+            return {
+                "ok": True,
+                "message": message + ", and the position is not valid. "
+                "Use LAND or the pilot's transmitter if the vehicle does not stop",
+            }
         if s.mode != "GUIDED":
             return {"ok": False, "message": "flight mode is %s, HOLD needs GUIDED" % s.mode}
         self._abort_active("HOLD", now, "operator HOLD")
@@ -1618,13 +1650,14 @@ class Orchestrator:
         """
         s = self.state
         mission = self.supervisor == "MISSION"
-        leaving = {s.mode} | ({"AUTO"} if mission else {"RTL"} if self.supervisor == "RTL" else set())
+        aborted = mission or self._abort_min_t is not None
+        leaving = {s.mode} | ({"AUTO"} if aborted else {"RTL"} if self.supervisor == "RTL" else set())
         confirmed = bool((self._mission or {}).get("started")) if mission else s.mode != "GUIDED"
         self._clear_safety_mode()
         self._abort_active("HOLD", now, safety_reason or "operator ABORT")
         self.supervisor = "HOLD"
         self.fault_reason = safety_reason or (
-            "operator ABORT of the AUTO mission" if mission else "operator selected GUIDED"
+            "operator ABORT of the AUTO mission" if aborted else "operator selected GUIDED"
         )
         self._hold_wait_guided = True
         self._hold_wait_safety_t = now if safety_reason else None
@@ -1645,6 +1678,9 @@ class Orchestrator:
         s = self.state
         if self._late_auto and self._hold_wait_safety_t is None:
             self._stop_late_auto(now)
+        if self._operator_mode and self._safety_mode is None:
+            if self.safety.yielded or not s.armed or s.mode not in SAFETY_MODE_CONFIRMS[self._operator_mode]:
+                self._operator_mode = ""  # landed, or left on somebody's command
         if not self._hold_wait_guided:
             return
         if self.supervisor != "HOLD":
@@ -1667,18 +1703,23 @@ class Orchestrator:
         """AUTO from a start that was aborted: nobody asked for it any more.
 
         It is stopped like a safety stop, whatever the companion was doing in
-        the meantime. An operator RTL goes on. A safety RTL or LAND follows up
-        by itself, and after a fault or a pilot override the companion no longer
-        commands the vehicle.
+        the meantime. An operator RTL or LAND goes on. A safety RTL or LAND
+        follows up by itself, and after a fault or a pilot override the
+        companion no longer commands the vehicle.
         """
         if self._safety_mode is not None or self._safety_latch:
             return
         self._late_auto = False
-        if self.safety.yielded or self.supervisor in ("FAULT", "YIELDED_TO_PILOT") or not self.state.armed:
+        if self.safety.yielded or not self.state.armed:
             return
-        if self.supervisor == "RTL":
-            self._request_safety_mode("RTL", now, self.fault_reason, operator=True)
-            self._event(now, "MISSION_ABORT", "AUTO reported after the abort of its start, RTL requested again", {"mode": "AUTO"})
+        mode = self._operator_mode or ("RTL" if self.supervisor == "RTL" else "")
+        if mode:
+            self._request_safety_mode(mode, now, self.fault_reason or "operator %s" % mode, operator=True)
+            self._event(
+                now, "MISSION_ABORT", "AUTO reported after the abort of its start, %s requested again" % mode, {"mode": "AUTO"}
+            )
+            return
+        if self.supervisor in ("FAULT", "YIELDED_TO_PILOT"):
             return
         if self.active is not None and self.active.active and self.active.commands_vehicle:
             self._abort_active("HOLD", now, "late mission start")
@@ -1744,7 +1785,7 @@ class Orchestrator:
         # A new tap replaces the current GoTo target, but only once it is
         # accepted: a refused one leaves the running GoTo under supervision.
         replacing = self.active is self.goto and self.goto.active
-        ok, why = self.safety.can_start(self.state, now) if replacing else self._can_start(now)
+        ok, why = self._can_start(now, replacing=self.goto if replacing else None)
         if not ok:
             return {"ok": False, "code": "REFUSED", "message": why}
         if replacing:
@@ -1939,8 +1980,7 @@ class Orchestrator:
                 "message": "mission is not valid: %s" % first["message"],
                 "validation": validation.to_dict(),
             }
-        # MISSION_CURRENT.total leaves out the home slot, so it equals the item count.
-        if s.mission_t >= 0.0 and s.mission_total >= 0 and s.mission_total != len(items):
+        if self._vehicle_count_differs(items):
             message = "the vehicle reports %d mission items, expected %d: download the mission first" % (
                 s.mission_total,
                 len(items),
@@ -1963,6 +2003,7 @@ class Orchestrator:
             "seq": -1,
             "reached": s.mission_reached_count,
             "revision": self.mission_revision,
+            "items": items,
         }
         self.supervisor = "MISSION"
         self.fault_reason = ""
@@ -1977,6 +2018,28 @@ class Orchestrator:
             "_confirm": {"run": self._mission},
         }
 
+    def _vehicle_count_differs(self, items: list[MissionItem]) -> bool:
+        # MISSION_CURRENT.total leaves out the home slot, so it equals the item count.
+        s = self.state
+        return s.mission_t >= 0.0 and s.mission_total >= 0 and s.mission_total != len(items)
+
+    def _late_start_refused(self, run: dict[str, Any]) -> str:
+        """Why a start that was given up may not fly on now that it has arrived, or "".
+
+        It was accepted for one mission. Only that one, still known and still
+        valid, is taken under supervision again.
+        """
+        self._refresh_vehicle_mission()
+        items, home = self.vehicle_mission, self._home_point()
+        if not items or home is None:
+            return "the mission on the vehicle is not known any more"
+        # AUTO needs a mission, so a count of 0 is from before it and says nothing.
+        recounted = self.state.mission_total > 0 and self._vehicle_count_differs(items)
+        if recounted or items_match(with_home_altitude(run["items"], home.alt_m), items):
+            return "the mission on the vehicle has changed since"
+        checked = validate_mission(items, home, self.config.safety)
+        return "" if checked.ok else "mission is no longer valid: %s" % checked.errors[0]["message"]
+
     def _step_mission(self, now: float) -> None:
         """Supervise an AUTO mission the companion started."""
         run = self._mission
@@ -1989,6 +2052,13 @@ class Orchestrator:
             if now > run["late_until"] or not idle or (self.active is not None and self.active.active):
                 self._mission = None
             elif s.mode == "AUTO" and s.armed:
+                refused = self._late_start_refused(run)
+                if refused:
+                    # Nobody started this mission: _step_hold_wait stops it in this tick.
+                    self._mission = None
+                    self._late_auto = True
+                    self._event(now, "MISSION_REJECTED", "vehicle entered AUTO late, stopped: %s" % refused, {"mode": s.mode})
+                    return
                 del run["late_until"]
                 run["started"] = True
                 run["auto_t"] = now
@@ -2015,7 +2085,7 @@ class Orchestrator:
                 # or falling back to an AUTO mode request cannot change that.
                 run["denied"] = MAV_RESULT_NAMES[denied]
                 self._mission = None
-                self._starts_sent = [(sent_t, rid) for sent_t, rid in self._starts_sent if rid != run["id"]]
+                self._retire_denied_start(int(run["id"]))
                 self.supervisor = "IDLE"
                 self.fault_reason = "mission start refused: the link answered COMMAND_ACK DENIED (mavguard-rs policy or the autopilot)"
                 self._event(now, "MISSION_REJECTED", self.fault_reason, {"mode": s.mode, "ack": run["denied"]})
@@ -2027,7 +2097,8 @@ class Orchestrator:
                     now, "MISSION_ACTIVE", "vehicle is in AUTO", {"latency_s": round(now - run["t0"], 2)}
                 )
             elif now - run["t0"] > MISSION_START_GRACE_S - 0.5:
-                run["late_until"] = now + MISSION_LATE_START_S
+                # As long as _track_starts expects its last copy.
+                run["late_until"] = run["last_request"] + MISSION_LATE_START_S
                 self.supervisor = "IDLE"
                 self.fault_reason = "mission start was not accepted by the autopilot"
                 self._event(now, "MISSION_REJECTED", self.fault_reason, {"mode": s.mode})
@@ -2062,6 +2133,17 @@ class Orchestrator:
             # Reported in this run: the last mission's COMPLETE stays in the state
             # until the next MISSION_CURRENT.
             self._finish_mission(now, "mission complete")
+
+    def _retire_denied_start(self, run_id: int) -> None:
+        """One copy of this start was answered DENIED. The others may still arrive.
+
+        The answer does not say which copy it is for, so the newest one stays
+        expected: that covers every copy that can still be on its way.
+        """
+        for index, (_, rid) in enumerate(self._starts_sent):
+            if rid == run_id:
+                del self._starts_sent[index]
+                return
 
     def _stop_invalid_mission(self, run: dict[str, Any], now: float) -> bool:
         """The cached mission has changed (home moved): stop a run it no longer allows."""
@@ -2114,29 +2196,49 @@ class Orchestrator:
             "home": home.to_dict() if home else None,
         }
 
+    def mission_at_home(self, items: list[MissionItem]) -> list[MissionItem]:
+        """The items with every altitude above sea level as its height above the current home."""
+        with self._lock:
+            home = self._home_point()
+        return items if home is None else with_home_altitude(items, home.alt_m)
+
     def _forget_vehicle_mission(self) -> None:
         """Call with the lock held, before a transfer that changes the stored mission.
 
         A transfer that fails half way leaves the vehicle with an unknown
         mission. START MISSION is refused until an upload or a download succeeds.
+        A start that was given up and still arrives would fly whatever is there
+        by then, so it is no longer taken under supervision but stopped.
         """
+        if self._mission is not None and "late_until" in self._mission:
+            self._mission = None
+        if self.vehicle_mission is not None:
+            self.mission_revision += 1
+        self._vehicle_mission_request = None
         self.vehicle_mission = None
         self.vehicle_mission_source = ""
         self.vehicle_mission_verified = False
 
     def _store_vehicle_mission(
-        self, items: list[MissionItem], home: HomePoint | None, source: str, matched: bool
+        self,
+        items: list[MissionItem],
+        home: HomePoint | None,
+        source: str,
+        matched: bool,
+        request: tuple[list[MissionItem], list[float]] | None = None,
     ) -> None:
         """Call with the lock held. Cache what the vehicle holds.
 
-        matched: it was read back, and it is what was sent if it was sent.
-        VERIFIED also takes a readback that passes the checks for the current home.
+        matched: it was read back. VERIFIED also takes a readback that passes
+        the checks for the current home and, after an upload, still is what was
+        asked for (request) at that home.
         """
         revision = self.mission_revision + 1
         self.vehicle_mission = items
         self.vehicle_mission_home = home
         self.vehicle_mission_source = source
         self._vehicle_mission_matched = matched
+        self._vehicle_mission_request = request
         self.vehicle_mission_verified = matched and not items
         self._vehicle_mission_checked = None
         self._refresh_vehicle_mission()
@@ -2146,16 +2248,30 @@ class Orchestrator:
         """Call with the lock held. Check the cached mission again when home has moved.
 
         An item the vehicle holds as an altitude above sea level has another
-        height above home then, and that height is what the limits apply to.
+        height above home then, and that height is what the limits apply to and
+        what an upload is compared with. Without a home nothing is verified.
         """
         home = self._home_point()
-        if not self.vehicle_mission or home is None or home == self._vehicle_mission_checked:
+        if not self.vehicle_mission or home == self._vehicle_mission_checked:
+            return
+        if home is None:
+            self._vehicle_mission_checked = None
+            self.vehicle_mission_verified = False
+            self.mission_revision += 1
             return
         self._vehicle_mission_checked = home
         self.vehicle_mission = with_home_altitude(self.vehicle_mission, home.alt_m)
         valid = validate_mission(self.vehicle_mission, home, self.config.safety).ok
-        self.vehicle_mission_verified = self._vehicle_mission_matched and valid
+        self.vehicle_mission_verified = self._vehicle_mission_matched and valid and not self._readback_differences(home)
         self.mission_revision += 1
+
+    def _readback_differences(self, home: HomePoint) -> list[str]:
+        """Call with the lock held. How the cached mission differs from the upload, both at this home."""
+        if self._vehicle_mission_request is None:
+            return []
+        items, tolerances = self._vehicle_mission_request
+        stored = with_home_altitude(self.vehicle_mission or [], home.alt_m)
+        return items_match(with_home_altitude(items, home.alt_m), stored, tolerances)
 
     def mission_upload(self, items: list[MissionItem], verify: bool = True) -> dict[str, Any]:
         """Validate, upload and read back a mission. Raises LinkOpError on a link failure."""
@@ -2186,17 +2302,19 @@ class Orchestrator:
         wire = to_wire(items, home)
         result = self.mission.upload(wire)
         upload_op = dict(self.mission.last_op)
-        differences: list[str] = []
         stored = list(items)
+        request = None
         if verify:
             wire_back = self.mission.download()
             # What START MISSION validates is what the vehicle reports, never the plan.
             _, stored = from_wire(wire_back)
             # An item read back as a legacy float item carries float32 degrees (about 1.5 m).
             tolerances = [LEGACY_READBACK_TOLERANCE_DEG if entry.legacy else 0.0 for entry in wire_back[1:]]
-            differences = items_match(items, stored, tolerances)
+            request = (list(items), tolerances)
         with self._lock:
-            self._store_vehicle_mission(stored, home, "upload", verify and not differences)
+            self._store_vehicle_mission(stored, home, "upload", verify, request)
+            # The vehicle may convert with another home than the companion does.
+            differences = self._readback_differences(self._home_point() or home)
             # The readback has to stand on its own, however close it is to the plan.
             checked = validate_mission(self.vehicle_mission or [], self._home_point(), self.config.safety)
             ok = not differences and checked.ok
@@ -2371,7 +2489,7 @@ class Orchestrator:
             return refused
         if self.supervisor == "MISSION":
             return {"ok": False, "message": "an AUTO mission is in progress (HOLD first)"}
-        if self._hold_wait_guided:
+        if self._abort_unconfirmed():
             return {"ok": False, "message": "the abort of the mission is not confirmed yet"}
         ok, why = self.safety.request_engage(self.state, now)
         if ok:
