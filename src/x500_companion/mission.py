@@ -111,7 +111,8 @@ DEFAULT_CIRCLE_RADIUS_M = 10.0
 MAX_LOITER_TURNS = 255.0
 MAX_WAIT_S = 65535.0
 # What a value may gain on the wire (altitude and speed as float32, degrees as 1e-7 steps).
-# A plan drawn exactly on a limit must still validate when it is read back.
+# A plan drawn exactly on a limit must still validate when it is read back. Only a
+# value read back from the vehicle gets this (MissionItem.wire_rounded), never a plan.
 WIRE_ALT_ROUNDING_M = 0.001
 WIRE_POSITION_ROUNDING_M = 0.01
 WIRE_SPEED_ROUNDING_MS = 0.001
@@ -189,7 +190,10 @@ class MissionItem:
     command is one of SUPPORTED_COMMANDS, or "CMD_<id>" for a command read
     from a vehicle that this planner does not edit. Fields a command does not
     use stay at zero. An item whose altitude came in above sea level keeps its
-    wire form in raw, so with_home_altitude can convert it again.
+    wire form in raw. That form is what counts: alt_m is its height above the
+    home it was last converted for, and every check, estimate and export that
+    is given a home converts it again (with_home_altitude). wire_rounded marks
+    numbers that went over the wire, where a limit can come back rounded.
 
         TAKEOFF          alt_m
         WAYPOINT         lat, lon, alt_m, hold_s
@@ -211,6 +215,7 @@ class MissionItem:
     time_s: float = 0.0
     speed_ms: float = 0.0
     raw: WireItem | None = None
+    wire_rounded: bool = field(default=False, compare=False)
 
     @property
     def has_location(self) -> bool:
@@ -277,9 +282,12 @@ def _e7(value: float) -> int:
 def item_to_wire(item: MissionItem, seq: int, home_alt_m: float | None = None) -> WireItem:
     """Encode one operator item as a MISSION_ITEM_INT.
 
-    An item that came in above sea level is written as a height above home only
-    for a known home. Without home_alt_m it goes back exactly as it came.
+    An item that came in above sea level is written as its height above the
+    home at home_alt_m, whatever home it was converted for before. Without
+    home_alt_m it goes back exactly as it came.
     """
+    if home_alt_m is not None:
+        item = _at_home_altitude(item, home_alt_m)
     if item.raw is not None and (item.command not in COMMAND_IDS or home_alt_m is None):
         return replace(item.raw, seq=seq, current=0)
     if item.command not in COMMAND_IDS:
@@ -312,6 +320,10 @@ def item_from_wire(wire: WireItem, home_alt_m: float | None = None) -> MissionIt
     the item as CMD_<id>, which validation refuses, so its number is never
     taken for a height above home.
     """
+    return replace(_decode(wire, home_alt_m), wire_rounded=True)
+
+
+def _decode(wire: WireItem, home_alt_m: float | None) -> MissionItem:
     name = COMMAND_NAMES.get(wire.command)
     lat, lon, alt = wire.lat, wire.lon, wire.z
     raw: WireItem | None = None
@@ -359,16 +371,19 @@ def from_wire(wire: Sequence[WireItem]) -> tuple[HomePoint | None, list[MissionI
     return home, [item_from_wire(entry, home.alt_m) for entry in wire[1:]]
 
 
+def _at_home_altitude(item: MissionItem, home_alt_m: float) -> MissionItem:
+    if item.raw is None or item.raw.frame not in ABSOLUTE_FRAMES:
+        return item
+    return replace(_decode(item.raw, home_alt_m), wire_rounded=item.wire_rounded)
+
+
 def with_home_altitude(items: Sequence[MissionItem], home_alt_m: float) -> list[MissionItem]:
     """Convert the altitudes above sea level again for a home at home_alt_m.
 
     The vehicle flies such an item at the same height above the sea wherever
     home is, so its height above home changes with home.
     """
-    return [
-        item_from_wire(item.raw, home_alt_m) if item.raw is not None and item.raw.frame in ABSOLUTE_FRAMES else item
-        for item in items
-    ]
+    return [_at_home_altitude(item, home_alt_m) for item in items]
 
 
 def items_match(
@@ -463,9 +478,12 @@ def validate_mission(
 
     Every problem is reported, not just the first, so the planner can mark all
     offending waypoints at once. seq in each entry is the operator sequence
-    number (1 for the first item) or 0 for a mission-level problem.
+    number (1 for the first item) or 0 for a mission-level problem. An altitude
+    above sea level is judged as its height above this home.
     """
     cfg = safety or SafetyConfig()
+    if home is not None:
+        items = with_home_altitude(items, home.alt_m)
     errors: list[dict[str, Any]] = []
     warnings: list[dict[str, Any]] = []
 
@@ -501,7 +519,7 @@ def validate_mission(
             elif home is not None and (item.command in FLY_TO_COMMANDS or item.command == "LAND"):
                 dist = distance_from_home_m(item.lat, item.lon, home)
                 reach = dist + (loiter_radius_m(item) if item.command == "LOITER_TURNS" else 0.0)
-                if reach > fence_limit_m(cfg) + WIRE_POSITION_ROUNDING_M:
+                if reach > fence_limit_m(cfg) + (WIRE_POSITION_ROUNDING_M if item.wire_rounded else 0.0):
                     error(
                         seq,
                         "GEOFENCE",
@@ -511,7 +529,8 @@ def validate_mission(
                         limit_m=fence_limit_m(cfg),
                     )
         if item.command in ALTITUDE_COMMANDS:
-            if item.alt_m > cfg.alt_ceiling_m + WIRE_ALT_ROUNDING_M:
+            rounding = WIRE_ALT_ROUNDING_M if item.wire_rounded else 0.0
+            if item.alt_m > cfg.alt_ceiling_m + rounding:
                 error(
                     seq,
                     "ALTITUDE_CEILING",
@@ -519,7 +538,7 @@ def validate_mission(
                     alt_m=round(item.alt_m, 2),
                     limit_m=cfg.alt_ceiling_m,
                 )
-            elif item.alt_m < cfg.alt_floor_m - WIRE_ALT_ROUNDING_M:
+            elif item.alt_m < cfg.alt_floor_m - rounding:
                 error(
                     seq,
                     "ALTITUDE_FLOOR",
@@ -539,7 +558,7 @@ def validate_mission(
         if item.command == "DO_CHANGE_SPEED":
             if item.speed_ms <= 0.0:
                 error(seq, "INVALID_PARAM", "%s: speed must be greater than zero" % label)
-            elif item.speed_ms > cfg.max_horizontal_speed_ms + WIRE_SPEED_ROUNDING_MS:
+            elif item.speed_ms > cfg.max_horizontal_speed_ms + (WIRE_SPEED_ROUNDING_MS if item.wire_rounded else 0.0):
                 error(
                     seq,
                     "SPEED_LIMIT",
@@ -570,6 +589,8 @@ def mission_metrics(
     """
     cfg = safety or SafetyConfig()
     packs = list(profiles) if profiles is not None else list(PROFILES.values())
+    if home is not None:
+        items = with_home_altitude(items, home.alt_m)
     validation = validate_mission(items, home, cfg)
     fence_errors = [e for e in validation.errors if e["code"] == "GEOFENCE"]
     alt_errors = [e for e in validation.errors if e["code"] in ("ALTITUDE_CEILING", "ALTITUDE_FLOOR")]
@@ -792,7 +813,9 @@ def serialize_wpl(wire: Sequence[WireItem]) -> str:
 
 
 def mission_from_wpl(text: str) -> tuple[HomePoint | None, list[MissionItem]]:
-    return from_wire(parse_wpl(text))
+    """The home and the items of a file. A file is a plan: no value in it went over the wire."""
+    home, items = from_wire(parse_wpl(text))
+    return home, [replace(item, wire_rounded=False) for item in items]
 
 
 def mission_to_wpl(items: Sequence[MissionItem], home: HomePoint) -> str:
