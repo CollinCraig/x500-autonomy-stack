@@ -38,10 +38,13 @@ def stopped_in_guided(stack):
     )
 
 
-def given_up_start(stack, above_sea_level=False):
-    """Every copy of a start is held on the link until the companion has given the start up."""
-    if above_sea_level:
-        amsl_mission(stack)
+def given_up_start(stack, prepare=None):
+    """Every copy of a start is held on the link until the companion has given the start up.
+
+    prepare puts the mission on the vehicle, by default the 8 m box.
+    """
+    if prepare is not None:
+        prepare(stack)
         stack.airborne(0.0, 0.0, 8.0)
         faults, _ = link_faults(stack)
         faults["hold_start"] = True
@@ -137,7 +140,7 @@ def over_the_ceiling(stack):
     stored_with_another_parameter, over_the_ceiling
 ])
 def test_a_given_up_start_never_flies_another_mission(stack, change):
-    faults = given_up_start(stack, above_sea_level=change is over_the_ceiling)
+    faults = given_up_start(stack, prepare=amsl_mission if change is over_the_ceiling else None)
     change(stack)
     arrives(stack, faults, 0)
     stack.run(4.0)
@@ -186,6 +189,38 @@ def test_a_given_up_start_is_stopped_while_a_download_runs(stack, monkeypatch):
     stack.run(3.0)
     assert stopped_in_guided(stack) and stack.sim.altitude_m < 12.0
     assert not events_of(stack, "MISSION_ACTIVE")
+
+
+def test_a_given_up_start_is_stopped_after_a_download_that_failed(stack, monkeypatch):
+    faults = given_up_start(stack)
+    orch, server = stack.orch, stack.sim.missions
+    for item in server.items[1:5]:
+        item.update(z=22.0)
+    revision, real = orch.mission_revision, server._send_item
+    monkeypatch.setattr(server, "_send_item", lambda seq, as_int: real(seq, as_int) if seq < 2 else None)
+    with pytest.raises(LinkOpError):
+        orch.mission_download()
+    assert not orch.vehicle_mission_verified and orch.mission_revision > revision
+    assert orch._start_in_flight(stack.t), "the start can still arrive"
+    arrives(stack, faults, 0)
+    stack.run(4.0)
+    assert stopped_in_guided(stack) and stack.sim.altitude_m < 12.0
+    assert not events_of(stack, "MISSION_ACTIVE")
+
+
+def test_a_height_that_is_rounded_on_the_wire_is_still_the_same_mission(stack):
+    """8.1 m comes back as 8.100000381469727 m: the upload is cached the way it was sent."""
+
+    def without_a_readback(stack):
+        ground_ready(stack)
+        assert stack.orch.mission_upload(box_mission(stack, alt_m=8.1), verify=False)["ok"]
+
+    faults = given_up_start(stack, prepare=without_a_readback)
+    assert stack.orch.mission_download()["ok"]
+    assert stack.orch.vehicle_mission[0].alt_m == 8.100000381469727
+    arrives(stack, faults, 0)
+    stack.run(1.0)
+    assert stack.orch.supervisor == "MISSION" and stack.sim.mode_name == "AUTO"
 
 
 @pytest.mark.parametrize("changed", [False, True])

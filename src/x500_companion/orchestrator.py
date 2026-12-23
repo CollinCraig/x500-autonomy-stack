@@ -61,6 +61,7 @@ from __future__ import annotations
 
 import math
 import queue
+import struct
 import threading
 import time
 from collections import deque
@@ -196,6 +197,13 @@ _EVENT_SEVERITY = {
 }
 # Events that are too frequent for the status text console.
 _QUIET_EVENTS = frozenset({"ORBIT_FRAME"})
+
+
+def _as_on_the_wire(entry: WireItem) -> WireItem:
+    """An item in the numbers the link carries (float32). current only marks the item being flown."""
+    names = ("z", "param1", "param2", "param3", "param4")
+    values = {name: struct.unpack("<f", struct.pack("<f", getattr(entry, name)))[0] for name in names}
+    return replace(entry, current=0, **values)
 
 
 class Orchestrator:
@@ -2047,7 +2055,7 @@ class Orchestrator:
             return "the mission on the vehicle is not known any more"
         # AUTO needs a mission, so a count of 0 is from before it and says nothing.
         recounted = self.state.mission_total > 0 and self._vehicle_count_differs(items)
-        if recounted or run["wire"] != self._vehicle_mission_wire:
+        if recounted or run["wire"] is None or run["wire"] != self._vehicle_mission_wire:
             return "the mission on the vehicle has changed since"
         checked = validate_mission(items, home, self.config.safety)
         return "" if checked.ok else "mission is no longer valid: %s" % checked.errors[0]["message"]
@@ -2259,8 +2267,7 @@ class Orchestrator:
         """
         revision = self.mission_revision + 1
         self.vehicle_mission = items
-        # current only marks the item being flown.
-        self._vehicle_mission_wire = [replace(entry, current=0) for entry in wire[1:]]
+        self._vehicle_mission_wire = [_as_on_the_wire(entry) for entry in wire[1:]]
         self.vehicle_mission_home = home
         self.vehicle_mission_source = source
         self._vehicle_mission_matched = matched
@@ -2391,6 +2398,15 @@ class Orchestrator:
             with self._lock:
                 self._store_vehicle_mission(items, wire, home, "download", True)
                 items = list(self.vehicle_mission or [])
+        except Exception:
+            # What the vehicle holds is not known any more, so no late start flies it.
+            # The items stay: a mission in flight is still checked against them.
+            with self._lock:
+                self._vehicle_mission_wire = None
+                self._vehicle_mission_matched = False
+                self.vehicle_mission_verified = False
+                self.mission_revision += 1
+            raise
         finally:
             with self._lock:
                 self._mission_downloading = False
