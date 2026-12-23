@@ -31,7 +31,7 @@ the unit suite and have not been re-run in SITL yet.
 
 Run of 2026-12-23 on Windows, Python 3.12.
 
-- `pytest`: 1,803 passed, 13 skipped. Twelve skips use a shell-script
+- `pytest`: 1,841 passed, 13 skipped. Twelve skips use a shell-script
   stand-in for binlog-rs that only runs on POSIX, and one needs the real
   binlog-rs tool.
 - `pytest tests/smoke -m smoke`: 15 of 15 passed against the real console

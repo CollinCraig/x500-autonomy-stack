@@ -234,11 +234,15 @@ drew them: [`docs/console-hazard-abort.png`](console-hazard-abort.png).
   autopilot and reads it back. A mission that does not validate is never
   sent. **Download** reads the vehicle's mission into the editor. Altitudes
   above sea level are converted to heights above home, and converted and
-  checked again when home moves. A pending or running mission that a moved home
-  makes invalid is stopped like any other safety stop. An altitude in another frame (terrain) is
+  checked again when home moves. The companion's own home counts for that, not
+  the one the vehicle or a file stores with the mission. A pending or running
+  mission that a moved home makes invalid is stopped like any other safety stop. An altitude in another frame (terrain) is
   shown as `CMD_<id>` and does not validate. After an upload, `VERIFIED`
   means that the readback matches what was sent and passes the same limits by
-  itself. After a download there is nothing to compare with: `VERIFIED` then
+  itself, both at the current home. A moved home repeats the comparison, and
+  without a home nothing is `VERIFIED`. The limits are exact for a plan and for
+  an imported file. Only values read back from the vehicle are allowed the
+  rounding of the wire format (1 mm in height, 1 cm in position). After a download there is nothing to compare with: `VERIFIED` then
   means only that the mission read from the vehicle passes those limits. An
   item the autopilot returns as a legacy float `MISSION_ITEM` is compared with a
   wider tolerance (2e-5 degrees) and checked at the coordinates received, so a
@@ -1170,8 +1174,12 @@ The companion also guards its own faults:
   is lost becomes RTL or LAND.
 - Requests can arrive late, each copy by itself. A mission start is sent up to
   a few times, so after its abort every copy is expected for 10 s: each AUTO
-  report that one of them explains is stopped again (a running RTL is requested
-  again). The same can happen once per copy to an AUTO the pilot selects in those
+  report that one of them explains is stopped again. An RTL or LAND in progress,
+  the operator's included, is requested again instead. A copy that is answered
+  DENIED ends the run, and the other copies stay expected. A start that is given
+  up after about 5.5 s and still arrives is supervised again only when the same
+  mission is still known on the vehicle and still valid. After an upload, a clear
+  or any other change it is stopped. The same can happen once per copy to an AUTO the pilot selects in those
   10 s. A GUIDED the companion requested shortly before a safety RTL or LAND does
   not end it for 4 s after the first confirmation. A pilot who wants the vehicle
   in that time selects another mode, such as LOITER, which wins at once.
@@ -1179,7 +1187,11 @@ The companion also guards its own faults:
   most 4 s, then dropped.
 - GUIDED selected on the console during a mission or an operator RTL ends it
   the way HOLD ends a mission: GUIDED is requested, then the vehicle holds
-  under supervision. A command the loop has not taken up before the request
+  under supervision. HOLD answers `mission abort pending` until then. After any
+  abort of a mission, by HOLD or by another mode, no manoeuvre, mission start or
+  re-engage is accepted until a new heartbeat shows the vehicle out of AUTO (for
+  a start that was not confirmed, one from at least 1.5 s after the abort). A
+  second command does not shorten that. A command the loop has not taken up before the request
   times out is withdrawn, so it cannot run later. HOLD, RTL and LAND stay
   queued.
 - The camera is projected onto the ground only with an attitude report at most
