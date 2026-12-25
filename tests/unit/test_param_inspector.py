@@ -763,7 +763,8 @@ def test_bench_table_diff_against_the_lipo_profile(bench):
     rtl = row(table, "RTL_ALT")
     assert (rtl["expected"], rtl["source"], rtl["diff"], rtl["editable"]) == (None, None, False, True)
     overlay, _ = load_overlay()
-    assert table["expected_total"] == len(set(overlay) | set(ZEEE_LIPO.params)) == 52
+    assert "RC9_OPTION" not in overlay  # EKF source selection belongs to CH8 in the base profile.
+    assert table["expected_total"] == len(set(overlay) | set(ZEEE_LIPO.params)) == 51
 
 
 def test_bench_table_profile_switch_changes_the_diff(bench):
@@ -836,12 +837,12 @@ def test_table_before_any_refresh_lists_expected_values_as_missing():
     rig = Bench()
     table = rig.inspector.table()
     assert table["count"] == 0 and table["complete"] is False and table["expected_count"] == 0
-    assert table["missing_count"] == table["expected_total"] == table["shown"] == 52 and table["diff_count"] == 0
+    assert table["missing_count"] == table["expected_total"] == table["shown"] == 51 and table["diff_count"] == 0
     for entry in table["params"]:
         assert entry["missing"] and entry["value"] is None and not entry["editable"] and not entry["diff"]
         assert entry["expected"] is not None and entry["source"] in ("overlay", "profile")
     # Missing rows count as differences in the diff-only view.
-    assert rig.inspector.table(diff_only=True)["shown"] == 52
+    assert rig.inspector.table(diff_only=True)["shown"] == 51
 
 
 def test_table_marks_expected_parameters_the_vehicle_does_not_have():
@@ -880,4 +881,4 @@ def test_table_rounds_values_and_uses_the_float32_comparison():
     assert row(table, "RNGFND1_MIN")["value"] == 0.08 and not row(table, "RNGFND1_MIN")["diff"]
     assert row(table, "GUID_TIMEOUT")["diff"] is True
     assert math.isclose(row(table, "GUID_TIMEOUT")["value"], 3.0004, abs_tol=1e-6)
-    assert table["count"] == 4 and table["missing_count"] == 52 - 4
+    assert table["count"] == 4 and table["missing_count"] == 51 - 4

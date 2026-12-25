@@ -882,7 +882,7 @@ limit are then sent while every outgoing message is counted.
 | Measurement | Value |
 | --- | --- |
 | Parameters read | 1460 of 1460 in 0.81 s, 0 gaps re-requested |
-| Expected names (airframe overlay plus battery profile) | 52, of which `MAV4_OPTIONS` is missing on this build |
+| Expected names (airframe overlay plus battery profile) | 52 in this recorded run, including the since-removed CH9 assignment. `MAV4_OPTIONS` was missing on this build |
 | Expected values that differ on the simulator | 9: battery arming voltage, fence type, sensor types, serial and stream rate settings. The simulator does not load the airframe overlay |
 | Safe write while disarmed | `RTL_ALT_M` 15 to 12, confirmed by the autopilot's readback |
 | Same parameter read over the second link | 12.0 |
