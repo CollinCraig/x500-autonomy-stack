@@ -18,7 +18,7 @@ from x500_companion.console.server import COMMANDS, STATIC_DIR, create_app
 
 SCRIPTS = ["map.js", "app.js", "plan.js", "system.js", "logs.js"]
 TABS = ["fly", "plan", "system", "logs"]
-RC_LABELS = ["Roll", "Pitch", "Throttle", "Yaw", "Flight Mode", "Kill Switch / E-Stop", "Aux1", "Aux2"]
+RC_LABELS = ["Roll", "Pitch", "Throttle", "Yaw", "Aux1", "Flight Mode", "Kill Switch / E-Stop", "Aux2"]
 HEALTH_CARDS = {
     "duration": "Duration",
     "max_alt": "Max AGL",

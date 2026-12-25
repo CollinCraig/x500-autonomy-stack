@@ -66,10 +66,11 @@ EK3_FLOW_DELAY,10
 EK3_RNG_USE_HGT,-1
 
 # ---- 4. Pilot switches ----
-# Channel 9, 3-position: EKF source set 1 / 2 / 3. The companion uses
+# Base profile: CH7 = MOTOR STOP (RC7_OPTION,31). RTL is CH6 position 5.
+# CH8 already selects the EKF source (RC8_OPTION,90). Check for a stale
+# RC9_OPTION,90 from older overlays before use. The companion uses
 # MAV_CMD_SET_EKF_SOURCE_SET for the same job, so leave this switch in the low position
 # during a companion GPS-denied test or the two will fight.
-RC9_OPTION,90
 # Channel 10, 2-position: GUIDED. High hands authority to the companion. Low returns to the
 # mode on the channel 6 flight mode switch. Any pilot mode change makes the companion yield.
 RC10_OPTION,55

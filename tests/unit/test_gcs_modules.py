@@ -201,18 +201,18 @@ def test_mode_switch_edges_match_the_autopilot():
 
 
 def test_channel_roles_come_from_the_parameters_when_known():
-    assert channel_roles(None) == (5, 6, "default")
-    assert channel_roles({}) == (5, 6, "default")
-    assert channel_roles(BENCH_PARAMS) == (5, 6, "parameters")
-    assert channel_roles({"FLTMODE_CH": 8.0}) == (8, 6, "parameters")
-    assert channel_roles({"RC7_OPTION": 31.0}) == (5, 7, "parameters")
+    assert channel_roles(None) == (6, 7, "default")
+    assert channel_roles({}) == (6, 7, "default")
+    assert channel_roles(BENCH_PARAMS) == (6, 7, "parameters")
+    assert channel_roles({"FLTMODE_CH": 8.0}) == (8, 7, "parameters")
+    assert channel_roles({"RC8_OPTION": 31.0}) == (6, 8, "parameters")
     assert channel_roles({"FLTMODE_CH": 6.0, "RC9_OPTION": 31.0, "RC6_OPTION": 0.0}) == (6, 9, "parameters")
     # The lowest channel with the Motor Emergency Stop option wins.
     assert channel_roles({"RC8_OPTION": 31.0, "RC7_OPTION": 31.0})[1] == 7
     # Values that make no sense leave the defaults in place.
-    assert channel_roles({"FLTMODE_CH": 0.0}) == (5, 6, "default")
-    assert channel_roles({"FLTMODE_CH": 99.0, "RC6_OPTION": 30.0}) == (5, 6, "default")
-    assert channel_roles({"FLTMODE_CH": 7.0}, RcConfig(mode_channel=8, kill_channel=7)) == (7, 7, "parameters")
+    assert channel_roles({"FLTMODE_CH": 0.0}) == (6, 7, "default")
+    assert channel_roles({"FLTMODE_CH": 99.0, "RC6_OPTION": 30.0}) == (6, 7, "default")
+    assert channel_roles({"FLTMODE_CH": 7.0}, RcConfig(mode_channel=8, kill_channel=7)) == (7, 0, "parameters")
     assert channel_roles(None, RcConfig(mode_channel=8, kill_channel=7)) == (8, 7, "default")
 
 
@@ -220,9 +220,9 @@ def test_decode_rc_labels_and_percentages():
     rc = decode_rc([1500, 1000, 2000, 1250, 1165, 1000, 900, 2100])
     assert rc["valid"] is True and rc["mapping_source"] == "default"
     assert [c["label"] for c in rc["channels"]] == [
-        "Roll", "Pitch", "Throttle", "Yaw", "Flight Mode", "Kill Switch", "Aux1", "Aux2"
+        "Roll", "Pitch", "Throttle", "Yaw", "Aux1", "Flight Mode", "Kill Switch", "Aux2"
     ]
-    assert [c["role"] for c in rc["channels"]] == ["stick", "stick", "stick", "stick", "mode", "kill", "aux", "aux"]
+    assert [c["role"] for c in rc["channels"]] == ["stick", "stick", "stick", "stick", "aux", "mode", "kill", "aux"]
     assert [c["ch"] for c in rc["channels"]] == [1, 2, 3, 4, 5, 6, 7, 8]
     assert [c["pwm"] for c in rc["channels"]] == [1500, 1000, 2000, 1250, 1165, 1000, 900, 2100]
     # Percent of the 1000 to 2000 us span, clamped.
@@ -239,12 +239,12 @@ def test_decode_rc_labels_follow_the_parameter_mapping():
 
 
 def test_decode_rc_mode_switch_names_the_mode_from_the_parameters():
-    channels = [1500, 1500, 1000, 1500, 1165, 1000, 1500, 1500]
+    channels = [1500, 1500, 1000, 1500, 1000, 1165, 1000, 1000]
     rc = decode_rc(channels, BENCH_PARAMS)
-    assert rc["mode_switch"] == {"channel": 5, "pwm": 1165, "position": 1, "positions": 6, "mode": "STABILIZE"}
+    assert rc["mode_switch"] == {"channel": 6, "pwm": 1165, "position": 1, "positions": 6, "mode": "STABILIZE"}
     expected = {1165: (1, "STABILIZE"), 1295: (2, "STABILIZE"), 1425: (3, "ALT_HOLD"), 1555: (4, "ALT_HOLD"), 1685: (5, "LOITER"), 1815: (6, "LOITER")}
     for pwm, (position, mode) in expected.items():
-        channels[4] = pwm
+        channels[5] = pwm
         switch = decode_rc(channels, BENCH_PARAMS)["mode_switch"]
         assert (switch["position"], switch["mode"], switch["pwm"]) == (position, mode, pwm)
     # Without parameters the position is known, the mode behind it is not.
@@ -260,13 +260,13 @@ def test_decode_rc_mode_switch_names_the_mode_from_the_parameters():
      (2200, True, "KILL ACTIVE"), (2201, False, "NO SIGNAL"), (0, False, "NO SIGNAL"), (799, False, "NO SIGNAL"), (800, False, "SAFE")],
 )
 def test_decode_rc_kill_switch(pwm, active, state):
-    channels = [1500, 1500, 1000, 1500, 1165, pwm, 1500, 1500]
+    channels = [1500, 1500, 1000, 1500, 1000, 1165, pwm, 1000]
     kill = decode_rc(channels, BENCH_PARAMS)["kill_switch"]
-    assert kill == {"channel": 6, "pwm": pwm, "active": active, "state": state}
+    assert kill == {"channel": 7, "pwm": pwm, "active": active, "state": state}
 
 
 def test_decode_rc_without_a_signal():
-    rc = decode_rc([1500, 1500, 1000, 1500, 1165, 1900, 1500, 1500], BENCH_PARAMS, valid=False)
+    rc = decode_rc([1500, 1500, 1000, 1500, 1000, 1165, 1900, 1000], BENCH_PARAMS, valid=False)
     assert rc["valid"] is False
     assert rc["mode_switch"]["position"] == 0 and rc["mode_switch"]["mode"] is None
     # A stale high value must not be reported as an active kill switch.
@@ -291,7 +291,7 @@ def test_decode_rc_pads_short_input_and_ignores_extra_channels():
 # Preflight -----------------------------------------------------------------
 
 NOW = 100.0
-RC_OK = decode_rc([1500, 1500, 1000, 1500, 1165, 1000, 1500, 1500], BENCH_PARAMS)
+RC_OK = decode_rc([1500, 1500, 1000, 1500, 1000, 1165, 1000, 1000], BENCH_PARAMS)
 
 
 def ready_state(**overrides) -> VehicleState:
@@ -457,10 +457,17 @@ def test_preflight_geofence_item():
     assert status(moved_home, "geofence") == "ok"
 
 
+@pytest.mark.parametrize("params", [{"FLTMODE_CH": 7}, {"FLTMODE_CH": 6, "RC7_OPTION": 0}])
+def test_contradicted_stop_mapping_blocks_preflight(params):
+    rc = decode_rc([1500] * 6 + [1900, 1000], params)
+    assert rc["kill_switch"] == {"channel": 0, "pwm": 0, "active": False, "state": "NO SIGNAL"}
+    assert status(report(rc=rc), "rc_yield") == "bad"
+
+
 def test_preflight_rc_yield_item():
-    killed = decode_rc([1500, 1500, 1000, 1500, 1165, 1900, 1500, 1500], BENCH_PARAMS)
+    killed = decode_rc([1500, 1500, 1000, 1500, 1000, 1165, 1900, 1000], BENCH_PARAMS)
     stop = report(rc=killed, yielded=True)
-    assert status(stop, "rc_yield") == "bad" and item(stop, "rc_yield")["detail"] == "MOTOR EMERGENCY STOP is active (CH6)"
+    assert status(stop, "rc_yield") == "bad" and item(stop, "rc_yield")["detail"] == "MOTOR EMERGENCY STOP is active (CH7)"
     assert stop["ready"] is False and stop["summary"] == "NOT READY"
     yielded = report(yielded=True, yield_mode="LOITER")
     assert status(yielded, "rc_yield") == "warn"
@@ -469,7 +476,7 @@ def test_preflight_rc_yield_item():
     for missing in (None, {}, decode_rc([0] * 8, valid=False)):
         result = preflight_report(ready_state(), NOW, SafetyConfig(), ZEEE_LIPO, rc=missing)
         assert status(result, "rc_yield") == "warn" and "no RC input" in item(result, "rc_yield")["detail"]
-    high_switch = decode_rc([1500, 1500, 1000, 1500, 1815, 1000, 1500, 1500], BENCH_PARAMS)
+    high_switch = decode_rc([1500, 1500, 1000, 1500, 1000, 1815, 1000, 1000], BENCH_PARAMS)
     assert item(report(rc=high_switch), "rc_yield")["detail"].startswith("pilot switch position 6")
 
 

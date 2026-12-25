@@ -31,8 +31,17 @@ J5 takes 2-pin shunts only. Positions 3-5 and 4-6 route the sensor to J6 and
 the Pixhawk. Positions 1-3 and 2-4 would route it to Pi UART2, which this
 stack does not use.
 
-RC channels: CH5 arm, CH6 flight modes (Stabilize, AltHold, Loiter), CH7 RTL,
-CH8 Land. The autonomy overlay adds CH9 (EKF source set) and CH10 (GUIDED).
+**CH7 = MOTOR STOP. High stops the motors immediately. Never use CH7 for RTL.**
+Label the transmitter before use. The bring-up file sets `RC7_OPTION,31`.
+It puts RTL and Land on CH6 (flight mode positions 5 and 6), arm on CH5
+and EKF source selection on CH8. The autonomy overlay adds CH10 (GUIDED).
+
+These are file settings. With props off and the vehicle disarmed, verify
+the actual transmitter channels and autopilot readback before proceeding.
+Check that only CH8 has option 90. An older overlay may have left
+`RC9_OPTION,90` in place. Loading this overlay does not clear it.
+Stop on any mismatch. Pack capacities also disagree between profiles.
+Verify the pack label before using any capacity setting.
 
 ## 2. Operating system
 

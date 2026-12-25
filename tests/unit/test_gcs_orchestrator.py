@@ -1301,13 +1301,13 @@ def test_snapshot_rc_and_preflight(stack):
         "Pitch",
         "Throttle",
         "Yaw",
+        "Aux1",
         "Flight Mode",
         "Kill Switch",
-        "Aux1",
         "Aux2",
     ]
     assert rc["kill_switch"]["state"] == "SAFE" and rc["kill_switch"]["active"] is False
-    assert rc["mode_switch"]["channel"] == 5 and 1 <= rc["mode_switch"]["position"] <= 6
+    assert rc["mode_switch"]["channel"] == 6 and 1 <= rc["mode_switch"]["position"] <= 6
     preflight = snap["preflight"]
     assert [item["id"] for item in preflight["items"]] == [
         "link",
@@ -1323,14 +1323,14 @@ def test_snapshot_rc_and_preflight(stack):
     for item in preflight["items"]:
         assert set(item) == {"id", "label", "status", "detail"} and item["status"] == "ok", item
     # Motor Emergency Stop switch high: the checklist goes red.
-    sim.rc[5] = 1950
+    sim.rc[6] = 1950
     stack.run(1.0)
     snap = orch.snapshot()
-    assert snap["rc"]["kill_switch"] == {"channel": 6, "pwm": 1950, "active": True, "state": "KILL ACTIVE"}
+    assert snap["rc"]["kill_switch"] == {"channel": 7, "pwm": 1950, "active": True, "state": "KILL ACTIVE"}
     items = {item["id"]: item for item in snap["preflight"]["items"]}
     assert items["rc_yield"]["status"] == "bad" and "EMERGENCY STOP" in items["rc_yield"]["detail"]
     assert snap["preflight"]["ready"] is False and snap["preflight"]["summary"] == "NOT READY"
-    sim.rc[5] = 1000
+    sim.rc[6] = 1000
     stack.run(1.0)
     # After the parameters are read the switch position names its flight mode.
     assert orch.snapshot()["rc"]["mode_switch"]["mode"] is None

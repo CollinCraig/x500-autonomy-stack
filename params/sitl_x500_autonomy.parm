@@ -5,7 +5,7 @@
 #
 # The airframe is the generic SITL quad-X, not a tuned X500 model. What this file
 # reproduces from the real vehicle is the interface: sensor types, EKF source sets,
-# fence, battery thresholds and the flight mode switch layout.
+# fence, battery thresholds and the flight mode channel.
 
 # Quad X.
 FRAME_CLASS 1
@@ -56,7 +56,7 @@ FENCE_ALT_MAX 30
 FENCE_RADIUS 50
 FENCE_MARGIN 2
 
-# Flight mode switch on channel 6: Stabilize, AltHold, Loiter.
+# SITL uses paired modes on CH6 for pilot takeover tests, unlike the aircraft.
 FLTMODE_CH 6
 FLTMODE1 0
 FLTMODE2 0
@@ -64,8 +64,9 @@ FLTMODE3 2
 FLTMODE4 2
 FLTMODE5 5
 FLTMODE6 5
-# Channel 9: EKF source set. Channel 10: GUIDED.
-RC9_OPTION 90
+# CH7 MOTOR STOP, CH8 EKF source set, CH10 GUIDED.
+RC7_OPTION 31
+RC8_OPTION 90
 RC10_OPTION 55
 
 # Conservative speeds, as on the vehicle.

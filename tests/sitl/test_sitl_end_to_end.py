@@ -431,7 +431,7 @@ def test_5_autonomy_parameter_names_exist_in_arducopter(rig, record):
     missing = sorted(set(wanted) - set(pilot.params))
     # The SITL parameter file mirrors these values, so they must match in the running EKF.
     mirrored = [n for n in wanted if n.startswith(("EK3_SRC", "FENCE_RADIUS", "FENCE_ALT_MAX", "BATT_LOW_VOLT",
-                                                   "BATT_CRT_VOLT", "RC9_OPTION", "RC10_OPTION", "GUID_TIMEOUT"))]
+                                                   "BATT_CRT_VOLT", "RC10_OPTION", "GUID_TIMEOUT"))]
     mismatched = {n: [wanted[n], pilot.params.get(n)] for n in mirrored if n in pilot.params and abs(pilot.params[n] - wanted[n]) > 1e-6}
     metrics = {
         "names_in_file": len(wanted),

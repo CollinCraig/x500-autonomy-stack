@@ -150,7 +150,7 @@ The autopilot's own fence and failsafes stay enabled underneath.
 | Companion MAVLink | TELEM2 (SERIAL2), MAVLink 2, 921600, no flow control | Pi 5 UART0 on GPIO14/15, `/dev/ttyAMA0`, carrier J3, mavlink-router to UDP |
 | Optical flow and lidar | GPS2 (SERIAL4), MAVLink 1, 115200 | MicoAir MTF-01P, carrier J5 shunts 3-5 and 4-6, J6 lead |
 | GPS and compass | GPS1 (SERIAL3) | M10 GPS |
-| RC | TELEM3 (SERIAL5), CRSF | ELRS receiver: CH5 arm, CH6 flight modes, CH7 RTL, CH8 Land |
+| RC | TELEM3 (SERIAL5), CRSF | ELRS base profile: CH5 arm, CH6 modes (position 5 RTL, 6 Land), **CH7 MOTOR STOP** (`RC7_OPTION,31`, high stops motors immediately), CH8 EKF source. Verify actual mapping disarmed with props off. |
 | Remote ID | CAN1 | DroneCAN module |
 | Power | PM02 V3 | 4S pack |
 | Camera | none | OV9281 mono global shutter, 110 degree lens, CSI on the Pi 5 |

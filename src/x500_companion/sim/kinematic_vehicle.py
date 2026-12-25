@@ -106,8 +106,8 @@ class KinematicVehicleSim:
         self.mission_state = _MISSION_NO_MISSION
         self.speed_limit_ms = 3.0
         self.roi: tuple[float, float] | None = None
-        # RC input: roll, pitch, throttle, yaw, mode switch, kill switch, aux 1, aux 2.
-        self.rc: list[int] = [1500, 1500, 1000, 1500, 1165, 1000, 1500, 1500]
+        # RC input: roll, pitch, throttle, yaw, arm low, mode switch, motor stop, EKF source.
+        self.rc: list[int] = [1500, 1500, 1000, 1500, 1000, 1165, 1000, 1000]
         self.rc_auto_throttle = True
         self._auto: dict[str, Any] = {}
         self._auto_landing = False

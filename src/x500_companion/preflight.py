@@ -137,6 +137,8 @@ def preflight_report(
     rc_valid = bool((rc or {}).get("valid"))
     if kill.get("active"):
         items.append(_item("rc_yield", "MANUAL RC YIELD", "bad", "MOTOR EMERGENCY STOP is active (CH%s)" % kill.get("channel")))
+    elif kill.get("channel") == 0:
+        items.append(_item("rc_yield", "MANUAL RC YIELD", "bad", "MOTOR EMERGENCY STOP channel unknown"))
     elif yielded:
         items.append(_item("rc_yield", "MANUAL RC YIELD", "warn", "YIELDED TO PILOT (%s): re-engage to hand back" % (yield_mode or state.mode)))
     elif not rc_valid:

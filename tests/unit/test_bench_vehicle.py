@@ -160,16 +160,16 @@ def test_hud_throttle_is_zero_on_the_ground(bench):
 def test_rc_channels_stream_and_decode(bench):
     rc = bench.messages("RC_CHANNELS")[-1]
     assert rc.chancount == 8 and rc.rssi == 255
-    assert [getattr(rc, "chan%d_raw" % i) for i in range(1, 19)] == [1500, 1500, 1000, 1500, 1165, 1000, 1500, 1500] + [0] * 10
+    assert [getattr(rc, "chan%d_raw" % i) for i in range(1, 19)] == [1500, 1500, 1000, 1500, 1000, 1165, 1000, 1000] + [0] * 10
     state = bench.client.state
-    assert state.rc_channels == [1500, 1500, 1000, 1500, 1165, 1000, 1500, 1500] and state.to_dict(bench.t)["rc_valid"]
+    assert state.rc_channels == [1500, 1500, 1000, 1500, 1000, 1165, 1000, 1000] and state.to_dict(bench.t)["rc_valid"]
     decoded = decode_rc(state.rc_channels, bench.sim.params)
     assert decoded["mapping_source"] == "parameters"
-    assert decoded["mode_switch"] == {"channel": 5, "pwm": 1165, "position": 1, "positions": 6, "mode": "STABILIZE"}
-    assert decoded["kill_switch"] == {"channel": 6, "pwm": 1000, "active": False, "state": "SAFE"}
+    assert decoded["mode_switch"] == {"channel": 6, "pwm": 1165, "position": 1, "positions": 6, "mode": "STABILIZE"}
+    assert decoded["kill_switch"] == {"channel": 7, "pwm": 1000, "active": False, "state": "SAFE"}
     # The pilot moves the mode switch and pulls the kill switch.
-    bench.sim.rc[4] = 1685
-    bench.sim.rc[5] = 1900
+    bench.sim.rc[5] = 1685
+    bench.sim.rc[6] = 1900
     bench.run(0.5)
     decoded = decode_rc(bench.client.state.rc_channels, bench.sim.params)
     assert decoded["mode_switch"]["position"] == 5 and decoded["mode_switch"]["mode"] == "LOITER"

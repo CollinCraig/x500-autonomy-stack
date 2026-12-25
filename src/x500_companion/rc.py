@@ -9,7 +9,7 @@ Channel roles come from the autopilot parameters when they are known:
 * the channel whose RCn_OPTION is 31 is the Motor Emergency Stop switch.
 
 Until the parameters have been read, the defaults in RcConfig apply
-(channel 5 flight mode, channel 6 kill switch).
+(channel 6 flight mode, channel 7 Motor Emergency Stop).
 """
 
 from __future__ import annotations
@@ -34,8 +34,8 @@ STICK_LABELS = ("Roll", "Pitch", "Throttle", "Yaw")
 
 @dataclass(frozen=True)
 class RcConfig:
-    mode_channel: int = 5
-    kill_channel: int = 6
+    mode_channel: int = 6
+    kill_channel: int = 7
     channel_count: int = 8
 
 
@@ -73,6 +73,11 @@ def channel_roles(params: Mapping[str, float] | None, config: RcConfig | None = 
             kill_channel = channel
             source = "parameters"
             break
+    else:
+        # Channel zero means an explicit readback ruled out the fallback.
+        if mode_channel == kill_channel or (params and "RC%d_OPTION" % kill_channel in params):
+            kill_channel = 0
+            source = "parameters"
     return mode_channel, kill_channel, source
 
 
